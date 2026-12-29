@@ -41,10 +41,79 @@ impl<'a> Sfnt<'a> {
 /// its last byte. `head`'s is that of its `checkSumAdjustment` 0, so take
 /// that field, at byte 8, from this sum. O(n) for n bytes.
 pub fn checksum(table: &[u8]) -> u32 {
-    let (words, rest) = table.as_chunks();
-    let mut last = [0; 4];
-    last[..rest.len()].copy_from_slice(rest);
-    (words.iter().chain([&last])).fold(0, |sum, &word| sum.wrapping_add(u32::from_be_bytes(word)))
+    #[cfg(target_arch = "x86_64")]
+    if table.len() >= 64 && crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2 {
+        // SAFETY: the kernel is chosen from what the CPU has.
+        return unsafe { checksum_avx2(table) };
+    }
+    checksum_scalar(table)
+}
+
+/// Scalar big-endian 32-bit word sum of `table`, zero-padded to four bytes.
+/// O(n) for n bytes.
+fn checksum_scalar(table: &[u8]) -> u32 {
+    let (blocks, tail) = table.as_chunks::<16>();
+    let mut s = [0u32; 4];
+    for block in blocks {
+        s[0] = s[0].wrapping_add(u32::from_be_bytes([block[0], block[1], block[2], block[3]]));
+        s[1] = s[1].wrapping_add(u32::from_be_bytes([block[4], block[5], block[6], block[7]]));
+        s[2] = s[2].wrapping_add(u32::from_be_bytes([
+            block[8], block[9], block[10], block[11],
+        ]));
+        s[3] = s[3].wrapping_add(u32::from_be_bytes([
+            block[12], block[13], block[14], block[15],
+        ]));
+    }
+    let mut sum = s[0]
+        .wrapping_add(s[1])
+        .wrapping_add(s[2])
+        .wrapping_add(s[3]);
+    let (words, rest) = tail.as_chunks::<4>();
+    for &word in words {
+        sum = sum.wrapping_add(u32::from_be_bytes(word));
+    }
+    if !rest.is_empty() {
+        let mut last = [0; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        sum = sum.wrapping_add(u32::from_be_bytes(last));
+    }
+    sum
+}
+
+/// AVX2 big-endian 32-bit word sum of `table`, 64 bytes per step. O(n) for n
+/// bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn checksum_avx2(table: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    let bswap = _mm256_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8,
+        15, 14, 13, 12,
+    );
+    let (chunks, rest) = table.as_chunks::<32>();
+    let (pairs, odd) = chunks.as_chunks::<2>();
+    let mut s0 = _mm256_setzero_si256();
+    let mut s1 = _mm256_setzero_si256();
+    for [a, b] in pairs {
+        // SAFETY: each element is a `[u8; 32]`.
+        let va = unsafe { _mm256_loadu_si256(a.as_ptr().cast()) };
+        let vb = unsafe { _mm256_loadu_si256(b.as_ptr().cast()) };
+        s0 = _mm256_add_epi32(s0, _mm256_shuffle_epi8(va, bswap));
+        s1 = _mm256_add_epi32(s1, _mm256_shuffle_epi8(vb, bswap));
+    }
+    if let Some(a) = odd.first() {
+        // SAFETY: `a` is a `[u8; 32]`.
+        let va = unsafe { _mm256_loadu_si256(a.as_ptr().cast()) };
+        s0 = _mm256_add_epi32(s0, _mm256_shuffle_epi8(va, bswap));
+    }
+    let sum = _mm256_add_epi32(s0, s1);
+    let halves = _mm_add_epi32(
+        _mm256_castsi256_si128(sum),
+        _mm256_extracti128_si256::<1>(sum),
+    );
+    let pairs = _mm_add_epi32(halves, _mm_shuffle_epi32::<0x4e>(halves));
+    let total = _mm_cvtsi128_si32(_mm_add_epi32(pairs, _mm_shuffle_epi32::<0xb1>(pairs))) as u32;
+    total.wrapping_add(checksum_scalar(rest))
 }
 
 /// Appends a table directory of `version` to `out`, its records in the
@@ -83,52 +152,53 @@ pub fn write(faces: &[Sfnt]) -> Result<Vec<u8>> {
 }
 
 /// [`write()`] with the tables of `faces` stored as `tables` lists them all.
+/// O(t log t + n) for t tables and n bytes.
 pub(super) fn write_in_order<'a>(
     faces: &[Sfnt],
     tables: impl Iterator<Item = (Tag, &'a [u8])>,
 ) -> Result<Vec<u8>> {
-    let header = if faces.len() == 1 {
-        0
-    } else {
-        12 + 4 * faces.len()
-    };
+    if let [face] = faces {
+        return write_single_face(face, tables);
+    }
+    let header = 12 + 4 * faces.len();
     let sizes = faces.iter().map(|face| 12 + 16 * face.tables.len());
     let mut end = header + sizes.clone().sum::<usize>();
     let mut read = end;
-    let mut sum = 0u32;
     let mut stored = Vec::new();
-    // Each table's checksum and offset, by its place in memory, which finds
-    // those a collection's faces share without reading them, and by its
-    // bytes.
-    let (mut places, mut contents) = (HashMap::new(), HashMap::new());
+    // Each table's checksum and offset, by its place in memory (which finds
+    // those a collection's faces share without reading them) and by
+    // `(tag, len, checksum)` to avoid hashing every byte.
+    let mut places: HashMap<(Tag, *const [u8]), [u32; 2]> = HashMap::new();
+    let mut contents: HashMap<(Tag, usize, u32), Vec<(&'a [u8], u32)>> = HashMap::new();
     for (tag, table) in tables {
         places.entry((tag, &raw const *table)).or_insert_with(|| {
             read += table.len();
-            *contents.entry((tag, table)).or_insert_with(|| {
-                let mut own = checksum(table);
-                if tag == HEAD {
-                    own = own.wrapping_sub(u32_at(table, ADJUSTMENT).unwrap_or(0));
-                }
-                sum = sum.wrapping_add(own);
+            let mut own = checksum(table);
+            if tag == HEAD {
+                own = own.wrapping_sub(u32_at(table, ADJUSTMENT).unwrap_or(0));
+            }
+            let bucket = contents.entry((tag, table.len(), own)).or_default();
+            if let Some(&(_, offset)) = bucket.iter().find(|&&(other, _)| other == table) {
+                [own, offset]
+            } else {
                 stored.push((tag, table));
                 let offset = end as u32;
                 end += table.len().next_multiple_of(4);
+                bucket.push((table, offset));
                 [own, offset]
-            })
+            }
         });
         if read.max(end) as u64 > Limits::MAX_FONT {
             return Err(Error::Limit("font file size"));
         }
     }
     let mut out = Vec::with_capacity(end);
-    if faces.len() != 1 {
-        out.extend(b"ttcf\0\x01\0\0");
-        out.extend((faces.len() as u32).to_be_bytes());
-        let mut at = header as u32;
-        for size in sizes {
-            out.extend(at.to_be_bytes());
-            at += size as u32;
-        }
+    out.extend(b"ttcf\0\x01\0\0");
+    out.extend((faces.len() as u32).to_be_bytes());
+    let mut at = header as u32;
+    for size in sizes {
+        out.extend(at.to_be_bytes());
+        at += size as u32;
     }
     for face in faces {
         let records = face.tables.iter().map(|(&tag, table)| {
@@ -137,17 +207,57 @@ pub(super) fn write_in_order<'a>(
         });
         directory(&mut out, face.version, records);
     }
-    let adjustment = match faces {
-        [_] => 0xb1b0_afba_u32.wrapping_sub(sum.wrapping_add(checksum(&out))),
-        _ => 0,
-    };
     for (tag, table) in stored {
         let at = out.len();
         out.extend(table);
+        if tag == HEAD
+            && let Some(field) = out[at..].get_mut(ADJUSTMENT..ADJUSTMENT + 4)
+        {
+            field.fill(0);
+        }
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    Ok(out)
+}
+
+/// [`write_in_order`] for a single face, avoiding hash maps over table bytes.
+/// O(t log t + n) for t tables and n bytes.
+fn write_single_face<'a>(
+    face: &Sfnt,
+    tables: impl Iterator<Item = (Tag, &'a [u8])>,
+) -> Result<Vec<u8>> {
+    let count = face.tables.len();
+    let mut end = 12 + 16 * count;
+    let mut read = end;
+    let mut sum = 0u32;
+    let mut stored: Vec<(Tag, &'a [u8])> = Vec::with_capacity(count);
+    let mut records: Vec<(Tag, [u32; 3])> = Vec::with_capacity(count);
+    for (tag, table) in tables {
+        read += table.len();
+        let mut own = checksum(table);
         if tag == HEAD {
-            if let Some(field) = out[at..].get_mut(ADJUSTMENT..ADJUSTMENT + 4) {
-                field.copy_from_slice(&adjustment.to_be_bytes());
-            }
+            own = own.wrapping_sub(u32_at(table, ADJUSTMENT).unwrap_or(0));
+        }
+        sum = sum.wrapping_add(own);
+        let offset = end as u32;
+        end += table.len().next_multiple_of(4);
+        if read.max(end) as u64 > Limits::MAX_FONT {
+            return Err(Error::Limit("font file size"));
+        }
+        stored.push((tag, table));
+        records.push((tag, [own, offset, table.len() as u32]));
+    }
+    records.sort_unstable_by_key(|&(tag, _)| tag);
+    let mut out = Vec::with_capacity(end);
+    directory(&mut out, face.version, records.into_iter());
+    let adjustment = 0xb1b0_afba_u32.wrapping_sub(sum.wrapping_add(checksum(&out)));
+    for (tag, table) in stored {
+        let at = out.len();
+        out.extend(table);
+        if tag == HEAD
+            && let Some(field) = out[at..].get_mut(ADJUSTMENT..ADJUSTMENT + 4)
+        {
+            field.copy_from_slice(&adjustment.to_be_bytes());
         }
         out.resize(out.len().next_multiple_of(4), 0);
     }

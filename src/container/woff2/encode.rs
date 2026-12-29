@@ -337,7 +337,7 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Alig
     if overlaps {
         out.extend(overlap);
     }
-    let rebuilt = reconstruct_glyf(&out, loca_length, Limits::MAX_FONT)?;
+    let rebuilt = reconstruct_glyf(&out, loca_length, Limits::MAX_FONT, glyf.len(), true)?;
     let offsets = Loca::new(&rebuilt.loca, rebuilt.long, glyphs)?;
     let mut length = 0;
     for index in 0..glyphs {

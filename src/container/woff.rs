@@ -1,9 +1,11 @@
 //! Writing WOFF 1.0 files, and font files of them (W3C WOFF).
 
-use super::super::tables::{Directory, Reader, Record, Result, Tag, slice, u16_at, u32_at};
-use super::write::write_in_order;
-use super::{Sfnt, open, unpackable, woff};
-use crate::compress::to_zlib;
+use super::super::tables::{Directory, Record, Result, Tag, slice, u32_at};
+use super::write::{checksum, directory, write_in_order};
+use super::{Sfnt, WoffHeader, failed, open as open_font, parse_woff, unpackable};
+use crate::compress::{Inflate, to_zlib};
+
+const HEAD: Tag = Tag::new(b"head");
 
 /// The lengths of a WOFF file's header and of a record of its directory.
 const HEADER: usize = 44;
@@ -17,7 +19,7 @@ const RECORD: usize = 20;
 /// [`Limits::font`](crate::compress::Limits::font) refuses the file is
 /// rejected. O(n) for n bytes of the face, by [`to_zlib`]'s work for each.
 pub fn to_woff(data: &[u8], index: u32) -> Result<Vec<u8>> {
-    let opened = open(data, index)?;
+    let opened = open_font(data, index)?;
     let directory = Directory::parse(&opened.data, opened.offset)?;
     let face = Sfnt::read(&opened.data, opened.offset)?;
     let order = by_offset(&directory, &opened.data);
@@ -72,29 +74,121 @@ fn by_offset(directory: &Directory, data: &[u8]) -> Vec<(usize, Record)> {
     records
 }
 
-/// The WOFF file `data` as an sfnt, its tables in the order that they have
-/// in the file. O(t log t + n) for t tables and n bytes of the sfnt.
-pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
-    let decoded = woff(data, None)?;
-    let tables = decoded.tables.into_iter();
-    let face = Sfnt {
-        version: decoded.flavor,
-        tables: tables
-            .map(|table| (table.tag, table.data.expect("every table decoded")))
-            .collect(),
-    };
-    let mut reader = Reader::at(data, HEADER)?;
-    let mut order = Vec::with_capacity(face.tables.len());
-    for _ in 0..u16_at(data, 12)? {
-        let tag = reader.tag()?;
-        order.push((reader.u32()?, tag));
-        reader.skip(RECORD - 8)?;
+/// Decodes a WOFF file directly into one sfnt buffer without per-table
+/// allocations, with zero checksums and tables in tag order. O(t log t + n)
+/// for t tables and n output bytes.
+pub(super) fn open(data: &[u8]) -> Result<Vec<u8>> {
+    let WoffHeader {
+        flavor,
+        entries,
+        mut limits,
+    } = parse_woff(data)?;
+    let count = entries.len();
+    let dir_end = 12 + 16 * count;
+    let total = dir_end
+        + entries
+            .iter()
+            .map(|e| (e.original as usize).next_multiple_of(4))
+            .sum::<usize>();
+    let mut out = vec![0u8; total];
+    let mut header = Vec::with_capacity(dir_end);
+    let mut offset = dir_end as u32;
+    let records = entries.iter().map(|entry| {
+        let fields = [0, offset, entry.original];
+        offset += entry.original.next_multiple_of(4);
+        (entry.tag, fields)
+    });
+    directory(&mut header, flavor, records);
+    out[..dir_end].copy_from_slice(&header);
+    let mut inflate = Inflate::zlib(&[], 0);
+    let mut dest = dir_end;
+    for entry in &entries {
+        let orig = entry.original as usize;
+        let stored = &data[entry.offset..entry.offset + entry.compressed];
+        if stored.len() == orig {
+            out[dest..dest + orig].copy_from_slice(stored);
+        } else {
+            inflate.reset_zlib(stored, limits.work);
+            let end = inflate
+                .decompress(&mut out[dest..dest + orig], 0)
+                .map_err(|error| failed(error, "WOFF table stream"))?;
+            limits.work = inflate.work_left();
+            if !inflate.done() || end != orig {
+                return Err(super::super::tables::Error::Malformed("WOFF table length"));
+            }
+        }
+        dest += orig.next_multiple_of(4);
     }
-    order.sort_by_key(|&(offset, _)| offset);
-    let tables = order
+    Ok(out)
+}
+
+/// The WOFF file `data` as an sfnt, its tables inflated directly into the
+/// output buffer in the order that they have in the file, with checksums and
+/// `head`'s `checkSumAdjustment` set. O(t log t + n) for t tables and n bytes
+/// of the sfnt.
+pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
+    let WoffHeader {
+        flavor,
+        entries,
+        mut limits,
+    } = parse_woff(data)?;
+    let count = entries.len();
+    let dir_end = 12 + 16 * count;
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&idx| entries[idx].offset);
+    let mut offsets = vec![0u32; count];
+    let mut cursor = dir_end;
+    for &idx in &order {
+        offsets[idx] = cursor as u32;
+        cursor += (entries[idx].original as usize).next_multiple_of(4);
+    }
+    let mut out = vec![0u8; cursor];
+    // Write SFNT directory header (tags in sorted order, checksums patched below).
+    let mut dir = Vec::with_capacity(dir_end);
+    let records = entries
         .iter()
-        .map(|(_, tag): &(u32, Tag)| (*tag, &*face.tables[tag]));
-    write_in_order(std::slice::from_ref(&face), tables)
+        .enumerate()
+        .map(|(idx, entry)| (entry.tag, [0, offsets[idx], entry.original]));
+    directory(&mut dir, flavor, records);
+    out[..dir_end].copy_from_slice(&dir);
+
+    let mut inflate = Inflate::zlib(&[], 0);
+    let mut sum = 0u32;
+    let mut head_at: Option<(usize, usize)> = None;
+    for &idx in &order {
+        let entry = &entries[idx];
+        let dest = offsets[idx] as usize;
+        let orig = entry.original as usize;
+        let stored = &data[entry.offset..entry.offset + entry.compressed];
+        if stored.len() == orig {
+            out[dest..dest + orig].copy_from_slice(stored);
+        } else {
+            inflate.reset_zlib(stored, limits.work);
+            let end = inflate
+                .decompress(&mut out[dest..dest + orig], 0)
+                .map_err(|error| failed(error, "WOFF table stream"))?;
+            limits.work = inflate.work_left();
+            if !inflate.done() || end != orig {
+                return Err(super::super::tables::Error::Malformed("WOFF table length"));
+            }
+        }
+        let table = &out[dest..dest + orig];
+        let mut own = checksum(table);
+        if entry.tag == HEAD {
+            own = own.wrapping_sub(u32_at(table, 8).unwrap_or(0));
+            head_at = Some((dest, orig));
+        }
+        sum = sum.wrapping_add(own);
+        let record_checksum = 12 + 16 * idx + 4;
+        out[record_checksum..record_checksum + 4].copy_from_slice(&own.to_be_bytes());
+    }
+    if let Some((dest, orig)) = head_at
+        && orig >= 12
+    {
+        let adjustment = 0xb1b0_afba_u32.wrapping_sub(sum.wrapping_add(checksum(&out[..dir_end])));
+        out[dest + 8..dest + 12].copy_from_slice(&adjustment.to_be_bytes());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

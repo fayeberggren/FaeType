@@ -122,18 +122,13 @@ pub fn open(data: &[u8], index: u32) -> Result<Opened<'_>> {
             })
         }
         Format::Woff if index == 0 => Ok(Opened {
-            data: Cow::Owned(sfnt(&woff(data, None)?)?),
+            data: Cow::Owned(woff::open(data)?),
             offset: 0,
         }),
-        Format::Woff2 => {
-            let mut stream = Vec::new();
-            let faces = index..index.saturating_add(1);
-            let face = woff2::decode(data, faces, None, &mut stream)?.next();
-            Ok(Opened {
-                data: Cow::Owned(sfnt(&face.ok_or(past)??)?),
-                offset: 0,
-            })
-        }
+        Format::Woff2 => Ok(Opened {
+            data: Cow::Owned(woff2::open(data, index)?),
+            offset: 0,
+        }),
         Format::Cff if index == 0 => {
             let tables = vec![Table {
                 tag: cff::CFF,
@@ -270,18 +265,33 @@ fn sfnt(face: &Decoded) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// A WOFF file's face, only the tables `wanted` names decoded, all of them
-/// for `None`, the first of each tag: inflated as zlib when its compressed
-/// length is below its original one, else stored. O(t log t + t × w) for t
-/// tables and w wanted, plus the decoded tables' bytes.
-fn woff<'a>(data: &'a [u8], wanted: Option<&[Tag]>) -> Result<Decoded<'a>> {
+/// A parsed WOFF 1.0 directory entry.
+pub(super) struct WoffEntry {
+    pub(super) tag: Tag,
+    pub(super) offset: usize,
+    pub(super) compressed: usize,
+    pub(super) original: u32,
+}
+
+/// A parsed and validated WOFF 1.0 header and deduplicated table list.
+pub(super) struct WoffHeader {
+    pub(super) flavor: u32,
+    pub(super) entries: Vec<WoffEntry>,
+    pub(super) limits: Limits,
+}
+
+/// Parses and validates a WOFF 1.0 header and directory: rejects tables longer
+/// compressed than uncompressed, overlapping stored ranges, and total decoded
+/// size past [`Limits::font`], and keeps the first of duplicate tags sorted by
+/// tag. O(t log t) for t tables.
+pub(super) fn parse_woff(data: &[u8]) -> Result<WoffHeader> {
     let mut reader = Reader::at(data, 4)?;
     let flavor = reader.u32()?;
     let _length = reader.u32()?;
     let count = usize::from(reader.u16()?);
     reader.skip(2 + 4 + 4 + 12 + 8)?;
     let mut entries = Vec::with_capacity(count.min(data.len() / 20));
-    let mut limits = Limits::font(data.len());
+    let limits = Limits::font(data.len());
     let mut total = 12 + 16 * count as u64;
     for _ in 0..count {
         let tag = reader.tag()?;
@@ -297,29 +307,55 @@ fn woff<'a>(data: &'a [u8], wanted: Option<&[Tag]>) -> Result<Decoded<'a>> {
             return Err(Error::Limit("decoded font size"));
         }
         slice(data, offset, compressed)?;
-        entries.push((tag, offset..offset + compressed, original));
+        entries.push(WoffEntry {
+            tag,
+            offset,
+            compressed,
+            original,
+        });
     }
     // W3C WOFF 1.0, section 5, rejects tables that overlap: each would
     // inflate the bytes they share again.
-    let mut stored: Vec<_> = entries.iter().map(|entry| entry.1.clone()).collect();
-    stored.retain(|range| !range.is_empty());
+    let mut stored: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.compressed > 0)
+        .map(|entry| entry.offset..entry.offset + entry.compressed)
+        .collect();
     stored.sort_unstable_by_key(|range| range.start);
     if stored.windows(2).any(|pair| pair[0].end > pair[1].start) {
         return Err(Error::Malformed("WOFF tables overlap"));
     }
     // A stable sort keeps the first of two tables with one tag first.
-    entries.sort_by_key(|entry| entry.0);
-    entries.dedup_by_key(|entry| entry.0);
+    entries.sort_by_key(|entry| entry.tag);
+    entries.dedup_by_key(|entry| entry.tag);
+    Ok(WoffHeader {
+        flavor,
+        entries,
+        limits,
+    })
+}
+
+/// A WOFF file's face, only the tables `wanted` names decoded, all of them
+/// for `None`, the first of each tag: inflated as zlib when its compressed
+/// length is below its original one, else stored. O(t log t + t × w) for t
+/// tables and w wanted, plus the decoded tables' bytes.
+fn woff<'a>(data: &'a [u8], wanted: Option<&[Tag]>) -> Result<Decoded<'a>> {
+    let WoffHeader {
+        flavor,
+        entries,
+        mut limits,
+    } = parse_woff(data)?;
     let mut tables = Vec::with_capacity(entries.len());
-    for (tag, stored, original) in entries {
-        let stored = &data[stored];
-        let table = if !wants(wanted, tag) {
+    let mut inflate = Inflate::zlib(&[], 0);
+    for entry in entries {
+        let stored = &data[entry.offset..entry.offset + entry.compressed];
+        let table = if !wants(wanted, entry.tag) {
             None
-        } else if stored.len() == original as usize {
+        } else if stored.len() == entry.original as usize {
             Some(Cow::Borrowed(stored))
         } else {
-            let mut out = vec![0; original as usize];
-            let mut inflate = Inflate::zlib(stored, limits.work);
+            let mut out = vec![0; entry.original as usize];
+            inflate.reset_zlib(stored, limits.work);
             let end = inflate
                 .decompress(&mut out, 0)
                 .map_err(|error| failed(error, "WOFF table stream"))?;
@@ -330,8 +366,8 @@ fn woff<'a>(data: &'a [u8], wanted: Option<&[Tag]>) -> Result<Decoded<'a>> {
             Some(Cow::Owned(out))
         };
         tables.push(Table {
-            tag,
-            length: original,
+            tag: entry.tag,
+            length: entry.original,
             data: table,
         });
     }

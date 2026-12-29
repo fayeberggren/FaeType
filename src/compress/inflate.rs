@@ -269,6 +269,19 @@ impl<'a> Inflate<'a> {
         }
     }
 
+    /// Reinitialises `self` for a new zlib `stream` with `work` allowed,
+    /// reusing the internal Huffman table storage. O(1).
+    pub(crate) fn reset_zlib(&mut self, stream: &'a [u8], work: u64) {
+        self.format = Format::Zlib;
+        self.state = State::Header;
+        self.input = Input::new(stream, whole);
+        self.work = work;
+        self.check = 1;
+        self.total = 0;
+        self.last = false;
+        self.fixed = false;
+    }
+
     /// What is left of the work it may take.
     pub fn work_left(&self) -> u64 {
         self.work
