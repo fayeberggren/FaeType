@@ -46,18 +46,27 @@ pub(super) fn effective_trusted(trusted: i64) -> i64 {
     trusted
 }
 
-/// The stamp of `meta`. O(1).
-pub(super) fn stamp_meta(meta: &fs::Metadata) -> Option<Stamp> {
+/// Device/inode-based status-change stamp for package-store images whose ctime
+/// is constant. Outlined so the common [`stamp_meta`] path stays compact and
+/// inlineable. O(1).
+#[cold]
+fn constant_stamp(dev: u64, ino: u64) -> Option<i64> {
     /// A name for the system's present run, which a restart changes.
     static RUN: LazyLock<Option<Vec<u8>>> =
         LazyLock::new(|| fs::read("/proc/sys/kernel/random/boot_id").ok());
+    let mut name = Writer(RUN.clone()?);
+    name.u64(dev);
+    name.u64(ino);
+    // Before every time of a change.
+    Some(store::checksum(&name.0) as i64 | i64::MIN)
+}
+
+/// The stamp of `meta`. O(1).
+#[inline]
+pub(super) fn stamp_meta(meta: &fs::Metadata) -> Option<Stamp> {
     let mut changed = scan::ctime(meta);
     if scan::is_constant(changed) {
-        let mut name = Writer(RUN.clone()?);
-        name.u64(meta.dev());
-        name.u64(meta.ino());
-        // Before every time of a change.
-        changed = store::checksum(&name.0) as i64 | i64::MIN;
+        changed = constant_stamp(meta.dev(), meta.ino())?;
     }
     Some([meta.len() as i64, scan::mtime(meta), changed])
 }
