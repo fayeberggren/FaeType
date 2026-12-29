@@ -193,7 +193,7 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord, entries: &
 /// at most [`MAX_NAMES`] of [`MAX_NAME_BYTES`], is compared.
 #[cfg(test)]
 pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
-    decode_impl(data, None)
+    decode_impl(data)
 }
 
 /// Decodes `stored` taking ownership so `Records` reuses its backing
@@ -229,7 +229,7 @@ fn decode_owned(raw: Vec<u8>, body_start: usize) -> Result<Index, Corrupt> {
 }
 
 #[cfg(test)]
-fn decode_impl(data: &[u8], _backed: Option<(&[u8], usize)>) -> Result<Index, Corrupt> {
+fn decode_impl(data: &[u8]) -> Result<Index, Corrupt> {
     let mut reader = Reader::new(data);
     let (mut index, text) = decode_header(&mut reader)?;
     let data_vec = reader.bytes()?.to_vec();
@@ -240,6 +240,8 @@ fn decode_impl(data: &[u8], _backed: Option<(&[u8], usize)>) -> Result<Index, Co
     Ok(index)
 }
 
+/// Decodes the directory table and shared text block of an index. O(b) for b
+/// bytes read.
 fn decode_header(reader: &mut Reader<'_>) -> Result<(Index, String), Corrupt> {
     let mut index = Index::default();
     // A directory takes at least its path's length, two times, two counts, and
@@ -301,6 +303,8 @@ fn decode_header(reader: &mut Reader<'_>) -> Result<(Index, String), Corrupt> {
     Ok((index, text))
 }
 
+/// Decodes the file and face tables of an index against `records`. O(f + n)
+/// for f files and n faces.
 fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Result<(), Corrupt> {
     let mut reader = Reader::new(tail);
     let expected_files: u32 = index.directories.iter().map(|d| d.files).sum();
