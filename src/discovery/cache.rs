@@ -28,7 +28,7 @@ use super::record::{
     OBLIQUE_RANGE, Parts, Records, Span, Str, TAG_ENTRY, WEIGHT_RANGE, WIDTH_RANGE, name_entry,
 };
 use super::scan::{Directory, Entries, FileEntry, Index, Kind, MAX_INDEX_FACES, Totals};
-use super::store::{Corrupt, Reader, TRUNCATED, Writer, is_path};
+use super::store::{Corrupt, Reader, Stored, TRUNCATED, Writer, is_path};
 
 /// The most directory entries a cache file holds.
 pub const MAX_ENTRIES: usize = 1 << 18;
@@ -56,12 +56,19 @@ const FILE: usize = 4 + 8 + 8 + 8 + 4 + 1;
 /// The body of the file of `index`: what its records hold, wherever it
 /// lies, copied into one text and one data, so equal indexes encode
 /// equally; an error for one past what [`decode`] accepts. O(n).
+#[cfg(test)]
 pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
+    let mut payload = Writer::default();
+    encode_into(index, &mut payload)?;
+    Ok(payload.0)
+}
+
+/// Appends the encoded body of `index` directly into `payload`. O(n).
+pub(crate) fn encode_into(index: &Index, payload: &mut Writer) -> io::Result<()> {
     let entries: usize = index.directories.iter().map(|d| d.entries.ends.len()).sum();
     if entries > MAX_ENTRIES {
         return Err(io::Error::from(io::ErrorKind::FileTooLarge));
     }
-    let mut payload = Writer::default();
     payload.u32(index.directories.len() as u32);
     for dir in &index.directories {
         payload.bytes(dir.path.as_os_str().as_bytes());
@@ -81,7 +88,9 @@ pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
         }
     }
     let mut records = Records::default();
-    let mut tables = Writer::default();
+    let mut tables = Writer(Vec::with_capacity(
+        4 + index.files.len() * FILE + index.faces.len() * FACE,
+    ));
     tables.u32(index.files.len() as u32);
     for file in &index.files {
         let path = records.push_bytes(file.path().as_os_str().as_bytes());
@@ -92,19 +101,20 @@ pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
         tables.u32(file.faces);
         tables.u8(u8::from(file.unreadable));
     }
+    let mut scratch = Vec::new();
     for face in &index.faces {
-        record(&mut tables, &mut records, face);
+        record(&mut tables, &mut records, face, &mut scratch);
     }
     payload.bytes(records.text.as_bytes());
-    payload.bytes(&records.data);
+    payload.bytes(records.data_slice());
     payload.0.extend_from_slice(&tables.0);
-    Ok(payload.0)
+    Ok(())
 }
 
 /// Writes `face`'s [`FACE`] bytes to `out`, its parts copied to `records`;
 /// a family name equal to one of its names takes that name's string. Its
 /// path is its file's. O(its parts' bytes).
-fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
+fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord, entries: &mut Vec<u8>) {
     let str = |out: &mut Writer, at: Str| {
         out.u32(at.start);
         out.u16(at.len);
@@ -125,7 +135,7 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
     for at in names {
         str(out, at);
     }
-    let mut entries = Vec::with_capacity(NAME_ENTRY * face.family_names().len());
+    entries.clear();
     for name in face.family_names() {
         let same = names.iter().find(|&&at| records.str(at) == Some(name));
         let at = match same {
@@ -135,7 +145,7 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
         entries.extend_from_slice(&at.start.to_le_bytes());
         entries.extend_from_slice(&at.len.to_le_bytes());
     }
-    let family_names = records.push_bytes(&entries);
+    let family_names = records.push_bytes(entries);
     count(out, family_names, NAME_ENTRY);
     for interval in [
         Some(face.weight),
@@ -170,7 +180,7 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
             entries.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let instances = records.push_bytes(&entries);
+    let instances = records.push_bytes(entries);
     count(out, instances, INSTANCE_ENTRY);
     let scripts = records.push_bytes(face.records.bytes(face.parts.scripts));
     count(out, scripts, TAG_ENTRY);
@@ -181,8 +191,56 @@ fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord) {
 /// The index of a cache file's bytes, every field checked. O(n) for n
 /// bytes: no two faces share a part, and each pair of a face's family names,
 /// at most [`MAX_NAMES`] of [`MAX_NAME_BYTES`], is compared.
+#[cfg(test)]
 pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
+    decode_impl(data, None)
+}
+
+/// Decodes `stored` taking ownership so `Records` reuses its backing
+/// buffer for the `data` blob without copying it. O(n) for n bytes.
+pub(crate) fn decode_stored(stored: Stored) -> Result<(Index, u64), Corrupt> {
+    let (raw, body_start, sum) = stored.into_parts();
+    decode_owned(raw, body_start).map(|index| (index, sum))
+}
+
+/// Decodes `raw[body_start..]` reusing `raw` zero-copy for `Records::data`.
+/// O(n) for n bytes.
+fn decode_owned(raw: Vec<u8>, body_start: usize) -> Result<Index, Corrupt> {
+    let (mut index, text, data_start, data_len, rest_start) = {
+        let body = &raw[body_start..];
+        let mut reader = Reader::new(body);
+        let (index, text) = decode_header(&mut reader)?;
+        let data_bytes = reader.bytes()?;
+        let data_len = data_bytes.len();
+        let data_offset = body.len() - reader.left() - data_len;
+        let rest_offset = body.len() - reader.left();
+        (
+            index,
+            text,
+            body_start + data_offset,
+            data_len,
+            body_start + rest_offset,
+        )
+    };
+    let tail = raw[rest_start..].to_vec();
+    let records = Arc::new(Records::from_backed(text, raw, data_start, data_len));
+    decode_tables(&tail, records, &mut index)?;
+    Ok(index)
+}
+
+#[cfg(test)]
+fn decode_impl(data: &[u8], _backed: Option<(&[u8], usize)>) -> Result<Index, Corrupt> {
     let mut reader = Reader::new(data);
+    let (mut index, text) = decode_header(&mut reader)?;
+    let data_vec = reader.bytes()?.to_vec();
+    let data_len = data_vec.len();
+    let records = Arc::new(Records::from_backed(text, data_vec, 0, data_len));
+    let tail = &data[data.len() - reader.left()..];
+    decode_tables(tail, records, &mut index)?;
+    Ok(index)
+}
+
+fn decode_header(reader: &mut Reader<'_>) -> Result<(Index, String), Corrupt> {
     let mut index = Index::default();
     // A directory takes at least its path's length, two times, two counts, and
     // its names' length.
@@ -240,16 +298,18 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
         first_file = first_file.checked_add(files).ok_or(Corrupt("count"))?;
     }
     let text = String::from_utf8(reader.bytes()?.to_vec()).map_err(|_| Corrupt("text"))?;
-    let data = reader.bytes()?.to_vec();
-    let records = Arc::new(Records { text, data });
-    // A file takes its path's length, size, times, face count, and whether
-    // its read was refused; the paths lie one after another from the start
-    // of the data.
+    Ok((index, text))
+}
+
+fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Result<(), Corrupt> {
+    let mut reader = Reader::new(tail);
+    let expected_files: u32 = index.directories.iter().map(|d| d.files).sum();
     let count = reader.count(FILE, usize::MAX)?;
-    if count != first_file as usize {
+    if count != expected_files as usize {
         return Err(Corrupt("count"));
     }
     index.files.reserve(count.min(RESERVE));
+    let data = records.data_slice();
     let mut faces = 0;
     let mut paths_end = 0;
     for _ in 0..count {
@@ -259,7 +319,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             start: paths_end,
             len: field(0),
         };
-        let path = records.data.get(path_at.range()).unwrap_or_default();
+        let path = data.get(path_at.range()).unwrap_or_default();
         if !is_path(path) {
             return Err(Corrupt("path"));
         }
@@ -295,7 +355,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             .filter(|&faces| faces as usize <= MAX_INDEX_FACES)
             .ok_or(Corrupt("count"))?;
     }
-    if has_zero_byte(&records.data[..paths_end as usize]) {
+    if has_zero_byte(&data[..paths_end as usize]) {
         return Err(Corrupt("path"));
     }
     let count = faces as usize;
@@ -323,10 +383,10 @@ pub(crate) fn decode(data: &[u8]) -> Result<Index, Corrupt> {
             index.faces.push(face);
         }
     }
-    if reader.left() > 0 || parts_end as usize != records.data.len() {
+    if reader.left() > 0 || parts_end as usize != data.len() {
         return Err(Corrupt("trailing bytes"));
     }
-    Ok(index)
+    Ok(())
 }
 
 /// The face record of `file` in the [`FACE`] bytes `bytes`, its strings in
@@ -361,9 +421,10 @@ fn read_record(
     // The place and the bytes of the next part, `len` long; `None` past the
     // data.
     let mut end = start;
+    let data = records.data_slice();
     let mut part = |len: u32| {
         let place = Span { start: end, len };
-        let bytes = records.data.get(place.range())?;
+        let bytes = data.get(place.range())?;
         end = place.range().end as u32;
         Some((place, bytes))
     };

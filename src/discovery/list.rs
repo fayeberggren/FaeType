@@ -61,9 +61,9 @@ impl List {
     pub fn read(store: &Store, basis: &Basis) -> Option<List> {
         let stored = store.read(FACES, b"").ok()??;
         let own = stored.sum == basis.index;
-        let index = own.then(|| cache::decode(stored.body()).ok())??;
+        let (index, sum) = own.then(|| cache::decode_stored(stored).ok())??;
         Some(List {
-            sum: Some(stored.sum),
+            sum: Some(sum),
             basis: Some(basis.sum()),
             basis_config: basis.config,
             ..List::new(index, &basis.rejected)
@@ -78,6 +78,7 @@ impl List {
     }
 
     /// Every face kept, in collection order.
+    #[inline]
     pub fn records(&self) -> &[FaceRecord] {
         self.selected.as_deref().unwrap_or(&self.index.faces)
     }
@@ -131,9 +132,7 @@ impl Before<'_> {
     pub fn cached(store: Option<&Store>) -> Before<'static> {
         let read = |store: &Store| {
             let stored = store.read(FACES, b"")?;
-            let decode =
-                |stored: super::store::Stored| Ok((cache::decode(stored.body())?, stored.sum));
-            stored.map(decode).transpose()
+            stored.map(cache::decode_stored).transpose()
         };
         let (index, state) = match store.map(read) {
             None => (None, CacheState::Disabled),
@@ -246,8 +245,7 @@ pub(super) fn look(
     let mut written = None;
     if let Some(store) = store {
         if sum.is_none() && !stands {
-            let encoded = cache::encode(&index);
-            let file = encoded.and_then(|body| store.write(FACES, b"", &body));
+            let file = store.write_with(FACES, b"", |out| cache::encode_into(&index, out));
             report.cache_written = file.is_ok();
             report.cache_error = file.as_ref().err().map(ToString::to_string);
             sum = file.ok();

@@ -38,7 +38,7 @@ pub(super) const DAY: Duration = Duration::from_secs(24 * 3600);
 /// times.
 pub(super) type Stamp = [i64; 3];
 
-/// Effective trust cutoff for `trusted` (shifted in tests by [`tests::LATER`]).
+/// Effective trust cutoff for `trusted` (shifted in tests by `tests::LATER`).
 /// O(1).
 pub(super) fn effective_trusted(trusted: i64) -> i64 {
     #[cfg(test)]
@@ -204,12 +204,47 @@ pub(super) fn body(
         };
         add_stamp(path.as_ref(), s, present)?;
     }
+    let mut managed_dirs: std::collections::HashMap<&Path, bool> =
+        std::collections::HashMap::with_capacity(index.directories.len());
     for directory in &index.directories {
-        let managed = package_managed(&directory.path);
+        let managed = if let Some(parent) = directory.path.parent()
+            && managed_dirs.get(parent) == Some(&true)
+            && fs::symlink_metadata(&directory.path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink())
+        {
+            true
+        } else {
+            package_managed(&directory.path)
+        };
+        managed_dirs.insert(&directory.path, managed);
+        let dir_files = &index.files
+            [directory.first_file as usize..(directory.first_file + directory.files) as usize];
+        let mut file_cursor = 0usize;
         for (name, kind) in directory.entries.iter() {
             if kind == Entry::Link || kind == Entry::File && !managed {
                 let path = directory.path.join(name);
-                let s = stamp(&path)?;
+                // Reuse settled non-constant file stamps already read during the walk.
+                let mut known = None;
+                if kind == Entry::File {
+                    while file_cursor < dir_files.len() {
+                        let f = &dir_files[file_cursor];
+                        match f.path().as_os_str().cmp(path.as_os_str()) {
+                            std::cmp::Ordering::Less => file_cursor += 1,
+                            std::cmp::Ordering::Equal => {
+                                file_cursor += 1;
+                                if f.mtime != scan::UNVERIFIED && !scan::is_constant(f.ctime) {
+                                    known = Some([f.size as i64, f.mtime, f.ctime]);
+                                }
+                                break;
+                            }
+                            std::cmp::Ordering::Greater => break,
+                        }
+                    }
+                }
+                let s = match known {
+                    Some(s) => s,
+                    None => stamp(&path)?,
+                };
                 add_stamp(&path, s, false)?;
             }
         }

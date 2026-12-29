@@ -381,6 +381,7 @@ pub(crate) fn walk(
     let mut walk = Walk {
         old,
         new: Index::default(),
+        records: Records::default(),
         places: places.map(|(at, dir)| (dir.path.as_os_str(), at)).collect(),
         accept,
         trusted: now - RACY,
@@ -436,6 +437,9 @@ struct Walk<'a> {
     /// The directories and files that are new or have changed, with the files'
     /// faces.
     new: Index,
+    /// Shared strings and variable-length data for all files newly read in this
+    /// walk, wrapped in one `Arc` at [`Walk::finish`].
+    records: Records,
     /// Where `old` has the directory of each path.
     places: HashMap<&'a OsStr, usize>,
     accept: Option<&'a dyn Fn(&Path) -> bool>,
@@ -640,15 +644,13 @@ impl Walk<'_> {
     fn read(&mut self, path: &Path, meta: &fs::Metadata) {
         self.stats.files += 1;
         let (size, mtime, ctime) = (meta.len(), mtime(meta), ctime(meta));
-        let mut records = Records::default();
-        let path_at = records.push_bytes(path.as_os_str().as_bytes());
+        let path_at = self.records.push_bytes(path.as_os_str().as_bytes());
         let builder = self.builder.get_or_insert_default();
-        let read = record::read_file(path, size, mtime, &mut records, path_at, builder);
-        let records = Arc::new(records);
+        let read = record::read_file(path, size, mtime, &mut self.records, path_at, builder);
         let (faces, unreadable) = match read {
             Ok(read) => {
                 self.stats.failed_faces += read.failed;
-                (read.share(Arc::clone(&records)).faces, false)
+                (read.faces, false)
             }
             Err(FileError::NotFont | FileError::TooLarge) => {
                 self.stats.not_fonts += 1;
@@ -668,7 +670,7 @@ impl Walk<'_> {
         // A change of permissions moves the status-change time alone.
         let settled = mtime <= self.trusted && !(unreadable && ctime > self.trusted);
         self.new.files.push(FileEntry {
-            records,
+            records: Arc::default(),
             path_at,
             size,
             mtime: if settled { mtime } else { UNVERIFIED },
@@ -690,11 +692,53 @@ impl Walk<'_> {
     /// The index, `None` where it is `old`, and what the walk did. O(n) for n
     /// directories, files, and faces.
     fn finish(self) -> (Option<Index>, WalkStats) {
-        let (old, new, mut stats) = (self.old, self.new, self.stats);
+        let (old, mut new, mut stats) = (self.old, self.new, self.stats);
         if are_first(&self.directories, old.directories.len())
             && are_first(&self.files, old.files.len())
         {
             return (None, stats);
+        }
+        if !new.files.is_empty() {
+            let shared = Arc::new(self.records);
+            for file in &mut new.files {
+                file.records = Arc::clone(&shared);
+            }
+            for face in &mut new.faces {
+                face.records = Arc::clone(&shared);
+            }
+        }
+        // Cold scan fast path: move `new` in place without cloning every entry.
+        if old.directories.is_empty()
+            && old.files.is_empty()
+            && are_first(&self.directories, new.directories.len())
+            && are_first(&self.files, new.files.len())
+        {
+            let mut first_file = 0;
+            for (dir, files) in new.directories.iter_mut().zip(self.counts) {
+                dir.first_file = first_file;
+                dir.files = files;
+                first_file += files;
+            }
+            let mut totals = Totals::default();
+            if new.faces.iter().all(|face| totals.fits(face)) {
+                return (Some(new), stats);
+            }
+            let mut filtered_faces = Vec::with_capacity(new.faces.len());
+            let mut totals = Totals::default();
+            for file in &mut new.files {
+                let first_face = filtered_faces.len() as u32;
+                for face in new.faces.get(file.face_range()).unwrap_or_default() {
+                    if totals.fits(face) {
+                        filtered_faces.push(face.clone());
+                    } else {
+                        stats.failed_faces += 1;
+                    }
+                }
+                file.first_face = first_face;
+                file.faces = filtered_faces.len() as u32 - first_face;
+            }
+            new.faces = filtered_faces;
+            return (Some(new), stats);
         }
         // Which index has what is at the place `at`, where `old` has `count`.
         let find = |at: usize, count| match at.checked_sub(count) {

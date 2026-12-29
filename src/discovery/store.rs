@@ -81,6 +81,12 @@ impl Stored {
     pub fn body(&self) -> &[u8] {
         &self.data[self.start..]
     }
+
+    /// Consumes `self`, returning its raw backing buffer, the start offset of
+    /// its body, and its checksum (for zero-copy decoding). O(1).
+    pub fn into_parts(self) -> (Vec<u8>, usize, u64) {
+        (self.data, self.start, self.sum)
+    }
 }
 
 impl Store {
@@ -157,11 +163,35 @@ impl Store {
     /// Writes `body` as the file of `kind` about `query`, making the directory;
     /// its checksum. O(n) for n bytes.
     pub fn write(&self, kind: &str, query: &[u8], body: &[u8]) -> io::Result<u64> {
+        self.write_with(kind, query, |out| {
+            out.0.extend_from_slice(body);
+            Ok(())
+        })
+    }
+
+    /// Writes a framed file of `kind` about `query` by streaming the body
+    /// directly into the output buffer, avoiding an intermediate copy.
+    /// O(n) for n bytes.
+    pub fn write_with(
+        &self,
+        kind: &str,
+        query: &[u8],
+        write_body: impl FnOnce(&mut Writer) -> io::Result<()>,
+    ) -> io::Result<u64> {
         let (path, key) = self.place(kind, query);
-        let (data, sum) = framed(&[&key, body]);
-        if data.len() as u64 > MAX_SIZE {
+        let mut out = Writer(Vec::with_capacity(HEADER + key.len() + 4096));
+        out.0.extend_from_slice(MAGIC);
+        out.0.extend_from_slice(&FORMAT.to_le_bytes());
+        out.0.extend_from_slice(&[0; 16]);
+        out.0.extend_from_slice(&key);
+        write_body(&mut out)?;
+        let length = out.0.len() - HEADER;
+        if out.0.len() as u64 > MAX_SIZE {
             return Err(io::Error::from(ErrorKind::FileTooLarge));
         }
+        let sum = checksum(&out.0[HEADER..]);
+        out.0[8..16].copy_from_slice(&(length as u64).to_le_bytes());
+        out.0[16..24].copy_from_slice(&sum.to_le_bytes());
         fs::create_dir_all(&self.dir)?;
         static WRITES: AtomicU64 = AtomicU64::new(0);
         let write = WRITES.fetch_add(1, Ordering::Relaxed);
@@ -171,7 +201,7 @@ impl Store {
         let temporary = format!("{NAME}{process}-{write}-{nanos}.tmp");
         let temporary = self.dir.join(temporary);
         let written = File::create_new(&temporary).and_then(|mut file| {
-            let written = file.write_all(&data);
+            let written = file.write_all(&out.0);
             let renamed = written.and_then(|()| fs::rename(&temporary, &path));
             renamed.inspect_err(|_| drop(fs::remove_file(&temporary)))
         });
@@ -253,21 +283,6 @@ fn regular(meta: Metadata) -> io::Result<Metadata> {
         true => Ok(meta),
         false => Err(io::Error::from(ErrorKind::InvalidInput)),
     }
-}
-
-/// A file's bytes, the header, then the payload's `parts`, and its checksum.
-/// O(n) for n bytes.
-pub(super) fn framed(parts: &[&[u8]]) -> (Vec<u8>, u64) {
-    let length: usize = parts.iter().map(|part| part.len()).sum();
-    let mut out = Vec::with_capacity(HEADER + length);
-    out.extend(MAGIC);
-    out.extend(FORMAT.to_le_bytes());
-    out.extend((length as u64).to_le_bytes());
-    out.extend([0; 8]);
-    parts.iter().for_each(|part| out.extend_from_slice(part));
-    let sum = checksum(&out[HEADER..]);
-    out[HEADER - 8..HEADER].copy_from_slice(&sum.to_le_bytes());
-    (out, sum)
 }
 
 /// Checks the header of a file's bytes, and its payload against it; the

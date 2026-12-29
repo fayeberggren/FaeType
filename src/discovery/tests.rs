@@ -3869,9 +3869,9 @@ fn reads_the_faces_of_a_file_within_one_budget() {
     let named = write(&vec![Sfnt::read(&named, 0).unwrap(); 16]).unwrap();
     let font = font(&spec("Shared", "abc"));
     let mut face = Sfnt::read(&font, 0).unwrap();
-    let mut post = face.tables[&Tag::new(b"post")].to_vec();
-    post.resize(3_000_000, 0);
-    face.tables.insert(Tag::new(b"post"), post.into());
+    let mut cmap = face.tables[&Tag::new(b"cmap")].to_vec();
+    cmap.resize(3_000_000, 0);
+    face.tables.insert(Tag::new(b"cmap"), cmap.into());
     let plain = write(&vec![face; 16]).unwrap();
     let packed = to_woff2(&plain).unwrap();
     let root = TempDir::new("budget");

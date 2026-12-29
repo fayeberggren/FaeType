@@ -428,6 +428,7 @@ impl FontCollection {
 
     /// Every face that `<selectfont>` keeps, in the order of the walk. O(1) once
     /// the list is there, as after a scan; else as for a new query.
+    #[inline]
     pub fn faces(&self) -> &[FaceRecord] {
         self.list().records()
     }

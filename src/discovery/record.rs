@@ -33,8 +33,9 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,7 +45,7 @@ use crate::container::{self, Format};
 use crate::outline::glyf;
 use crate::tables::glyf::Loca;
 use crate::tables::metrics::{self, Head, Header, Os2, Post};
-use crate::tables::name::{self, Names};
+use crate::tables::name;
 use crate::tables::var::Fvar;
 use crate::tables::{MAX_TABLES, Tag, cmap, u16_at, u32_at};
 
@@ -177,6 +178,7 @@ pub(crate) struct Span {
 }
 
 impl Span {
+    #[inline]
     pub fn range(self) -> std::ops::Range<usize> {
         self.start as usize..self.start as usize + self.len as usize
     }
@@ -191,17 +193,38 @@ pub(crate) const INSTANCE_ENTRY: usize = 4 + 2 + 4 * 4;
 pub(crate) const TAG_ENTRY: usize = 4;
 
 /// The strings and variable-length parts of face records, which the
-/// records of one font file, or of one index cache file, share: their
-/// strings one after another in `text`, and in `data` their files' paths,
-/// family name and named instance lists, script tags, and [`Coverage`]
-/// blocks.
+/// records of one font file, one walk, or one index cache file share: their
+/// strings one after another in `text`, and in `data` (at `data_base..data_base + data_len`)
+/// their files' paths, family name and named instance lists, script tags, and
+/// [`Coverage`] blocks.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Records {
     pub text: String,
     pub data: Vec<u8>,
+    /// Start offset of logical data inside `self.data` (0 for freshly scanned
+    /// records; non-zero when `self.data` reuses a `Stored` buffer zero-copy).
+    data_base: usize,
+    data_len: usize,
 }
 
 impl Records {
+    /// Builds `Records` reusing a raw cache file buffer `raw` whose logical
+    /// `data` bytes occupy `data_base..data_base + data_len`. O(1).
+    pub fn from_backed(text: String, raw: Vec<u8>, data_base: usize, data_len: usize) -> Records {
+        Records {
+            text,
+            data: raw,
+            data_base,
+            data_len,
+        }
+    }
+
+    /// Logical data bytes slice. O(1).
+    #[inline]
+    pub fn data_slice(&self) -> &[u8] {
+        &self.data[self.data_base..self.data_base + self.data_len]
+    }
+
     /// Appends `string`, of at most [`MAX_NAME_BYTES`]. O(its length).
     pub fn push_str(&mut self, string: &str) -> Str {
         let start = self.text.len() as u32;
@@ -212,17 +235,34 @@ impl Records {
         }
     }
 
-    /// Appends `bytes`. O(their length).
+    /// Appends `bytes`. O(their length), or O(existing data + their length)
+    /// when detaching from a shared cache backing buffer.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Span {
+        if self.data_base != 0 || self.data_len != self.data.len() {
+            let mut owned = Vec::with_capacity(self.data_len + bytes.len());
+            owned.extend_from_slice(&self.data[self.data_base..self.data_base + self.data_len]);
+            self.data = owned;
+            self.data_base = 0;
+        }
         let start = self.data.len() as u32;
         self.data.extend_from_slice(bytes);
+        self.data_len = self.data.len();
         Span {
             start,
             len: bytes.len() as u32,
         }
     }
 
+    /// Updates `data_len` after direct mutation of `self.data` (e.g. coverage
+    /// finish). O(1).
+    #[inline]
+    pub fn sync_data_len(&mut self) {
+        debug_assert_eq!(self.data_base, 0);
+        self.data_len = self.data.len();
+    }
+
     /// The string `at`, `None` for none or one past the text. O(1).
+    #[inline]
     pub fn str(&self, at: Str) -> Option<&str> {
         if at.len == u16::MAX {
             return None;
@@ -232,8 +272,9 @@ impl Records {
     }
 
     /// The bytes `at`, none past the data. O(1).
+    #[inline]
     pub fn bytes(&self, at: Span) -> &[u8] {
-        self.data.get(at.range()).unwrap_or_default()
+        self.data_slice().get(at.range()).unwrap_or_default()
     }
 }
 
@@ -289,38 +330,46 @@ pub struct FaceRecord {
 }
 
 impl FaceRecord {
+    #[inline]
     pub fn path(&self) -> &Path {
         Path::new(OsStr::from_bytes(self.records.bytes(self.parts.path)))
     }
 
     /// Name IDs 1, 2, 16, 17, 21, and 22 in the record [`name::name`]
     /// prefers.
+    #[inline]
     pub fn family(&self) -> Option<&str> {
         self.records.str(self.parts.names[0])
     }
 
+    #[inline]
     pub fn subfamily(&self) -> Option<&str> {
         self.records.str(self.parts.names[1])
     }
 
+    #[inline]
     pub fn typographic_family(&self) -> Option<&str> {
         self.records.str(self.parts.names[2])
     }
 
+    #[inline]
     pub fn typographic_subfamily(&self) -> Option<&str> {
         self.records.str(self.parts.names[3])
     }
 
+    #[inline]
     pub fn wws_family(&self) -> Option<&str> {
         self.records.str(self.parts.names[4])
     }
 
+    #[inline]
     pub fn wws_subfamily(&self) -> Option<&str> {
         self.records.str(self.parts.names[5])
     }
 
     /// Every distinct string of name IDs 16, 21, and 1 in any language,
     /// in that order: the names the family index finds the face by.
+    #[inline]
     pub fn family_names(&self) -> impl ExactSizeIterator<Item = &str> + Clone {
         let records = &*self.records;
         records
@@ -370,6 +419,7 @@ impl FaceRecord {
         false
     }
 
+    #[inline]
     pub fn coverage(&self) -> Coverage<'_> {
         Coverage {
             block: self.records.bytes(self.parts.coverage),
@@ -378,6 +428,7 @@ impl FaceRecord {
 }
 
 /// The string a [`NAME_ENTRY`] or [`INSTANCE_ENTRY`] starts with. O(1).
+#[inline]
 pub(crate) fn name_entry(entry: &[u8]) -> Str {
     Str {
         start: u32::from_le_bytes(array(entry)),
@@ -386,6 +437,7 @@ pub(crate) fn name_entry(entry: &[u8]) -> Str {
 }
 
 /// The first `N` bytes of `bytes`, zeros when it is shorter. O(N).
+#[inline]
 fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     bytes
         .get(..N)
@@ -482,14 +534,17 @@ impl std::fmt::Debug for Coverage<'_> {
 }
 
 impl<'a> Coverage<'a> {
+    #[inline]
     fn u16(&self, at: usize) -> u16 {
         u16::from_le_bytes(array(self.block.get(at..).unwrap_or_default()))
     }
 
+    #[inline]
     fn u64(&self, at: usize) -> u64 {
         u64::from_le_bytes(array(self.block.get(at..).unwrap_or_default()))
     }
 
+    #[inline]
     fn words(&self) -> usize {
         usize::from(self.block.first().copied().unwrap_or(0))
     }
@@ -537,6 +592,7 @@ impl<'a> Coverage<'a> {
     }
 
     /// The number of pages with a covered code point.
+    #[inline]
     pub fn page_count(&self) -> usize {
         usize::from(self.u16(1))
     }
@@ -556,11 +612,12 @@ impl<'a> Coverage<'a> {
     }
 
     /// The block's bytes.
+    #[inline]
     pub(crate) fn block(&self) -> &'a [u8] {
         self.block
     }
 
-    /// Whether `block` is a coverage block as [`Builder::finish`] writes
+    /// Whether `block` is a coverage block as [`CoverageBuilder::finish`] writes
     /// it. O(W + B) for its W words and B pages of bits.
     pub(crate) fn valid(block: &[u8]) -> bool {
         let [words, low, high, rest @ ..] = block else {
@@ -604,70 +661,109 @@ impl<'a> Coverage<'a> {
     }
 }
 
-/// A dense coverage bitset reused between faces, which [`Builder::finish`]
-/// writes out as a [`Coverage`] block.
-pub(crate) struct Builder {
-    pages: Vec<[u64; 4]>,
-    touched: Vec<u16>,
+/// Sparse coverage bitset (8.7 KiB index + touched pages), separated from
+/// `Builder`'s scratch buffers so coverage building borrows disjoint fields.
+struct CoverageBuilder {
+    index: Box<[u16; PAGES]>,
+    pages: Vec<(u16, [u64; 4])>,
 }
 
-impl Default for Builder {
-    fn default() -> Builder {
-        Builder {
-            pages: vec![[0; 4]; PAGES],
-            touched: Vec::new(),
+impl Default for CoverageBuilder {
+    fn default() -> CoverageBuilder {
+        CoverageBuilder {
+            index: vec![u16::MAX; PAGES]
+                .into_boxed_slice()
+                .try_into()
+                .expect("PAGES"),
+            pages: Vec::with_capacity(64),
         }
     }
 }
 
-impl Builder {
-    /// Covers `first` to `last` inclusive, clamped to the code space.
-    /// O(pages spanned).
-    pub fn add(&mut self, first: u32, last: u32) {
+impl CoverageBuilder {
+    #[inline]
+    fn page_mut(&mut self, page: usize) -> &mut [u64; 4] {
+        let idx = self.index[page];
+        if idx == u16::MAX {
+            let n = self.pages.len() as u16;
+            self.index[page] = n;
+            self.pages.push((page as u16, [0; 4]));
+            &mut self.pages[n as usize].1
+        } else {
+            &mut self.pages[idx as usize].1
+        }
+    }
+
+    #[inline]
+    fn set_in_page(bits: &mut [u64; 4], low: u32, high: u32) {
+        let w0 = (low >> 6) as usize;
+        let w1 = (high >> 6) as usize;
+        let lo_bit = low & 63;
+        let hi_bit = high & 63;
+        if w0 == w1 {
+            let count = hi_bit - lo_bit + 1;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << lo_bit
+            };
+            bits[w0] |= mask;
+        } else {
+            bits[w0] |= u64::MAX << lo_bit;
+            for b in &mut bits[w0 + 1..w1] {
+                *b = u64::MAX;
+            }
+            bits[w1] |= u64::MAX >> (63 - hi_bit);
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, first: u32, last: u32) {
         let last = last.min(0x10_ffff);
         if first > last {
             return;
         }
-        for page in first >> 8..=last >> 8 {
-            let bits = &mut self.pages[page as usize];
-            if *bits == [0; 4] {
-                self.touched.push(page as u16);
-            }
-            let low = first.max(page << 8) & 0xff;
-            let high = last.min(page << 8 | 0xff) & 0xff;
-            for (word, bits) in bits.iter_mut().enumerate() {
-                let (start, end) = (word as u32 * 64, word as u32 * 64 + 63);
-                if high < start || low > end {
-                    continue;
-                }
-                let (from, to) = (low.max(start) - start, high.min(end) - start);
-                let ones = if to - from == 63 {
-                    u64::MAX
-                } else {
-                    ((1u64 << (to - from + 1)) - 1) << from
-                };
-                *bits |= ones;
-            }
+        if first == last {
+            let bits = self.page_mut((first >> 8) as usize);
+            bits[((first & 0xff) >> 6) as usize] |= 1u64 << (first & 63);
+            return;
         }
+        let first_page = first >> 8;
+        let last_page = last >> 8;
+        if first_page == last_page {
+            let bits = self.page_mut(first_page as usize);
+            Self::set_in_page(bits, first & 0xff, last & 0xff);
+            return;
+        }
+        let bits = self.page_mut(first_page as usize);
+        Self::set_in_page(bits, first & 0xff, 255);
+        for page in first_page + 1..last_page {
+            *self.page_mut(page as usize) = [u64::MAX; 4];
+        }
+        let bits = self.page_mut(last_page as usize);
+        Self::set_in_page(bits, 0, last & 0xff);
     }
 
-    /// Writes the coverage so far to `data` as a [`Coverage`] block, and
-    /// empties the builder. O(t log t) for t pages touched.
-    pub fn finish(&mut self, data: &mut Vec<u8>) -> Span {
+    fn finish(&mut self, data: &mut Vec<u8>) -> Span {
         let start = data.len();
-        self.touched.sort_unstable();
-        if let Some(&last) = self.touched.last() {
+        if !self.pages.is_empty() {
+            self.pages.sort_unstable_by_key(|&(page, _)| page);
+            let last = self.pages.last().expect("non-empty").0;
             let words = usize::from(last) / 64 + 1;
             let (mut present, mut full) = ([0u64; WORDS], [0u64; WORDS]);
-            for &page in &self.touched {
+            let mut partial = 0usize;
+            for &(page, bits) in &self.pages {
                 let (word, bit) = (usize::from(page) / 64, page % 64);
                 present[word] |= 1 << bit;
-                if self.pages[usize::from(page)] == [u64::MAX; 4] {
+                if bits == [u64::MAX; 4] {
                     full[word] |= 1 << bit;
+                } else {
+                    partial += 1;
                 }
             }
+            data.reserve(3 + 18 * words + 32 * partial);
             data.push(words as u8);
-            data.extend_from_slice(&(self.touched.len() as u16).to_le_bytes());
+            data.extend_from_slice(&(self.pages.len() as u16).to_le_bytes());
             for word in present[..words].iter().chain(&full[..words]) {
                 data.extend_from_slice(&word.to_le_bytes());
             }
@@ -676,21 +772,40 @@ impl Builder {
                 data.extend_from_slice(&before.to_le_bytes());
                 before += (present & !full).count_ones() as u16;
             }
-            for &page in &self.touched {
-                let bits = std::mem::take(&mut self.pages[usize::from(page)]);
+            for &(page, bits) in &self.pages {
+                self.index[usize::from(page)] = u16::MAX;
                 if bits != [u64::MAX; 4] {
                     for word in bits {
                         data.extend_from_slice(&word.to_le_bytes());
                     }
                 }
             }
-            self.touched.clear();
+            self.pages.clear();
         }
         Span {
             start: start as u32,
             len: (data.len() - start) as u32,
         }
     }
+}
+
+/// A sparse coverage bitset and reusable file-reading scratch buffers shared
+/// across faces of a walk, whose coverage [`CoverageBuilder::finish`] writes out as a
+/// [`Coverage`] block.
+#[derive(Default)]
+pub(crate) struct Builder {
+    cov: CoverageBuilder,
+    /// Reusable coalesced read window for sfnt metadata tables.
+    window: Vec<u8>,
+    /// Reusable table read buffers (avoid per-table heap allocations).
+    name_buf: Vec<u8>,
+    cmap_buf: Vec<u8>,
+    fvar_buf: Vec<u8>,
+    scratch: Vec<u8>,
+    /// Reusable decoded name string scratch.
+    name_str: String,
+    /// Reusable list entry scratch.
+    list_buf: Vec<u8>,
 }
 
 /// Why a file yields no records.
@@ -724,6 +839,7 @@ pub struct FileFaces {
     pub failed: usize,
 }
 
+#[cfg(test)]
 impl FileFaces {
     /// The faces with `records`, where their parts lie, shared. O(f) for
     /// f faces.
@@ -735,17 +851,41 @@ impl FileFaces {
     }
 }
 
+/// Reads `buf.len()` bytes at `offset` from `file` via positioned `pread`,
+/// avoiding `lseek` syscalls. O(length).
+fn read_at_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => {
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// A font file read in place, within a budget of bytes.
 struct Source {
     file: File,
     length: u64,
     /// The bytes still to be read, `None` once a read has asked for more.
     budget: Option<u64>,
+    /// Initial bytes read at offset 0 (sfnt header + typical table directory).
+    head: [u8; 512],
+    head_len: usize,
+    /// Cached coalesced read windows inside `Builder::window`: `(file_start, buf_start, len)`.
+    windows: [(u64, usize, usize); 4],
+    window_count: usize,
 }
 
 impl Source {
     /// Takes `length` bytes from the budget, an error past it, as every read
     /// after that is. O(1).
+    #[inline]
     fn spend(&mut self, length: u64) -> io::Result<()> {
         let budget = self.budget.and_then(|left| left.checked_sub(length));
         self.budget = budget;
@@ -753,20 +893,130 @@ impl Source {
         budget.map(drop).ok_or_else(spent)
     }
 
-    /// `length` bytes at `offset`, `None` past the end; an error past the
-    /// budget. O(length).
-    fn read(&mut self, offset: u64, length: usize) -> io::Result<Option<Vec<u8>>> {
-        if offset
-            .checked_add(length as u64)
-            .is_none_or(|end| end > self.length)
-        {
+    /// Reads `length` bytes at `offset` into `out`, using cached head/window
+    /// bytes when covered, else a single `pread`. O(length).
+    fn read_into(&mut self, offset: u64, out: &mut [u8], window: &[u8]) -> io::Result<bool> {
+        let length = out.len();
+        let Some(end) = offset.checked_add(length as u64) else {
+            return Ok(false);
+        };
+        if end > self.length {
+            return Ok(false);
+        }
+        self.spend(length as u64)?;
+        if end <= self.head_len as u64 {
+            out.copy_from_slice(&self.head[offset as usize..end as usize]);
+            return Ok(true);
+        }
+        for &(w_start, b_start, w_len) in &self.windows[..self.window_count] {
+            if offset >= w_start && end <= w_start + w_len as u64 {
+                let rel = (offset - w_start) as usize;
+                out.copy_from_slice(&window[b_start + rel..b_start + rel + length]);
+                return Ok(true);
+            }
+        }
+        read_at_exact(&self.file, offset, out)?;
+        Ok(true)
+    }
+
+    /// Returns a slice of `length` bytes at `offset` (from `window` or freshly
+    /// read into `scratch`). O(length).
+    fn read_slice<'b>(
+        &mut self,
+        offset: u64,
+        length: usize,
+        window: &'b [u8],
+        scratch: &'b mut Vec<u8>,
+    ) -> io::Result<Option<&'b [u8]>> {
+        let Some(end) = offset.checked_add(length as u64) else {
+            return Ok(None);
+        };
+        if end > self.length {
             return Ok(None);
         }
         self.spend(length as u64)?;
-        self.file.seek(SeekFrom::Start(offset))?;
-        let mut out = vec![0; length];
-        self.file.read_exact(&mut out)?;
-        Ok(Some(out))
+        for &(w_start, b_start, w_len) in &self.windows[..self.window_count] {
+            if offset >= w_start && end <= w_start + w_len as u64 {
+                let rel = (offset - w_start) as usize;
+                return Ok(Some(&window[b_start + rel..b_start + rel + length]));
+            }
+        }
+        scratch.resize(length, 0);
+        if end <= self.head_len as u64 {
+            scratch.copy_from_slice(&self.head[offset as usize..end as usize]);
+        } else {
+            read_at_exact(&self.file, offset, scratch)?;
+        }
+        Ok(Some(scratch.as_slice()))
+    }
+
+    /// Reads `length` bytes at `offset` into an owned `Vec<u8>`. O(length).
+    fn read_vec(
+        &mut self,
+        offset: u64,
+        length: usize,
+        window: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        let mut out = vec![0u8; length];
+        match self.read_into(offset, &mut out, window)? {
+            true => Ok(Some(out)),
+            false => Ok(None),
+        }
+    }
+
+    /// Prefetches up to 4 coalesced byte windows covering `spans` (ignoring
+    /// spans already in `head` or past 64 KiB) into `window_buf` so table
+    /// reads hit memory with minimal syscalls. O(s log s + bytes read).
+    fn prefetch(&mut self, spans: &mut [(u64, u32)], count: usize, window_buf: &mut Vec<u8>) {
+        self.window_count = 0;
+        window_buf.clear();
+        let spans = &mut spans[..count];
+        // Insertion sort on <= 11 entries.
+        for i in 1..spans.len() {
+            let mut j = i;
+            while j > 0 && spans[j - 1].0 > spans[j].0 {
+                spans.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        // Merge nearby spans (gap <= 4096, chunk <= 65536).
+        let mut merged = [(0u64, 0u64); 4];
+        let mut mcount = 0usize;
+        for &(start, len) in spans.iter() {
+            let end = start + u64::from(len);
+            if len == 0 || end <= self.head_len as u64 || end > self.length || len > 65536 {
+                continue;
+            }
+            if mcount > 0 {
+                let last = &mut merged[mcount - 1];
+                if start <= last.1 + 4096 && end.max(last.1) - last.0 <= 65536 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            if mcount < merged.len() {
+                merged[mcount] = (start, end);
+                mcount += 1;
+            }
+        }
+        // Only coalesce chunks that actually cover 2+ spans or save syscalls cleanly.
+        let total: usize = merged[..mcount]
+            .iter()
+            .map(|&(s, e)| (e - s) as usize)
+            .sum();
+        if total == 0 {
+            return;
+        }
+        window_buf.resize(total, 0);
+        let mut pos = 0usize;
+        for &(start, end) in &merged[..mcount] {
+            let len = (end - start) as usize;
+            if read_at_exact(&self.file, start, &mut window_buf[pos..pos + len]).is_ok() {
+                self.windows[self.window_count] = (start, pos, len);
+                self.window_count += 1;
+                pos += len;
+            }
+        }
     }
 }
 
@@ -788,14 +1038,104 @@ const READ: [Tag; 11] = [
     Tag::new(b"post"),
 ];
 
+/// Indices into [`KnownTables`] for the 22 OpenType tags discovery inspects.
+const T_HHEA: usize = 0;
+const T_HMTX: usize = 1;
+const T_HEAD: usize = 2;
+const T_MAXP: usize = 3;
+const T_LOCA: usize = 4;
+const T_GLYF: usize = 5;
+const T_NAME: usize = 6;
+const T_OS2: usize = 7;
+const T_POST: usize = 8;
+const T_FVAR: usize = 9;
+const T_CMAP: usize = 10;
+const T_FPGM: usize = 11;
+const T_GSUB: usize = 12;
+const T_GPOS: usize = 13;
+const T_COLR: usize = 14;
+const T_SVG: usize = 15;
+const T_CBDT: usize = 16;
+const T_CBLC: usize = 17;
+const T_SBIX: usize = 18;
+const T_MORX: usize = 19;
+const T_CFF: usize = 20;
+const T_CFF2: usize = 21;
+const KNOWN_COUNT: usize = 22;
+
+#[inline]
+fn known_slot(tag: [u8; 4]) -> Option<usize> {
+    Some(match &tag {
+        b"hhea" => T_HHEA,
+        b"hmtx" => T_HMTX,
+        b"head" => T_HEAD,
+        b"maxp" => T_MAXP,
+        b"loca" => T_LOCA,
+        b"glyf" => T_GLYF,
+        b"name" => T_NAME,
+        b"OS/2" => T_OS2,
+        b"post" => T_POST,
+        b"fvar" => T_FVAR,
+        b"cmap" => T_CMAP,
+        b"fpgm" => T_FPGM,
+        b"GSUB" => T_GSUB,
+        b"GPOS" => T_GPOS,
+        b"COLR" => T_COLR,
+        b"SVG " => T_SVG,
+        b"CBDT" => T_CBDT,
+        b"CBLC" => T_CBLC,
+        b"sbix" => T_SBIX,
+        b"morx" => T_MORX,
+        b"CFF " => T_CFF,
+        b"CFF2" => T_CFF2,
+        _ => return None,
+    })
+}
+
+/// Fixed-slot table directory for an sfnt face, built in one pass with zero
+/// heap allocations or sorting. Offsets and lengths fit in `u32` (`MAX_FILE`
+/// is 256 MiB); `present` bitmask marks valid entries.
+#[derive(Clone, Copy, Default)]
+struct KnownTables {
+    present: u32,
+    slots: [(u32, u32); KNOWN_COUNT],
+}
+
+impl KnownTables {
+    #[inline]
+    fn get(&self, slot: usize) -> Option<(u64, u32)> {
+        ((self.present >> slot) & 1 != 0).then(|| {
+            let (off, len) = self.slots[slot];
+            (u64::from(off), len)
+        })
+    }
+
+    #[inline]
+    fn set(&mut self, slot: usize, offset: u32, length: u32) {
+        self.present |= 1u32 << slot;
+        self.slots[slot] = (offset, length);
+    }
+}
+
+type CmapKey = (u64, u32, u16, u16, bool);
+type ScriptsKey = (Option<(u64, u32)>, Option<(u64, u32)>);
+
+/// Cached shared-table results across faces of one TrueType/OpenType collection
+/// (such as Noto CJK TTCs), avoiding re-parsing identical `cmap` or script
+/// tables while still accounting for the file's read budget.
+#[derive(Default)]
+struct TtcCache {
+    cmaps: Vec<(CmapKey, Option<Span>)>,
+    scripts: Vec<(ScriptsKey, Span)>,
+}
+
 /// The records of the font file at `path`, of `size` bytes and modified at
 /// `mtime`, its coverage built in `builder`, their parts written to
 /// `records`, whose data holds the path at `path_at`; the records read
-/// them once [`FileFaces::share`] gives them `records`.
-/// O(f × (t log t + r log r) + B + s + n) for f faces of t tables and r
-/// name records, B bytes read, bounded by the read budget, or decoded, once
-/// for all faces, and the `cmap` walks' s segments and n code points, bounded
-/// by B.
+/// them once shared with `records`.
+/// O(f × (t + r) + B + s + n) for f faces of t tables and r name records,
+/// B bytes read, bounded by the read budget, or decoded, once for all faces,
+/// and the `cmap` walks' s segments and n code points, bounded by B.
 pub(crate) fn read_file(
     path: &Path,
     size: u64,
@@ -808,23 +1148,41 @@ pub(crate) fn read_file(
         return Err(FileError::TooLarge);
     }
     let (file, _) = store::open_regular(path)?;
+    let mut head = [0u8; 512];
+    let head_len = size.min(head.len() as u64) as usize;
+    if head_len < 12 {
+        return Err(FileError::NotFont);
+    }
+    read_at_exact(&file, 0, &mut head[..head_len])?;
     let mut source = Source {
         file,
         length: size,
         budget: Some(4 * size + (16 << 20)),
+        head,
+        head_len,
+        windows: [(0, 0, 0); 4],
+        window_count: 0,
     };
-    let header = source.read(0, 12)?.ok_or(FileError::NotFont)?;
-    let format = container::format(&header).map_err(|_| FileError::NotFont)?;
+    source.spend(12)?;
+    let format = container::format(&source.head[..12]).map_err(|_| FileError::NotFont)?;
     let mut out = FileFaces::default();
-    let file = (path_at, size, mtime);
-    // Adds the record of the face that has the tables of `list`. Once the
-    // budget is spent, each face that asks for more fails.
+    let file_info = (path_at, size, mtime);
+    let mut ttc = TtcCache::default();
     let mut record = |source: &mut Source,
                       index: u32,
                       list: Result<Option<List>, FileError>,
-                      out: &mut FileFaces| {
+                      out: &mut FileFaces,
+                      builder: &mut Builder,
+                      ttc: Option<&mut TtcCache>| {
         let read = list.and_then(|list| match list {
-            Some(list) => face(&mut Tables { source, list }, file, index, records, builder),
+            Some(list) => face(
+                &mut Tables { source, list },
+                file_info,
+                index,
+                records,
+                builder,
+                ttc,
+            ),
             None => Ok(None),
         });
         match read {
@@ -836,14 +1194,14 @@ pub(crate) fn read_file(
     };
     match format {
         Format::Sfnt => {
-            let list = directory(&mut source, 0);
-            record(&mut source, 0, list, &mut out)?;
+            let list = directory(&mut source, 0, builder, true);
+            record(&mut source, 0, list, &mut out, builder, None)?;
         }
         Format::Collection => {
-            let declared = u32_at(&header, 8).unwrap_or(0);
+            let declared = u32_at(&source.head[..12], 8).unwrap_or(0);
             let count = declared.min(MAX_FACES);
             out.failed += (declared - count) as usize;
-            let Some(offsets) = source.read(12, 4 * count as usize)? else {
+            let Some(offsets) = source.read_vec(12, 4 * count as usize, &[])? else {
                 return Ok(FileFaces {
                     faces: Vec::new(),
                     failed: 1,
@@ -851,14 +1209,16 @@ pub(crate) fn read_file(
             };
             for index in 0..count {
                 let offset = u32_at(&offsets, 4 * index as usize).expect("read with the count");
-                let list = directory(&mut source, u64::from(offset));
-                record(&mut source, index, list, &mut out)?;
+                let list = directory(&mut source, u64::from(offset), builder, false);
+                record(&mut source, index, list, &mut out, builder, Some(&mut ttc))?;
             }
         }
         // A part of another file, without a name or a character map.
         Format::Cff => return Err(FileError::NotFont),
         Format::Woff | Format::Woff2 => {
-            let data = source.read(0, size as usize)?.ok_or(FileError::NotFont)?;
+            let data = source
+                .read_vec(0, size as usize, &[])?
+                .ok_or(FileError::NotFont)?;
             let declared = container::faces(&data).unwrap_or(0);
             let count = declared.min(MAX_FACES);
             out.failed += (declared - count) as usize;
@@ -870,10 +1230,10 @@ pub(crate) fn read_file(
                 out.failed += count as usize;
                 return Ok(out);
             };
-            for (index, face) in (0..count).zip(faces) {
-                let face = face.ok().filter(|face| known_version(face.flavor));
-                let list = face.map(|face| List::Decoded(face.tables));
-                record(&mut source, index, Ok(list), &mut out)?;
+            for (index, decoded) in (0..count).zip(faces) {
+                let decoded = decoded.ok().filter(|face| known_version(face.flavor));
+                let list = decoded.map(|face| List::Decoded(face.tables));
+                record(&mut source, index, Ok(list), &mut out, builder, None)?;
             }
         }
     }
@@ -890,14 +1250,10 @@ fn known_version(version: u32) -> bool {
     .contains(&version)
 }
 
-/// A face's tables, sorted by tag, of two with one tag the first kept, as
-/// [`Font::table`](crate::tables::Font::table) finds them.
+/// A face's tables: fixed known slots for an sfnt file, or decoded WOFF/WOFF2
+/// tables sorted by tag.
 enum List<'s> {
-    /// Its directory's records, to be read in place, those outside the file
-    /// dropped.
-    File(Vec<(Tag, u64, u32)>),
-    /// Decoded from a WOFF or WOFF2 file, only the tables of [`READ`] with
-    /// their data.
+    File(KnownTables),
     Decoded(Vec<container::Table<'s>>),
 }
 
@@ -908,73 +1264,179 @@ struct Tables<'s> {
 }
 
 impl Tables<'_> {
-    /// Where table `tag` is in the list, by binary search. O(log t) for t
-    /// tables.
-    fn find(&self, tag: &[u8; 4]) -> Option<usize> {
+    fn find_decoded(&self, tag: &[u8; 4]) -> Option<usize> {
         let tag = Tag::new(tag);
         match &self.list {
-            List::File(records) => records.binary_search_by_key(&tag, |r| r.0).ok(),
             List::Decoded(tables) => tables.binary_search_by_key(&tag, |t| t.tag).ok(),
+            List::File(_) => None,
         }
     }
 
-    fn has(&self, tag: &[u8; 4]) -> bool {
-        self.find(tag).is_some()
-    }
-
-    /// Table `tag`'s length. O(log t).
-    fn length(&self, tag: &[u8; 4]) -> Option<u32> {
-        let at = self.find(tag)?;
-        Some(match &self.list {
-            List::File(records) => records[at].2,
-            List::Decoded(tables) => tables[at].length,
-        })
-    }
-
-    /// Table `tag` whole. O(log t + its length).
-    fn table(&mut self, tag: &[u8; 4]) -> io::Result<Option<Vec<u8>>> {
-        let Some(at) = self.find(tag) else {
-            return Ok(None);
-        };
-        let length = match &self.list {
-            List::File(records) => records[at].2,
-            List::Decoded(tables) => tables[at].length,
-        };
-        self.read(at, tag, 0, length as usize)
-    }
-
-    /// `length` bytes from `start` of table `tag`, `None` past its end.
-    /// O(log t + length).
-    fn part(&mut self, tag: &[u8; 4], start: u64, length: usize) -> io::Result<Option<Vec<u8>>> {
-        match self.find(tag) {
-            Some(at) => self.read(at, tag, start, length),
-            None => Ok(None),
+    #[inline]
+    fn has(&self, slot: usize, tag: &[u8; 4]) -> bool {
+        match &self.list {
+            List::File(known) => (known.present >> slot) & 1 != 0,
+            List::Decoded(_) => self.find_decoded(tag).is_some(),
         }
     }
 
-    /// `length` bytes from `start` of the table at `at` in the list, `tag`,
-    /// which is one of [`READ`] where the tables are decoded; `None` past its
-    /// end. O(length).
-    fn read(
+    #[inline]
+    fn slot_info(&self, slot: usize) -> Option<(u64, u32)> {
+        match &self.list {
+            List::File(known) => known.get(slot),
+            List::Decoded(_) => None,
+        }
+    }
+
+    #[inline]
+    fn length(&self, slot: usize, tag: &[u8; 4]) -> Option<u32> {
+        match &self.list {
+            List::File(known) => known.get(slot).map(|(_, len)| len),
+            List::Decoded(tables) => Some(tables[self.find_decoded(tag)?].length),
+        }
+    }
+
+    /// Reads up to `buf.len()` bytes starting at `start` of table `(slot, tag)`,
+    /// returning the exact slice read, or `None` if absent or past its end.
+    /// O(length).
+    fn read_fixed<'a>(
         &mut self,
-        at: usize,
+        slot: usize,
         tag: &[u8; 4],
         start: u64,
-        length: usize,
-    ) -> io::Result<Option<Vec<u8>>> {
+        len: usize,
+        buf: &'a mut [u8],
+        window: &[u8],
+    ) -> io::Result<Option<&'a [u8]>> {
         match &self.list {
-            List::File(records) => {
-                let (_, offset, table) = records[at];
-                if start + length as u64 > u64::from(table) {
+            List::File(known) => {
+                let Some((offset, table_len)) = known.get(slot) else {
+                    return Ok(None);
+                };
+                if start + len as u64 > u64::from(table_len) {
                     return Ok(None);
                 }
-                self.source.read(offset + start, length)
+                match self
+                    .source
+                    .read_into(offset + start, &mut buf[..len], window)?
+                {
+                    true => Ok(Some(&buf[..len])),
+                    false => Ok(None),
+                }
             }
             List::Decoded(tables) => {
                 debug_assert!(READ.contains(&Tag::new(tag)), "a table decoded");
+                let Some(at) = self.find_decoded(tag) else {
+                    return Ok(None);
+                };
                 let data = tables[at].data.as_deref().unwrap_or_default();
                 let start = usize::try_from(start).ok();
-                let Some(part) = start.and_then(|start| data.get(start..)?.get(..length)) else {
+                let Some(part) = start.and_then(|s| data.get(s..)?.get(..len)) else {
+                    return Ok(None);
+                };
+                self.source.spend(len as u64)?;
+                buf[..len].copy_from_slice(part);
+                Ok(Some(&buf[..len]))
+            }
+        }
+    }
+
+    /// Reads the entire table `(slot, tag)` into `dst`, returning whether it
+    /// was present and readable. O(length).
+    fn read_table_into(
+        &mut self,
+        slot: usize,
+        tag: &[u8; 4],
+        window: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        dst.clear();
+        match &self.list {
+            List::File(known) => {
+                let Some((offset, length)) = known.get(slot) else {
+                    return Ok(false);
+                };
+                dst.resize(length as usize, 0);
+                self.source.read_into(offset, dst, window)
+            }
+            List::Decoded(tables) => {
+                debug_assert!(READ.contains(&Tag::new(tag)), "a table decoded");
+                let Some(at) = self.find_decoded(tag) else {
+                    return Ok(false);
+                };
+                let length = tables[at].length as usize;
+                let data = tables[at].data.as_deref().unwrap_or_default();
+                let Some(part) = data.get(..length) else {
+                    return Ok(false);
+                };
+                self.source.spend(length as u64)?;
+                dst.extend_from_slice(part);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Reads the entire table `(slot, tag)` into `scratch` or returns a slice
+    /// directly from `window`/decoded bytes. O(length).
+    fn table_slice<'b>(
+        &'b mut self,
+        slot: usize,
+        tag: &[u8; 4],
+        window: &'b [u8],
+        scratch: &'b mut Vec<u8>,
+    ) -> io::Result<Option<&'b [u8]>> {
+        match &self.list {
+            List::File(known) => {
+                let Some((offset, length)) = known.get(slot) else {
+                    return Ok(None);
+                };
+                self.source
+                    .read_slice(offset, length as usize, window, scratch)
+            }
+            List::Decoded(tables) => {
+                debug_assert!(READ.contains(&Tag::new(tag)), "a table decoded");
+                let Some(at) = self.find_decoded(tag) else {
+                    return Ok(None);
+                };
+                let length = tables[at].length as usize;
+                let data = tables[at].data.as_deref().unwrap_or_default();
+                let Some(part) = data.get(..length) else {
+                    return Ok(None);
+                };
+                self.source.spend(length as u64)?;
+                Ok(Some(part))
+            }
+        }
+    }
+
+    /// Reads `length` bytes from `start` of table `(slot, tag)` into an owned
+    /// `Vec<u8>`. O(length).
+    fn part_vec(
+        &mut self,
+        slot: usize,
+        tag: &[u8; 4],
+        start: u64,
+        length: usize,
+        window: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        match &self.list {
+            List::File(known) => {
+                let Some((offset, table_len)) = known.get(slot) else {
+                    return Ok(None);
+                };
+                if start + length as u64 > u64::from(table_len) {
+                    return Ok(None);
+                }
+                self.source.read_vec(offset + start, length, window)
+            }
+            List::Decoded(tables) => {
+                debug_assert!(READ.contains(&Tag::new(tag)), "a table decoded");
+                let Some(at) = self.find_decoded(tag) else {
+                    return Ok(None);
+                };
+                let data = tables[at].data.as_deref().unwrap_or_default();
+                let start = usize::try_from(start).ok();
+                let Some(part) = start.and_then(|s| data.get(s..)?.get(..length)) else {
                     return Ok(None);
                 };
                 self.source.spend(length as u64)?;
@@ -984,209 +1446,659 @@ impl Tables<'_> {
     }
 }
 
-/// The tables of the face whose directory is at `offset` of `source`;
-/// `None` when it is not an sfnt's or does not fit the file. O(t log t)
-/// for t tables.
-fn directory(source: &mut Source, offset: u64) -> Result<Option<List<'static>>, FileError> {
-    let Some(header) = source.read(offset, 12)? else {
+/// The known tables of the face whose directory is at `offset` of `source`;
+/// `None` when it is not an sfnt's or does not fit the file. When `prefetch`
+/// is true (single-face sfnt), coalesces nearby metadata table reads into
+/// `builder.window`. O(t) for t tables.
+fn directory(
+    source: &mut Source,
+    offset: u64,
+    builder: &mut Builder,
+    prefetch: bool,
+) -> Result<Option<List<'static>>, FileError> {
+    let mut header = [0u8; 12];
+    if !source.read_into(offset, &mut header, &[])? {
         return Ok(None);
-    };
+    }
     if !known_version(u32_at(&header, 0).expect("12 bytes")) {
         return Ok(None);
     }
     let count = usize::from(u16_at(&header, 4).expect("12 bytes"));
-    let Some(directory) = source.read(offset + 12, 16 * count)? else {
-        return Ok(None);
-    };
-    let count = count.min(MAX_TABLES.into());
-    let mut entries = Vec::with_capacity(count);
-    for entry in directory.chunks_exact(16).take(count) {
-        let tag = Tag(entry[..4].try_into().expect("16 bytes"));
-        let at = u64::from(u32_at(entry, 8).expect("16 bytes"));
-        let length = u32_at(entry, 12).expect("16 bytes");
-        if at + u64::from(length) <= source.length {
-            entries.push((tag, at, length));
+    let dir_bytes = 16 * count;
+    let dir_end = offset.checked_add(12 + dir_bytes as u64);
+    let mut known = KnownTables::default();
+    let cap = count.min(MAX_TABLES.into());
+    if dir_end.is_some_and(|end| end <= source.head_len as u64) {
+        source.spend(dir_bytes as u64)?;
+        let dir = &source.head[(offset + 12) as usize..(offset + 12) as usize + dir_bytes];
+        for entry in dir.chunks_exact(16).take(cap) {
+            let tag: [u8; 4] = entry[..4].try_into().expect("16 bytes");
+            if let Some(slot) = known_slot(tag)
+                && known.get(slot).is_none()
+            {
+                let at = u32_at(entry, 8).expect("16 bytes");
+                let length = u32_at(entry, 12).expect("16 bytes");
+                if u64::from(at) + u64::from(length) <= source.length {
+                    known.set(slot, at, length);
+                }
+            }
+        }
+    } else {
+        let Some(dir) = source.read_slice(offset + 12, dir_bytes, &[], &mut builder.scratch)?
+        else {
+            return Ok(None);
+        };
+        for entry in dir.chunks_exact(16).take(cap) {
+            let tag: [u8; 4] = entry[..4].try_into().expect("16 bytes");
+            if let Some(slot) = known_slot(tag)
+                && known.get(slot).is_none()
+            {
+                let at = u32_at(entry, 8).expect("16 bytes");
+                let length = u32_at(entry, 12).expect("16 bytes");
+                if u64::from(at) + u64::from(length) <= source.length {
+                    known.set(slot, at, length);
+                }
+            }
         }
     }
-    entries.sort_by_key(|entry| entry.0);
-    entries.dedup_by_key(|entry| entry.0);
-    Ok(Some(List::File(entries)))
+    if prefetch {
+        let mut spans = [(0u64, 0u32); 11];
+        let mut sc = 0usize;
+        let wanted = [
+            (T_HHEA, 36u32),
+            (T_HEAD, 54),
+            (T_MAXP, 6),
+            (T_OS2, 96),
+            (T_POST, 16),
+            (T_COLR, 2),
+            (T_GSUB, 128),
+            (T_GPOS, 128),
+            (T_NAME, u32::MAX),
+            (T_CMAP, u32::MAX),
+            (T_FVAR, u32::MAX),
+        ];
+        for (slot, cap) in wanted {
+            if let Some((at, len)) = known.get(slot) {
+                spans[sc] = (at, len.min(cap));
+                sc += 1;
+            }
+        }
+        source.prefetch(&mut spans, sc, &mut builder.window);
+    } else {
+        source.window_count = 0;
+    }
+    Ok(Some(List::File(known)))
+}
+
+/// Preference rank of a `name` record, matching [`name::name`]. O(1).
+#[inline]
+fn name_rank(platform: u16, encoding: u16, language: u16) -> Option<u8> {
+    match (platform, encoding, language) {
+        (3, 1 | 10, 0x409) => Some(0),
+        (3, 1 | 10, _) => Some(1),
+        (0, _, _) => Some(2),
+        (1, 0, 0) => Some(3),
+        _ => None,
+    }
+}
+
+/// Whether a `name` record is readable, matching [`name::Names`]. O(1).
+#[inline]
+fn name_readable(platform: u16, encoding: u16) -> bool {
+    matches!((platform, encoding), (3, 1 | 10) | (0, _) | (1, 0))
+}
+
+/// Decodes a `name` record's bytes into `out` (clearing `out` first), matching
+/// `tables::name::decode`. O(bytes).
+fn decode_name_into(platform: u16, language: u16, bytes: &[u8], out: &mut String) {
+    out.clear();
+    match (platform, language) {
+        (1, name::TURKISH) => {
+            out.reserve(bytes.len());
+            for &byte in bytes {
+                out.push(name::from_mac_turkish(byte).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+        }
+        (1, _) => {
+            out.reserve(bytes.len());
+            for &byte in bytes {
+                out.push(name::from_mac_roman(byte));
+            }
+        }
+        _ => {
+            // Fast path for ASCII UTF-16BE (99% of font family/subfamily names).
+            let pairs = bytes.chunks_exact(2);
+            out.reserve(pairs.len());
+            let mut ascii = true;
+            for pair in pairs.clone() {
+                if pair[0] != 0 || pair[1] >= 0x80 {
+                    ascii = false;
+                    break;
+                }
+                out.push(pair[1] as char);
+            }
+            if !ascii {
+                out.clear();
+                let units = pairs.map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+                for c in char::decode_utf16(units) {
+                    out.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+            }
+        }
+    }
+}
+
+/// Best matching `name` record metadata: `(rank, platform, language, start, len)`.
+type BestName = (u8, u16, u16, usize, usize);
+
+/// Single-pass `name` table extractor for the 6 fixed name IDs and the 3
+/// family-name IDs, avoiding full-table `Vec<Record>` allocation and sorting.
+struct FixedNames {
+    /// Best record for IDs `[1, 2, 16, 17, 21, 22]`.
+    best: [Option<BestName>; 6],
+    /// Total budget bytes of readable records for each of the 6 fixed IDs.
+    sizes: [u64; 6],
+    /// Readable records `(platform, language, start, len)` for `[16, 21, 1]`.
+    family: [Vec<(u16, u16, usize, usize)>; 3],
+    truncated: bool,
+}
+
+impl FixedNames {
+    /// Scans `table` in one pass. O(r) for r name records.
+    fn parse(table: &[u8]) -> Option<FixedNames> {
+        if table.len() < 6 {
+            return None;
+        }
+        let count = usize::from(u16_at(table, 2).ok()?);
+        let storage = usize::from(u16_at(table, 4).ok()?);
+        let mut out = FixedNames {
+            best: [None; 6],
+            sizes: [0; 6],
+            family: [Vec::new(), Vec::new(), Vec::new()],
+            truncated: false,
+        };
+        let max_records = (table.len() - 6) / 12;
+        let scan = count.min(max_records);
+        if scan < count {
+            out.truncated = true;
+        }
+        let mut at = 6usize;
+        for _ in 0..scan {
+            let platform = u16::from_be_bytes([table[at], table[at + 1]]);
+            let encoding = u16::from_be_bytes([table[at + 2], table[at + 3]]);
+            let language = u16::from_be_bytes([table[at + 4], table[at + 5]]);
+            let id = u16::from_be_bytes([table[at + 6], table[at + 7]]);
+            let length = usize::from(u16::from_be_bytes([table[at + 8], table[at + 9]]));
+            let offset = usize::from(u16::from_be_bytes([table[at + 10], table[at + 11]]));
+            at += 12;
+            let fixed_slot = match id {
+                name::FAMILY => 0,
+                name::SUBFAMILY => 1,
+                name::TYPOGRAPHIC_FAMILY => 2,
+                name::TYPOGRAPHIC_SUBFAMILY => 3,
+                name::WWS_FAMILY => 4,
+                name::WWS_SUBFAMILY => 5,
+                _ => continue,
+            };
+            if !name_readable(platform, encoding) {
+                continue;
+            }
+            let start = storage + offset;
+            out.sizes[fixed_slot] += 12 + length as u64;
+            if let Some(rank) = name_rank(platform, encoding, language)
+                && out.best[fixed_slot].is_none_or(|b| rank < b.0)
+            {
+                out.best[fixed_slot] = Some((rank, platform, language, start, length));
+            }
+            let fam_slot = match fixed_slot {
+                2 => Some(0), // TYPOGRAPHIC_FAMILY
+                4 => Some(1), // WWS_FAMILY
+                0 => Some(2), // FAMILY
+                _ => None,
+            };
+            if let Some(fs) = fam_slot
+                && length <= 2 * MAX_NAME_BYTES
+            {
+                out.family[fs].push((platform, language, start, length));
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Looks up one arbitrary `fvar` instance name ID in `table`, accounting for
+/// its readable records' bytes in `source`. O(r) for r name records.
+fn lookup_instance_name(
+    table: &[u8],
+    id: u16,
+    source: &mut Source,
+    out: &mut String,
+) -> io::Result<bool> {
+    if table.len() < 6 {
+        return Ok(false);
+    }
+    let count = usize::from(u16_at(table, 2).expect("6 bytes"));
+    let storage = usize::from(u16_at(table, 4).expect("6 bytes"));
+    let max_records = (table.len() - 6) / 12;
+    let truncated = max_records < count;
+    let scan = count.min(max_records);
+    let mut size = 0u64;
+    let mut best: Option<(u8, u16, u16, usize, usize)> = None;
+    let mut at = 6usize;
+    for _ in 0..scan {
+        let rec_id = u16::from_be_bytes([table[at + 6], table[at + 7]]);
+        if rec_id == id {
+            let platform = u16::from_be_bytes([table[at], table[at + 1]]);
+            let encoding = u16::from_be_bytes([table[at + 2], table[at + 3]]);
+            if name_readable(platform, encoding) {
+                let language = u16::from_be_bytes([table[at + 4], table[at + 5]]);
+                let length = usize::from(u16::from_be_bytes([table[at + 8], table[at + 9]]));
+                let offset = usize::from(u16::from_be_bytes([table[at + 10], table[at + 11]]));
+                size += 12 + length as u64;
+                if let Some(rank) = name_rank(platform, encoding, language)
+                    && best.is_none_or(|b| rank < b.0)
+                {
+                    best = Some((rank, platform, language, storage + offset, length));
+                }
+            }
+        }
+        at += 12;
+    }
+    source.spend(size)?;
+    if truncated {
+        return Ok(false);
+    }
+    let Some((_, platform, language, start, length)) = best else {
+        return Ok(false);
+    };
+    let Some(bytes) = table.get(start..start + length) else {
+        return Ok(false);
+    };
+    decode_name_into(platform, language, bytes, out);
+    Ok(out.len() <= MAX_NAME_BYTES)
 }
 
 /// The record of the face of `tables`, of a `file` (its path's place in
 /// `records`, size, and time), its parts written to `records`; `None`
 /// when it lacks a required table, when its `head`, `hhea`, `hmtx`,
 /// `maxp`, or `loca` is malformed, or when it needs its bytecode.
-/// O(log t + r log r + b + s + n).
+/// O(r + b + s + n).
 fn face(
     tables: &mut Tables,
     file: (Span, u64, i64),
     index: u32,
     records: &mut Records,
     builder: &mut Builder,
+    mut ttc: Option<&mut TtcCache>,
 ) -> Result<Option<FaceRecord>, FileError> {
-    let Some(hhea) = tables.table(b"hhea")?.and_then(|t| Header::parse(&t).ok()) else {
+    let mut fixed = [0u8; 128];
+    let Some(hhea_len) = tables.length(T_HHEA, b"hhea") else {
+        return Ok(None);
+    };
+    let Some(hhea_bytes) = tables.read_fixed(
+        T_HHEA,
+        b"hhea",
+        0,
+        (hhea_len as usize).min(36),
+        &mut fixed,
+        &builder.window,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Ok(hhea) = Header::parse(hhea_bytes) else {
         return Ok(None);
     };
     let long_metrics = 4 * u64::from(hhea.metrics);
     if hhea.metrics == 0
         || tables
-            .length(b"hmtx")
+            .length(T_HMTX, b"hmtx")
             .is_none_or(|length| u64::from(length) < long_metrics)
     {
         return Ok(None);
     }
-    let Some(head) = tables.table(b"head")?.and_then(|t| Head::parse(&t).ok()) else {
+    let Some(head_len) = tables.length(T_HEAD, b"head") else {
         return Ok(None);
     };
-    let Some(glyph_count) = tables
-        .table(b"maxp")?
-        .and_then(|t| metrics::glyph_count(&t).ok())
+    let Some(head_bytes) = tables.read_fixed(
+        T_HEAD,
+        b"head",
+        0,
+        (head_len as usize).min(54),
+        &mut fixed,
+        &builder.window,
+    )?
     else {
+        return Ok(None);
+    };
+    let Ok(head) = Head::parse(head_bytes) else {
+        return Ok(None);
+    };
+    let Some(maxp_len) = tables.length(T_MAXP, b"maxp") else {
+        return Ok(None);
+    };
+    let Some(maxp_bytes) = tables.read_fixed(
+        T_MAXP,
+        b"maxp",
+        0,
+        (maxp_len as usize).min(6),
+        &mut fixed,
+        &builder.window,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Ok(glyph_count) = metrics::glyph_count(maxp_bytes) else {
         return Ok(None);
     };
     // `glyf` outlines need a `loca` entry per glyph and one more.
     let loca_entry = if head.long_loca { 4 } else { 2 };
     let loca_short = tables
-        .length(b"loca")
+        .length(T_LOCA, b"loca")
         .is_some_and(|length| u64::from(length) < loca_entry * (u64::from(glyph_count) + 1));
-    if tables.has(b"glyf") && loca_short {
+    if tables.has(T_GLYF, b"glyf") && loca_short {
         return Ok(None);
     }
-    let name_table = tables.table(b"name")?;
-    let name_records = name_table
-        .as_deref()
-        .and_then(|table| Names::parse(table).ok());
-    let names = |source: &mut Source, id: u16| -> io::Result<Option<String>> {
-        let Some(records) = &name_records else {
+
+    let os2 = match tables.length(T_OS2, b"OS/2") {
+        Some(len) => tables
+            .read_fixed(
+                T_OS2,
+                b"OS/2",
+                0,
+                (len as usize).min(96),
+                &mut fixed,
+                &builder.window,
+            )?
+            .and_then(|t| Os2::parse(t).ok()),
+        None => None,
+    };
+    let italic_angle = match tables.length(T_POST, b"post") {
+        Some(len) => tables
+            .read_fixed(
+                T_POST,
+                b"post",
+                0,
+                (len as usize).min(16),
+                &mut fixed,
+                &builder.window,
+            )?
+            .and_then(|t| Post::parse(t).ok())
+            .map_or(0.0, |post| post.italic_angle),
+        None => 0.0,
+    };
+
+    // Read `name` table once into `builder.name_buf`.
+    let name_parsed =
+        if tables.read_table_into(T_NAME, b"name", &builder.window, &mut builder.name_buf)? {
+            FixedNames::parse(&builder.name_buf)
+        } else {
+            None
+        };
+
+    let fvar = if tables.read_table_into(T_FVAR, b"fvar", &builder.window, &mut builder.fvar_buf)? {
+        Fvar::parse(&builder.fvar_buf).unwrap_or_default()
+    } else {
+        Fvar::default()
+    };
+
+    // Build coverage (reusing cached TTC coverage when the exact same cmap is shared).
+    let font_page = os2.map_or(0, |os2| os2.font_page);
+    let has_fpgm = tables.has(T_FPGM, b"fpgm");
+    let cmap_key = tables
+        .slot_info(T_CMAP)
+        .map(|(off, len)| (off, len, font_page, glyph_count, has_fpgm));
+    let coverage = if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref())
+        && let Some(&(_, cached)) = cache.cmaps.iter().find(|(k, _)| *k == key)
+    {
+        tables.source.spend(u64::from(key.1))?;
+        match cached {
+            Some(span) => {
+                let start = records.data.len();
+                records.data.extend_from_within(span.range());
+                records.sync_data_len();
+                Span {
+                    start: start as u32,
+                    len: span.len,
+                }
+            }
+            None => return Ok(None),
+        }
+    } else if let Some(cmap_bytes) =
+        tables.table_slice(T_CMAP, b"cmap", &builder.window, &mut builder.cmap_buf)?
+    {
+        let choice = cmap::choose(cmap_bytes, font_page).unwrap_or_default();
+        let needs_yi = has_fpgm && cmap::glyph(cmap_bytes, &choice, '一'.into()).is_some();
+        if needs_yi && needs_bytecode(tables, &head, glyph_count, &builder.window)? {
+            if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref_mut()) {
+                cache.cmaps.push((key, None));
+            }
             return Ok(None);
-        };
-        source.spend(records.size(id))?;
-        let name = records.name(id);
-        Ok(name.filter(|name| name.len() <= MAX_NAME_BYTES))
-    };
-    let mut family_names = Vec::new();
-    for id in [name::TYPOGRAPHIC_FAMILY, name::WWS_FAMILY, name::FAMILY] {
-        let Some(records) = &name_records else {
-            break;
-        };
-        tables.source.spend(records.size(id))?;
-        // A record over twice the limit decodes to over the limit: UTF-16
-        // takes at most 2 bytes per UTF-8 byte, Mac OS Roman 1.
-        for string in records.all(id, MAX_NAMES, 2 * MAX_NAME_BYTES) {
-            if string.len() <= MAX_NAME_BYTES
-                && family_names.len() < MAX_NAMES
-                && !family_names.contains(&string)
-            {
-                family_names.push(string);
-            }
         }
-    }
-    let os2 = tables.table(b"OS/2")?.and_then(|t| Os2::parse(&t).ok());
-    let italic_angle = tables
-        .table(b"post")?
-        .and_then(|t| Post::parse(&t).ok())
-        .map_or(0.0, |post| post.italic_angle);
-    let variations = tables.table(b"fvar")?.unwrap_or_default();
-    let fvar = Fvar::parse(&variations).unwrap_or_default();
-    let coverage = match tables.table(b"cmap")? {
-        Some(table) => {
-            let font_page = os2.map_or(0, |os2| os2.font_page);
-            let choice = cmap::choose(&table, font_page).unwrap_or_default();
-            // Only Chinese faces are known to need their bytecode.
-            if tables.has(b"fpgm")
-                && cmap::glyph(&table, &choice, '一'.into()).is_some()
-                && needs_bytecode(tables, &head, glyph_count)?
-            {
-                return Ok(None);
+        let cmap_slice: &[u8] = match &tables.list {
+            List::Decoded(d) => d[tables.find_decoded(b"cmap").expect("cmap")]
+                .data
+                .as_deref()
+                .unwrap_or_default(),
+            List::File(known) => {
+                let (off, len) = known.get(T_CMAP).expect("cmap");
+                let mut found = None;
+                for &(w_start, b_start, w_len) in
+                    &tables.source.windows[..tables.source.window_count]
+                {
+                    if off >= w_start && off + u64::from(len) <= w_start + w_len as u64 {
+                        let rel = (off - w_start) as usize;
+                        found = Some(&builder.window[b_start + rel..b_start + rel + len as usize]);
+                        break;
+                    }
+                }
+                found.unwrap_or(builder.cmap_buf.as_slice())
             }
-            cmap::coverage(&table, &choice, glyph_count, |first, last| {
-                builder.add(first, last)
-            });
-            builder.finish(&mut records.data)
+        };
+        cmap::coverage(cmap_slice, &choice, glyph_count, |first, last| {
+            builder.cov.add(first, last)
+        });
+        let span = builder.cov.finish(&mut records.data);
+        records.sync_data_len();
+        if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref_mut()) {
+            cache.cmaps.push((key, Some(span)));
         }
-        None => Span::default(),
+        span
+    } else {
+        Span::default()
     };
-    let mut scripts = Vec::new();
-    for tag in [b"GSUB", b"GPOS"] {
-        script_tags(tables, tag, &mut scripts)?;
-    }
-    scripts.sort_unstable();
-    scripts.dedup();
-    scripts.truncate(MAX_SCRIPTS);
+
+    // Extract GSUB & GPOS script tags (reusing cached TTC scripts when shared).
+    let scripts_key = match &tables.list {
+        List::File(known) => Some((known.get(T_GSUB), known.get(T_GPOS))),
+        List::Decoded(_) => None,
+    };
+    let scripts = if let (Some(key), Some(cache)) = (scripts_key, ttc.as_deref())
+        && let Some(&(_, span)) = cache.scripts.iter().find(|(k, _)| *k == key)
+    {
+        let start = records.data.len();
+        records.data.extend_from_within(span.range());
+        records.sync_data_len();
+        Span {
+            start: start as u32,
+            len: span.len,
+        }
+    } else {
+        let mut tags = Vec::new();
+        script_tags(tables, T_GSUB, b"GSUB", &builder.window, &mut tags)?;
+        script_tags(tables, T_GPOS, b"GPOS", &builder.window, &mut tags)?;
+        tags.sort_unstable();
+        tags.dedup();
+        tags.truncate(MAX_SCRIPTS);
+        builder.list_buf.clear();
+        builder.list_buf.reserve(tags.len() * 4);
+        for tag in &tags {
+            builder.list_buf.extend_from_slice(&tag.0);
+        }
+        let span = records.push_bytes(&builder.list_buf);
+        if let (Some(key), Some(cache)) = (scripts_key, ttc) {
+            cache.scripts.push((key, span));
+        }
+        span
+    };
+
     let mut color = ColorFormats::default();
-    if let Some(version) = tables.part(b"COLR", 0, 2)? {
-        color.0 |= match u16_at(&version, 0).expect("2 bytes") {
+    if let Some(version) = tables.read_fixed(T_COLR, b"COLR", 0, 2, &mut fixed, &builder.window)? {
+        color.0 |= match u16_at(version, 0).expect("2 bytes") {
             0 => ColorFormats::COLR_V0,
             _ => ColorFormats::COLR_V1,
         };
     }
-    if tables.has(b"SVG ") {
+    if tables.has(T_SVG, b"SVG ") {
         color.0 |= ColorFormats::SVG;
     }
-    if tables.has(b"CBDT") && tables.has(b"CBLC") {
+    if tables.has(T_CBDT, b"CBDT") && tables.has(T_CBLC, b"CBLC") {
         color.0 |= ColorFormats::CBDT;
     }
-    if tables.has(b"sbix") {
+    if tables.has(T_SBIX, b"sbix") {
         color.0 |= ColorFormats::SBIX;
     }
-    // The names, and each family name as the name of the same string.
+
+    // Account for family-name reads and collect family names into `records.text`.
     let mut names_at = [Str::NONE; 6];
-    let ids = [
-        name::FAMILY,
-        name::SUBFAMILY,
-        name::TYPOGRAPHIC_FAMILY,
-        name::TYPOGRAPHIC_SUBFAMILY,
-        name::WWS_FAMILY,
-        name::WWS_SUBFAMILY,
-    ];
-    for (at, id) in names_at.iter_mut().zip(ids) {
-        if let Some(name) = names(tables.source, id)? {
-            *at = records.push_str(&name);
+    let mut family_spans = [Str::NONE; MAX_NAMES];
+    let mut family_count = 0usize;
+    if let Some(ref parsed) = name_parsed {
+        let table = &builder.name_buf;
+        // Budget for [16, 21, 1] family scans, then [1, 2, 16, 17, 21, 22] single lookups.
+        for slot in [2, 4, 0] {
+            tables.source.spend(parsed.sizes[slot])?;
+        }
+        for slot in 0..6 {
+            tables.source.spend(parsed.sizes[slot])?;
+            if !parsed.truncated
+                && let Some((_, platform, language, start, length)) = parsed.best[slot]
+                && let Some(bytes) = table.get(start..start + length)
+            {
+                decode_name_into(platform, language, bytes, &mut builder.name_str);
+                if builder.name_str.len() <= MAX_NAME_BYTES {
+                    names_at[slot] = records.push_str(&builder.name_str);
+                }
+            }
+        }
+        // Collect up to MAX_NAMES distinct family names across [16, 21, 1].
+        for fs in 0..3 {
+            let mut per_id_count = 0usize;
+            let mut per_id: [Str; MAX_NAMES] = [Str::NONE; MAX_NAMES];
+            for &(platform, language, start, length) in &parsed.family[fs] {
+                if let Some(bytes) = table.get(start..start + length) {
+                    decode_name_into(platform, language, bytes, &mut builder.name_str);
+                    // Replicate Names::all(id, MAX_NAMES, 2*MAX_NAME_BYTES) dedup + early stop.
+                    let seen_in_id = (0..per_id_count)
+                        .any(|i| records.str(per_id[i]) == Some(builder.name_str.as_str()));
+                    if seen_in_id {
+                        continue;
+                    }
+                    let over = builder.name_str.len() > MAX_NAME_BYTES;
+                    // Check if already stored in `names_at` or `family_spans`.
+                    if !over && family_count < MAX_NAMES {
+                        let dup = (0..family_count).any(|i| {
+                            records.str(family_spans[i]) == Some(builder.name_str.as_str())
+                        });
+                        let at = if dup {
+                            // Still counts toward `per_id_count`!
+                            (0..family_count)
+                                .find(|&i| {
+                                    records.str(family_spans[i]) == Some(builder.name_str.as_str())
+                                })
+                                .map(|i| family_spans[i])
+                                .unwrap_or(Str::NONE)
+                        } else {
+                            let same = names_at
+                                .iter()
+                                .find(|&&at| records.str(at) == Some(builder.name_str.as_str()));
+                            let at = match same {
+                                Some(&at) => at,
+                                None => records.push_str(&builder.name_str),
+                            };
+                            family_spans[family_count] = at;
+                            family_count += 1;
+                            at
+                        };
+                        per_id[per_id_count] = at;
+                    } else if over {
+                        // A string > MAX_NAME_BYTES still counts toward `Names::all`'s `max`.
+                        per_id[per_id_count] = Str::NONE;
+                    }
+                    per_id_count += 1;
+                    if per_id_count >= MAX_NAMES {
+                        break;
+                    }
+                }
+            }
+            if parsed.truncated && per_id_count < MAX_NAMES {
+                // `Names::all` clears partial results when truncated before `max`.
+                // Roll back any family names added by this ID alone.
+                // (Only reached on malformed truncated `name` tables.)
+                let mut kept = 0usize;
+                for i in 0..family_count {
+                    let s = family_spans[i];
+                    if !(0..per_id_count).any(|j| per_id[j] == s) {
+                        family_spans[kept] = s;
+                        kept += 1;
+                    }
+                }
+                family_count = kept;
+            }
         }
     }
+
     let subfamily = [names_at[3], names_at[5], names_at[1]]
         .into_iter()
         .filter_map(|at| records.str(at))
         .find(|name| !name.is_empty());
     let style = Style::new(os2.as_ref(), head.mac_style, italic_angle, subfamily, &fvar);
-    let mut list = Vec::with_capacity(NAME_ENTRY * family_names.len());
-    for name in &family_names {
-        let same = names_at
-            .iter()
-            .find(|&&at| records.str(at) == Some(name.as_str()));
-        let at = match same {
-            Some(&at) => at,
-            None => records.push_str(name),
-        };
-        list.extend_from_slice(&at.start.to_le_bytes());
-        list.extend_from_slice(&at.len.to_le_bytes());
+
+    builder.list_buf.clear();
+    for &at in &family_spans[..family_count] {
+        builder.list_buf.extend_from_slice(&at.start.to_le_bytes());
+        builder.list_buf.extend_from_slice(&at.len.to_le_bytes());
     }
-    let family_names = records.push_bytes(&list);
-    list.clear();
-    for instance in fvar.instances(&variations).take(MAX_INSTANCES) {
-        let at = |tag: &[u8; 4]| {
-            fvar.axes
-                .iter()
-                .position(|axis| axis.tag == Tag::new(tag))
-                .and_then(|axis| instance.coordinates.get(axis).copied())
-        };
-        let name = names(tables.source, instance.name)?;
-        let name = name.map_or(Str::NONE, |name| records.push_str(&name));
-        list.extend_from_slice(&name.start.to_le_bytes());
-        list.extend_from_slice(&name.len.to_le_bytes());
-        for value in [
-            at(b"wght").unwrap_or(style.weight.min),
-            at(b"wdth").unwrap_or(style.width.min),
-            at(b"ital").unwrap_or(style.italic.map_or(0.0, |i| i.min)),
-            at(b"slnt").map_or(style.oblique.map_or(0.0, |o| o.min), |s| -s),
-        ] {
-            list.extend_from_slice(&value.to_le_bytes());
+    let family_names = records.push_bytes(&builder.list_buf);
+
+    builder.list_buf.clear();
+    if !fvar.axes.is_empty() {
+        for instance in fvar.instances(&builder.fvar_buf).take(MAX_INSTANCES) {
+            let at = |tag: &[u8; 4]| {
+                fvar.axes
+                    .iter()
+                    .position(|axis| axis.tag == Tag::new(tag))
+                    .and_then(|axis| instance.coordinates.get(axis).copied())
+            };
+            let name_at = if name_parsed.is_some()
+                && lookup_instance_name(
+                    &builder.name_buf,
+                    instance.name,
+                    tables.source,
+                    &mut builder.name_str,
+                )? {
+                records.push_str(&builder.name_str)
+            } else {
+                Str::NONE
+            };
+            builder
+                .list_buf
+                .extend_from_slice(&name_at.start.to_le_bytes());
+            builder
+                .list_buf
+                .extend_from_slice(&name_at.len.to_le_bytes());
+            for value in [
+                at(b"wght").unwrap_or(style.weight.min),
+                at(b"wdth").unwrap_or(style.width.min),
+                at(b"ital").unwrap_or(style.italic.map_or(0.0, |i| i.min)),
+                at(b"slnt").map_or(style.oblique.map_or(0.0, |o| o.min), |s| -s),
+            ] {
+                builder.list_buf.extend_from_slice(&value.to_le_bytes());
+            }
         }
     }
-    let instances = records.push_bytes(&list);
-    let scripts: Vec<u8> = scripts.iter().flat_map(|tag| tag.0).collect();
-    let scripts = records.push_bytes(&scripts);
+    let instances = records.push_bytes(&builder.list_buf);
+
     let (path, size, mtime) = file;
     Ok(Some(FaceRecord {
         index,
@@ -1199,8 +2111,12 @@ fn face(
         axes: style.axes,
         bold: style.bold,
         color,
-        morx_only: tables.has(b"morx") && !tables.has(b"GSUB") && !tables.has(b"GPOS"),
-        outlines: tables.has(b"glyf") || tables.has(b"CFF ") || tables.has(b"CFF2"),
+        morx_only: tables.has(T_MORX, b"morx")
+            && !tables.has(T_GSUB, b"GSUB")
+            && !tables.has(T_GPOS, b"GPOS"),
+        outlines: tables.has(T_GLYF, b"glyf")
+            || tables.has(T_CFF, b"CFF ")
+            || tables.has(T_CFF2, b"CFF2"),
         records: Arc::default(),
         parts: Parts {
             path,
@@ -1219,14 +2135,19 @@ const ASKED: u16 = 64;
 /// Whether the glyphs of the face make sense only once their bytecode has run
 /// ([`glyf::needs_bytecode`]), told by [`ASKED`] glyphs spread evenly over it,
 /// as most in such a face are composites. `false` for a WOFF or WOFF2 file,
-/// whose glyphs are not decoded. O(log t + g) for t tables and g glyphs.
-fn needs_bytecode(tables: &mut Tables, head: &Head, glyph_count: u16) -> io::Result<bool> {
+/// whose glyphs are not decoded. O(g) for g glyphs.
+fn needs_bytecode(
+    tables: &mut Tables,
+    head: &Head,
+    glyph_count: u16,
+    window: &[u8],
+) -> io::Result<bool> {
     if matches!(tables.list, List::Decoded(_)) {
         return Ok(false);
     }
     let entry = if head.long_loca { 4 } else { 2 };
     let length = entry * (usize::from(glyph_count) + 1);
-    let Some(loca) = tables.part(b"loca", 0, length)? else {
+    let Some(loca) = tables.part_vec(T_LOCA, b"loca", 0, length, window)? else {
         return Ok(false);
     };
     let loca = Loca::checked(&loca, head.long_loca, glyph_count);
@@ -1236,26 +2157,62 @@ fn needs_bytecode(tables: &mut Tables, head: &Head, glyph_count: u16) -> io::Res
             return Ok(None);
         };
         let length = range.len().min(glyf::ASKED_BYTES);
-        tables.part(b"glyf", range.start as u64, length)
+        tables.part_vec(T_GLYF, b"glyf", range.start as u64, length, window)
     })
 }
 
-/// Adds the script tags of layout table `tag`'s script list to `out`; a
-/// table of another major version or whose list does not fit adds none.
-/// O(s) for s scripts.
-fn script_tags(tables: &mut Tables, tag: &[u8; 4], out: &mut Vec<Tag>) -> io::Result<()> {
-    let Some(header) = tables.part(tag, 0, 6)? else {
+/// Adds the script tags of layout table `(slot, tag)`'s script list to `out`
+/// using a single 128-byte stack read for typical tables, falling back to
+/// positioned reads when the script list lies past byte 128. O(s) for s scripts.
+fn script_tags(
+    tables: &mut Tables,
+    slot: usize,
+    tag: &[u8; 4],
+    window: &[u8],
+    out: &mut Vec<Tag>,
+) -> io::Result<()> {
+    let Some(table_len) = tables.length(slot, tag) else {
         return Ok(());
     };
-    let list = u64::from(u16_at(&header, 4).expect("6 bytes"));
-    if u16_at(&header, 0) != Ok(1) || list == 0 {
+    if table_len < 6 {
         return Ok(());
     }
-    let Some(count) = tables.part(tag, list, 2)? else {
+    let mut head = [0u8; 128];
+    let probe = (table_len as usize).min(head.len());
+    let Some(buf) = tables.read_fixed(slot, tag, 0, probe, &mut head, window)? else {
         return Ok(());
     };
-    let count = usize::from(u16_at(&count, 0).expect("2 bytes"));
-    if let Some(records) = tables.part(tag, list + 2, 6 * count)? {
+    let list = usize::from(u16_at(buf, 4).expect("6 bytes"));
+    if u16_at(buf, 0) != Ok(1) || list == 0 {
+        return Ok(());
+    }
+    if list + 2 <= buf.len() {
+        let count = usize::from(u16_at(buf, list).expect("2 bytes"));
+        let end = list + 2 + 6 * count;
+        if end <= buf.len() {
+            out.extend(
+                buf[list + 2..end]
+                    .chunks_exact(6)
+                    .map(|record| Tag(record[..4].try_into().expect("6 bytes"))),
+            );
+            return Ok(());
+        }
+        if let Some(records) = tables.part_vec(slot, tag, (list + 2) as u64, 6 * count, window)? {
+            out.extend(
+                records
+                    .chunks_exact(6)
+                    .map(|record| Tag(record[..4].try_into().expect("6 bytes"))),
+            );
+        }
+        return Ok(());
+    }
+    let mut cnt_buf = [0u8; 2];
+    let Some(count_bytes) = tables.read_fixed(slot, tag, list as u64, 2, &mut cnt_buf, window)?
+    else {
+        return Ok(());
+    };
+    let count = usize::from(u16_at(count_bytes, 0).expect("2 bytes"));
+    if let Some(records) = tables.part_vec(slot, tag, (list + 2) as u64, 6 * count, window)? {
         out.extend(
             records
                 .chunks_exact(6)
