@@ -622,23 +622,23 @@ impl Blurring {
     /// Writes to `result` the rows before `to` that it has not written yet, all of its
     /// next tiles' but at its ends, from the rows of `image` that these depend on. O(p)
     /// for the p pixels read and written.
-    pub fn run<'a>(&mut self, kernel: Kernel, image: &Tiles<'a>, result: &mut Tiles<'a>, to: i32) {
+    pub fn run<'a>(&mut self, kernel: Kernel, image: &Tiles<'a>, result: &mut Tiles<'a>, to: i64) {
         kernel.run(Rows {
             blur: self,
             image,
             result,
-            to: i64::from(to),
+            to,
         });
     }
 
     /// The first row of the result that it reads more for; no row once it has read all.
     /// O(1).
-    pub fn next(&self) -> i32 {
+    pub fn next(&self) -> i64 {
         let more = self.read < self.pass.from[1].end;
         if more {
-            self.read as i32 - self.pass.past()
+            self.read - i64::from(self.pass.past())
         } else {
-            i32::MAX
+            i64::MAX
         }
     }
 
@@ -748,8 +748,12 @@ impl Blurring {
         let to = (rows.start - self.blurred.rows.start) as usize;
         let (rows, side) = (length(&rows), LANES as i64);
         let eights = rows.div_ceil(LANES);
+        let needed = eights * count * line;
         self.along.clear();
-        (self.along).resize(eights * count * line, Lane::default());
+        if needed > self.along.capacity() {
+            self.along.reserve_exact(needed);
+        }
+        self.along.resize(needed, Lane::default());
         for at in self.held.clone() {
             let first = self.pass.from[0].start + at as i64 * side;
             let links = self.columns.eight(first, samples.start, x.scale());

@@ -282,7 +282,7 @@ pub(super) struct Flow<'a> {
     nodes: Vec<Node<'a>>,
     reads: Vec<Read>,
     /// The first row that anything asks for, a multiple of [`ROWS`].
-    start: i32,
+    start: i64,
 }
 
 /// One of the images.
@@ -294,10 +294,10 @@ struct Node<'a> {
     does: Does<'a>,
     /// Those of the flow's reads that it does.
     reads: Range<usize>,
-    /// How many rows past those asked for it is made, and from which on it is still read
-    /// then, both multiples of [`ROWS`]; [`UNREAD`] where nothing reads it.
-    ahead: i32,
-    kept: i32,
+    /// `[ahead, kept]`: how many rows past those asked for it is made, and from which
+    /// on it is still read then, both multiples of [`ROWS`]; `None` where nothing
+    /// reads it.
+    live: Option<[i64; 2]>,
     /// The last node that reads this image, 0 if none.
     last: usize,
 }
@@ -305,11 +305,9 @@ struct Node<'a> {
 impl Node<'_> {
     /// Whether no row of it is read in a later step. O(1).
     fn once(&self, at: usize, last: usize, whole: bool) -> bool {
-        at < last && !(at == 0 && whole) && self.ahead == self.kept
+        at < last && !(at == 0 && whole) && self.live.is_some_and(|[ahead, kept]| ahead == kept)
     }
 }
-
-const UNREAD: i32 = i32::MIN;
 
 /// An image that another is made of: none reads as transparent.
 #[derive(Clone, Copy, Debug)]
@@ -385,40 +383,42 @@ impl<'a> Flow<'a> {
     /// Finds how far each image is ahead of the last, which nothing is, and which of
     /// its rows are kept. O(n + r) for n images and r reads.
     fn plan(&mut self) {
-        let side = ROWS as i32;
-        let floor = |row: i32| row.div_euclid(side) * side;
-        let ceil = |row: i32| floor(row.saturating_add(side - 1));
+        let side = ROWS as i64;
+        let floor = |row: i64| row.div_euclid(side) * side;
+        let ceil = |row: i64| floor(row.saturating_add(side - 1));
         if let Some(last) = self.nodes.last_mut() {
-            (last.ahead, last.kept) = (0, 0);
+            last.live = Some([0, 0]);
         }
         for at in (0..self.nodes.len()).rev() {
             let (before, after) = self.nodes.split_at_mut(at);
             let node = &after[0];
-            if node.ahead == UNREAD {
+            let Some([ahead, _]) = node.live else {
                 continue;
-            }
+            };
             // A blur reads each row once, those that it needs.
             let past = match &node.does {
-                Does::Blur(pass, _) => pass.past(),
+                Does::Blur(pass, _) => i64::from(pass.past()),
                 _ => 0,
             };
             for read in &self.reads[node.reads.clone()] {
                 let Some(image) = read.image else {
                     continue;
                 };
-                let row = node.ahead.saturating_sub(read.by[1]).saturating_add(past);
+                let row = ahead
+                    .saturating_sub(i64::from(read.by[1]))
+                    .saturating_add(past);
                 let image = &mut before[image];
                 image.last = image.last.max(at);
-                (image.ahead, image.kept) = if image.ahead == UNREAD {
-                    (ceil(row), floor(row))
-                } else {
-                    (image.ahead.max(ceil(row)), image.kept.min(floor(row)))
-                };
+                image.live = Some(match image.live {
+                    None => [ceil(row), floor(row)],
+                    Some([ahead, kept]) => [ahead.max(ceil(row)), kept.min(floor(row))],
+                });
             }
         }
-        let read = self.nodes.iter().filter(|node| node.ahead != UNREAD);
-        let first = read.filter(|node| !node.window.is_empty());
-        let first = first.map(|node| node.window.y0.saturating_sub(node.ahead));
+        let first = self.nodes.iter().filter_map(|node| {
+            let [ahead, _] = node.live?;
+            (!node.window.is_empty()).then(|| i64::from(node.window.y0).saturating_sub(ahead))
+        });
         self.start = floor(first.min().unwrap_or(0));
     }
 
@@ -430,7 +430,7 @@ impl<'a> Flow<'a> {
     /// The pixels of the group's content that it reads. O(1).
     pub fn source(&self) -> Bounds {
         let source = &self.nodes[0];
-        if source.ahead == UNREAD {
+        if source.live.is_none() {
             Bounds::EMPTY
         } else {
             source.window
@@ -441,25 +441,29 @@ impl<'a> Flow<'a> {
     /// source at once if `whole`. O(n) for its n images.
     pub fn bytes(&self, whole: bool) -> u64 {
         let last = self.nodes.len().saturating_sub(1);
-        let tiles = |at: usize, node: &Node| {
+        let tiles = |at: usize, node: &Node, [ahead, kept]: [i64; 2]| {
             let [across, down] = places(&node.window);
-            let rows = (BAND as i32).saturating_add(node.ahead.saturating_sub(node.kept));
-            let rows = (rows / ROWS as i32) as usize + 1;
-            let rows = if whole && at == 0 { usize::MAX } else { rows };
+            let rows = (BAND as i64).saturating_add(ahead.saturating_sub(kept));
+            let rows = (rows / ROWS as i64).saturating_add(1) as u64;
+            let rows = if whole && at == 0 {
+                down.len() as u64
+            } else {
+                (down.len() as u64).min(rows)
+            };
             (across.len() as u64)
-                .saturating_mul(down.len().min(rows) as u64)
+                .saturating_mul(rows)
                 .saturating_mul(size_of::<Pixels>() as u64)
         };
         let (mut kept, mut live, mut peak) = (0_u64, 0_u64, 0_u64);
         let mut freed = vec![0_u64; self.nodes.len()];
         for (at, node) in self.nodes.iter().enumerate() {
-            if node.ahead == UNREAD {
+            let Some(range) = node.live else {
                 continue;
-            }
+            };
             if let Does::Blur(pass, _) = &node.does {
                 kept = kept.saturating_add(pass.bytes());
             }
-            let bytes = tiles(at, node);
+            let bytes = tiles(at, node, range);
             if node.once(at, last, whole) {
                 live = live.saturating_add(bytes);
                 peak = peak.max(live);
@@ -496,8 +500,7 @@ impl<'a> Making<'a> {
             space,
             does,
             reads: first..first + reads.len(),
-            ahead: UNREAD,
-            kept: UNREAD,
+            live: None,
             last: 0,
         });
         self.others.push(None);
@@ -700,7 +703,7 @@ pub(super) struct Running<'a> {
     /// Those that are blurs.
     blurs: Vec<Option<Box<Blurring>>>,
     /// The rows of the result before it are made.
-    y: i32,
+    y: i64,
 }
 
 impl<'a> Running<'a> {
@@ -714,7 +717,7 @@ impl<'a> Running<'a> {
         };
         let end = |node: &Node| places(&node.window)[1].start;
         let blur = |node: &Node| match &node.does {
-            Does::Blur(pass, after) if node.ahead != UNREAD => {
+            Does::Blur(pass, after) if node.live.is_some() => {
                 Some(Box::new(Blurring::new(pass.clone(), *after)))
             }
             _ => None,
@@ -739,37 +742,43 @@ impl<'a> Running<'a> {
         whole: bool,
         mut draw: impl FnMut(&mut Tiles<'a>, Bounds) -> Result<(), Error>,
     ) -> Result<&mut Tiles<'a>, Error> {
-        let side = ROWS as i32;
+        let side = ROWS as i64;
         let last = flow.nodes.len() - 1;
-        while self.y < rows.end {
+        let rows_end = i64::from(rows.end);
+        while self.y < rows_end {
             let done = self.y;
             // Past the rows with which nothing is made, and no further than asked for but
             // for the rest of a row of tiles.
             let from = self.next(flow).max(done).div_euclid(side) * side;
-            let to = ((rows.end - 1).div_euclid(side) + 1).saturating_mul(side);
-            self.y = from.saturating_add(BAND as i32).min(to);
+            let to = ((rows_end - 1).div_euclid(side) + 1) * side;
+            self.y = from.saturating_add(BAND as i64).min(to);
             for (at, node) in flow.nodes.iter().enumerate() {
-                if node.ahead == UNREAD {
+                let Some([ahead, kept]) = node.live else {
                     continue;
-                }
+                };
                 if node.once(at, last, whole) {
                     let mut tiles = self.spare.pop().unwrap_or_default();
                     tiles.resume(node.window, self.ends[at]);
                     self.images[at] = tiles;
                 }
                 let start = if at == last {
-                    rows.start
+                    i64::from(rows.start)
                 } else {
-                    done.saturating_add(node.kept)
+                    done.saturating_add(kept)
                 };
                 let end = if at == 0 && whole {
-                    i32::MAX
+                    i64::from(i32::MAX)
                 } else {
-                    self.y.saturating_add(node.ahead)
+                    self.y.saturating_add(ahead)
                 };
                 let (before, images) = self.images.split_at_mut(at);
                 let image = &mut images[0];
-                let new = image.flow(start.div_euclid(side), end);
+                let start_tile = start
+                    .div_euclid(side)
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                    as i32;
+                let end_pixel = end.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                let new = image.flow(start_tile, end_pixel);
                 self.ends[at] = image.down_end();
                 let reads = &flow.reads[node.reads.clone()];
                 if let Some(blur) = &mut self.blurs[at] {
@@ -779,8 +788,8 @@ impl<'a> Running<'a> {
                 } else if !new.is_empty() {
                     if matches!(node.does, Does::Source) {
                         let part = Bounds {
-                            y0: node.window.y0.max(new.start * side),
-                            y1: node.window.y1.min(new.end.saturating_mul(side)),
+                            y0: node.window.y0.max(new.start * ROWS as i32),
+                            y1: node.window.y1.min(new.end.saturating_mul(ROWS as i32)),
                             ..node.window
                         };
                         draw(image, part)?;
@@ -813,20 +822,20 @@ impl<'a> Running<'a> {
 
     /// The row of the result with which something is next made or read. O(n) for its n
     /// images.
-    fn next(&self, flow: &Flow) -> i32 {
+    fn next(&self, flow: &Flow) -> i64 {
         let next = |((node, &end), blur): ((&Node, &i32), &Option<Box<Blurring>>)| {
-            let made = end.saturating_mul(ROWS as i32);
-            let own = if made < node.window.y1 {
+            let [ahead, _] = node.live?;
+            let made = i64::from(end) * ROWS as i64;
+            let own = if made < i64::from(node.window.y1) {
                 made
             } else {
-                i32::MAX
+                i64::MAX
             };
-            let read = blur.as_ref().map_or(i32::MAX, |blur| blur.next());
-            own.min(read).saturating_sub(node.ahead)
+            let read = blur.as_ref().map_or(i64::MAX, |blur| blur.next());
+            Some(own.min(read).saturating_sub(ahead))
         };
         let nodes = flow.nodes.iter().zip(&self.ends).zip(&self.blurs);
-        let read = nodes.filter(|((node, _), _)| node.ahead != UNREAD);
-        read.map(next).min().unwrap_or(i32::MAX)
+        nodes.filter_map(next).min().unwrap_or(i64::MAX)
     }
 }
 
@@ -934,8 +943,6 @@ impl Points<'_, '_> {
             }
         }
         for own in &mut own[..count] {
-            // Also for compilers to compute the eight pixels of a block at once, and
-            // not one of each of several blocks.
             if !own.is_clear() {
                 *own = own.clamped();
             }

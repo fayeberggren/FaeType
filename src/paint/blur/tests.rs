@@ -43,7 +43,7 @@ fn run<'a>(pass: &Pass, kernel: Kernel, image: &Tiles<'a>, rows: i32) -> Tiles<'
     let mut to = target.y0.div_euclid(side) * side;
     while to < target.y1 {
         to += rows;
-        blur.run(kernel, image, &mut result, to);
+        blur.run(kernel, image, &mut result, i64::from(to));
     }
     result
 }
@@ -186,7 +186,12 @@ fn a_blur_works_in_the_memory_it_counts() {
         let ((), held) = peak_while(|| {
             let mut blur = Blurring::new(pass.clone(), After::Keep);
             for to in 1..5 {
-                blur.run(Kernel::chosen(), &input, &mut result, to * BAND as i32 + 8);
+                blur.run(
+                    Kernel::chosen(),
+                    &input,
+                    &mut result,
+                    i64::from(to * BAND as i32 + 8),
+                );
             }
         });
         let counted = pass.bytes();
