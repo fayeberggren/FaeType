@@ -111,7 +111,7 @@ const LONGEST: usize = 1 << 12;
 
 /// The places for what is kept at first and at most.
 const FIRST: usize = 64;
-const MOST: usize = 1 << 12;
+const MOST: usize = 1 << 10;
 
 /// How many rules are read or listed when [`Ends`] starts anew. A set counts as sixteen.
 const FULL: usize = 1 << 14;
@@ -122,15 +122,18 @@ const END: u16 = u16::MAX;
 /// Stands for a rule that asks for no number on the side at hand, or for this one.
 const ANY: u16 = u16::MAX;
 
+/// Stands for a set whose rules haven't been read into [`Ends::nearest`] yet.
+const UNREAD: u32 = u32::MAX;
+
 /// A long set of rules that a run has searched.
 #[derive(Clone, Copy, Debug)]
 struct Set {
     /// Where it stands, and what its rules are.
     is: (usize, Kind),
     /// How many of its rules were passed over one by one.
-    passed: usize,
-    /// Where in [`Ends::nearest`] its rules begin, once they are read.
-    first: Option<usize>,
+    passed: u32,
+    /// Where in [`Ends::nearest`] its rules begin, or [`UNREAD`].
+    first: u32,
 }
 
 /// Which rules the searches of a run through long sets have left, each time that one
@@ -213,16 +216,30 @@ impl Ends {
         }
         self.at = None;
         let mut next = at;
-        while let Some(offset) = number(offsets, next)
-            && test.rules_out(table(rules.data, offset))
-        {
-            next += 1;
+        if !test.behind && test.takes == 0 && test.same.is_empty() {
+            let (counted, fewest, at_num, stands) =
+                (test.counted, test.fewest, test.number, test.stands);
+            for pair in offsets[2 * at..].chunks_exact(2) {
+                let rule = table(rules.data, u16::from_be_bytes([pair[0], pair[1]]));
+                let out = word(rule, at_num)
+                    .is_some_and(|n| stands != Stands(Some(n)) && count(rule, counted) >= fewest);
+                if !out {
+                    break;
+                }
+                next += 1;
+            }
+        } else {
+            while let Some(offset) = number(offsets, next)
+                && test.rules_out(table(rules.data, offset))
+            {
+                next += 1;
+            }
         }
         work.ask((next - at) * test.questions());
         if let Some(its) = self.sets.get_mut(self.set)
             && its.is == set
         {
-            its.passed += next - at;
+            its.passed = its.passed.saturating_add((next - at) as u32);
         }
         next
     }
@@ -260,14 +277,14 @@ impl Ends {
                 self.sets.push(Set {
                     is: set,
                     passed: 0,
-                    first: None,
+                    first: UNREAD,
                 });
                 self.keep([low, name, self.sets.len() as u32 - 1])
             });
         self.set = place as usize;
         let its = &mut self.sets[self.set];
-        if its.first.is_none() && its.passed >= rules.len() {
-            its.first = Some(self.nearest.len());
+        if its.first == UNREAD && its.passed as usize >= rules.len() {
+            its.first = self.nearest.len() as u32;
             let side = side_of(rules);
             self.nearest.reserve_exact(rules.len());
             self.nearest.extend((0..rules.len()).map(|at| {
@@ -278,7 +295,7 @@ impl Ends {
             }));
             learning.ask(rules.len());
         }
-        self.at = its.first.map(|_| place);
+        self.at = (its.first != UNREAD).then_some(place);
     }
 
     /// As [`Ends::next`] in a set that is taken in. O(rules left), or O(1) if the search
@@ -300,7 +317,7 @@ impl Ends {
             };
             let mut asked = 0;
             if from < LISTS {
-                let first = self.sets[from as usize].first.unwrap_or(0);
+                let first = self.sets[from as usize].first as usize;
                 let all = &self.nearest[first..first + rules.len()];
                 let sure = miss.same.is_empty();
                 let is_nearest = miss.distance == 0 && Some(miss.side) == side_of(rules);
