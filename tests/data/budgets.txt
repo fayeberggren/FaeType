@@ -26,65 +26,65 @@ groups x86-64-v2 avx512bw avx512f avx512vl ermsb
 groups armv8.2-a
 groups armv8-a
 
-shape-latin x86-64-v3 312
-shape-devanagari x86-64-v3 360
-shape-arabic x86-64-v3 371
-first-runs-latin x86-64-v3 559437
-first-runs-devanagari x86-64-v3 1221849
-first-runs-arabic x86-64-v3 609310 over
-shape-cache-hit x86-64-v3 285
-outline-glyf x86-64-v3 1918
-outline-cff2 x86-64-v3 23171
-fit-light x86-64-v3 13667
-rebreak x86-64-v3 108
-keystroke x86-64-v3 1313
+shape-latin x86-64-v3 293
+shape-devanagari x86-64-v3 354
+shape-arabic x86-64-v3 351
+first-runs-latin x86-64-v3 570728
+first-runs-devanagari x86-64-v3 1240525
+first-runs-arabic x86-64-v3 610398 over
+shape-cache-hit x86-64-v3 287
+outline-glyf x86-64-v3 1866
+outline-cff2 x86-64-v3 23350
+fit-light x86-64-v3 13621
+rebreak x86-64-v3 15
+keystroke x86-64-v3 333
 atlas-hit x86-64-v3 94
 atlas-kept x86-64-v3 38
-shared-cache-hit x86-64-v3 414
-raster-latin x86-64-v3 35952
-raster-flagged x86-64-v3 44679
-raster-cjk x86-64-v3 178712
-stroke-icon x86-64-v3 59246
-strips x86-64-v3 117616
-gpu-cpu-side x86-64-v3 6642 over
-paint-emoji x86-64-v3 6352642
-math-lookup x86-64-v3 162
-math-stretch x86-64-v3 1208
-discovery-cold x86-64-v3 45630
-discovery-warm x86-64-v3 702101
-discovery-new x86-64-v3 2576636
-discovery-full x86-64-v3 2778835
-label-generic x86-64-v3 37492
+shared-cache-hit x86-64-v3 426
+raster-latin x86-64-v3 28503
+raster-flagged x86-64-v3 44719
+raster-cjk x86-64-v3 180887
+stroke-icon x86-64-v3 59448
+strips x86-64-v3 113495
+gpu-cpu-side x86-64-v3 6249 over
+paint-emoji x86-64-v3 6090482
+math-lookup x86-64-v3 161
+math-stretch x86-64-v3 1210
+discovery-cold x86-64-v3 35664
+discovery-warm x86-64-v3 696751
+discovery-new x86-64-v3 2496946
+discovery-full x86-64-v3 2798949
+label-generic x86-64-v3 38034
 
-shape-latin x86-64-v2 311
-shape-devanagari x86-64-v2 366
-shape-arabic x86-64-v2 373
-first-runs-latin x86-64-v2 566503
-first-runs-devanagari x86-64-v2 1234170
-first-runs-arabic x86-64-v2 612847 over
-shape-cache-hit x86-64-v2 286
-outline-glyf x86-64-v2 2135
-outline-cff2 x86-64-v2 24915
-fit-light x86-64-v2 14572
-rebreak x86-64-v2 110
-keystroke x86-64-v2 1324
+shape-latin x86-64-v2 305
+shape-devanagari x86-64-v2 368
+shape-arabic x86-64-v2 369
+first-runs-latin x86-64-v2 579423
+first-runs-devanagari x86-64-v2 1247755
+first-runs-arabic x86-64-v2 615074 over
+shape-cache-hit x86-64-v2 288
+outline-glyf x86-64-v2 2085
+outline-cff2 x86-64-v2 25237
+fit-light x86-64-v2 14541
+rebreak x86-64-v2 17
+keystroke x86-64-v2 390
 atlas-hit x86-64-v2 94
 atlas-kept x86-64-v2 36
-shared-cache-hit x86-64-v2 420
-raster-latin x86-64-v2 62915 over
-raster-flagged x86-64-v2 75351
-raster-cjk x86-64-v2 264162
-stroke-icon x86-64-v2 96750
-strips x86-64-v2 165980
-gpu-cpu-side x86-64-v2 12634 over
-paint-emoji x86-64-v2 9433655
-math-lookup x86-64-v2 181
-math-stretch x86-64-v2 1346
-discovery-cold x86-64-v2 47488
-discovery-warm x86-64-v2 705483
-discovery-new x86-64-v2 2664896
-discovery-full x86-64-v2 2850911
-label-generic x86-64-v2 37929
+shared-cache-hit x86-64-v2 429
+raster-latin x86-64-v2 53346
+raster-flagged x86-64-v2 74339
+raster-cjk x86-64-v2 263290
+stroke-icon x86-64-v2 94914
+strips x86-64-v2 157582
+gpu-cpu-side x86-64-v2 12058 over
+paint-emoji x86-64-v2 9068268
+math-lookup x86-64-v2 178
+math-stretch x86-64-v2 1347
+discovery-cold x86-64-v2 37369
+discovery-warm x86-64-v2 700690
+discovery-new x86-64-v2 2611730
+discovery-full x86-64-v2 2884582
+label-generic x86-64-v2 38485
 
 outline-glyf armv8.2-a 2677
 outline-cff2 armv8.2-a 23512
