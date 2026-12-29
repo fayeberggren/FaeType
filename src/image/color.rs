@@ -1,10 +1,10 @@
 //! Color conversions of decoded pixels: straight RGBA8 to the texture
 //! form, and PNG's `gAMA` and `cHRM` transforms to sRGB.
 
-use std::sync::OnceLock;
-
 use super::pixels::{Block, Encode, Form, LANES};
 use crate::simd::Kernel;
+#[cfg(target_arch = "x86_64")]
+use crate::simd::Level;
 
 /// `v` clamped to 0 to 1, NaN as 0. O(1).
 #[inline(always)]
@@ -80,10 +80,269 @@ fn polynomial(t: f32, c: [f32; 6]) -> f32 {
     ((((c[5] * t + c[4]) * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0]
 }
 
-/// The decoding of every sRGB-encoded byte to linear light. O(256) once.
+/// [`srgb_decode`] for every 8-bit sample in `.rodata` (no heap or cold init).
+pub(crate) const DECODE_F32: [f32; 256] = [
+    0.0,
+    0.0003035269910469651,
+    0.0006070539820939302,
+    0.0009105809731408954,
+    0.0012141079641878605,
+    0.0015176349552348256,
+    0.0018211619462817907,
+    0.002124688820913434,
+    0.002428215928375721,
+    0.0027317428030073643,
+    0.0030352699104696512,
+    0.0033465358428657055,
+    0.0036765073891729116,
+    0.004024717025458813,
+    0.0043914420530200005,
+    0.004776953253895044,
+    0.005181516520678997,
+    0.005605391692370176,
+    0.006048833020031452,
+    0.006512090563774109,
+    0.006995410192757845,
+    0.007499032188206911,
+    0.00802319310605526,
+    0.008568125776946545,
+    0.009134058840572834,
+    0.009721217676997185,
+    0.01032982300966978,
+    0.010960093699395657,
+    0.011612244881689548,
+    0.012286487966775894,
+    0.012983032502233982,
+    0.013702083379030228,
+    0.014443843625485897,
+    0.015208514407277107,
+    0.01599629409611225,
+    0.016807375475764275,
+    0.017641954123973846,
+    0.01850022003054619,
+    0.019382361322641373,
+    0.020288562402129173,
+    0.021219009533524513,
+    0.022173885256052017,
+    0.023153366521000862,
+    0.024157632142305374,
+    0.02518685907125473,
+    0.026241222396492958,
+    0.027320891618728638,
+    0.028426039963960648,
+    0.02955683507025242,
+    0.03071344457566738,
+    0.03189603239297867,
+    0.03310476616024971,
+    0.03433980792760849,
+    0.03560131415724754,
+    0.03688944876194,
+    0.0382043719291687,
+    0.039546236395835876,
+    0.040915198624134064,
+    0.0423114113509655,
+    0.04373503103852272,
+    0.045186202973127365,
+    0.04666508734226227,
+    0.04817182570695877,
+    0.04970656707882881,
+    0.05126945674419403,
+    0.052860647439956665,
+    0.05448027700185776,
+    0.05612849071621895,
+    0.05780543014407158,
+    0.05951123684644699,
+    0.061246052384376526,
+    0.06301001459360123,
+    0.06480326503515244,
+    0.0666259378194809,
+    0.06847816705703735,
+    0.07036009430885315,
+    0.07227185368537903,
+    0.07421357184648514,
+    0.07618538290262222,
+    0.07818742096424103,
+    0.0802198201417923,
+    0.08228270709514618,
+    0.08437620848417282,
+    0.08650045841932297,
+    0.08865558356046677,
+    0.09084171056747437,
+    0.09305896610021591,
+    0.09530746936798096,
+    0.09758734703063965,
+    0.09989872574806213,
+    0.10224173218011856,
+    0.10461648553609848,
+    0.10702310502529144,
+    0.109461709856987,
+    0.1119324266910553,
+    0.11443537473678589,
+    0.11697066575288773,
+    0.11953842639923096,
+    0.12213877588510513,
+    0.12477181851863861,
+    0.12743768095970154,
+    0.13013647496700287,
+    0.13286831974983215,
+    0.13563333451747894,
+    0.1384316086769104,
+    0.14126329123973846,
+    0.1441284716129303,
+    0.14702726900577545,
+    0.14995978772640228,
+    0.15292614698410034,
+    0.15592646598815918,
+    0.15896083414554596,
+    0.16202937066555023,
+    0.16513219475746155,
+    0.16826939582824707,
+    0.17144110798835754,
+    0.17464740574359894,
+    0.177888423204422,
+    0.18116424977779388,
+    0.18447498977184296,
+    0.18782077729701996,
+    0.19120168685913086,
+    0.1946178376674652,
+    0.19806931912899017,
+    0.2015562504529953,
+    0.20507873594760895,
+    0.20863686501979828,
+    0.21223075687885284,
+    0.2158605009317398,
+    0.21952620148658752,
+    0.22322796285152435,
+    0.22696587443351746,
+    0.23074005544185638,
+    0.2345505803823471,
+    0.23839756846427917,
+    0.24228112399578094,
+    0.2462013214826584,
+    0.25015828013420105,
+    0.2541520893573761,
+    0.2581828534603119,
+    0.2622506618499756,
+    0.26635560393333435,
+    0.27049779891967773,
+    0.2746773064136505,
+    0.2788942754268646,
+    0.28314873576164246,
+    0.28744083642959595,
+    0.2917706370353699,
+    0.2961382567882538,
+    0.30054378509521484,
+    0.3049873113632202,
+    0.30946892499923706,
+    0.31398871541023254,
+    0.31854677200317383,
+    0.32314321398735046,
+    0.3277781009674072,
+    0.3324515223503113,
+    0.33716362714767456,
+    0.34191441535949707,
+    0.34670406579971313,
+    0.35153260827064514,
+    0.35640013217926025,
+    0.3613067865371704,
+    0.366252601146698,
+    0.37123769521713257,
+    0.3762621283531189,
+    0.38132601976394653,
+    0.38642942905426025,
+    0.3915724754333496,
+    0.3967552185058594,
+    0.4019777774810791,
+    0.40724021196365356,
+    0.4125426113605499,
+    0.41788506507873535,
+    0.423267662525177,
+    0.42869049310684204,
+    0.43415364623069763,
+    0.43965718150138855,
+    0.44520118832588196,
+    0.4507857859134674,
+    0.4564110338687897,
+    0.46207699179649353,
+    0.4677838087081909,
+    0.47353148460388184,
+    0.4793201684951782,
+    0.48514994978904724,
+    0.4910208582878113,
+    0.4969329833984375,
+    0.5028864741325378,
+    0.5088813304901123,
+    0.5149176716804504,
+    0.520995557308197,
+    0.5271151065826416,
+    0.533276379108429,
+    0.5394794940948486,
+    0.5457244515419006,
+    0.5520114302635193,
+    0.5583403706550598,
+    0.5647115111351013,
+    0.5711248517036438,
+    0.577580451965332,
+    0.5840784311294556,
+    0.5906188488006592,
+    0.5972017645835876,
+    0.6038273572921753,
+    0.6104955673217773,
+    0.6172065734863281,
+    0.6239603757858276,
+    0.6307571530342102,
+    0.637596845626831,
+    0.6444796919822693,
+    0.6514056324958801,
+    0.6583748459815979,
+    0.6653872728347778,
+    0.672443151473999,
+    0.6795424818992615,
+    0.68668532371521,
+    0.6938717365264893,
+    0.7011018991470337,
+    0.7083757519721985,
+    0.715693473815918,
+    0.7230551242828369,
+    0.7304607629776001,
+    0.7379103899002075,
+    0.7454041838645935,
+    0.7529422044754028,
+    0.7605245113372803,
+    0.7681511640548706,
+    0.7758222222328186,
+    0.7835378050804138,
+    0.7912979125976562,
+    0.7991027235984802,
+    0.8069522380828857,
+    0.8148465752601624,
+    0.8227857351303101,
+    0.8307698965072632,
+    0.838798999786377,
+    0.8468732237815857,
+    0.8549926280975342,
+    0.8631572127342224,
+    0.8713670969009399,
+    0.8796223998069763,
+    0.8879231214523315,
+    0.8962693810462952,
+    0.9046611785888672,
+    0.9130986332893372,
+    0.9215818643569946,
+    0.9301108717918396,
+    0.9386857151985168,
+    0.9473065137863159,
+    0.9559733271598816,
+    0.9646862745285034,
+    0.9734452962875366,
+    0.9822505712509155,
+    0.9911020994186401,
+    1.0,
+];
+
+/// The decoding of every sRGB-encoded byte to linear light. O(1).
 pub(crate) fn decode_table() -> &'static [f32; 256] {
-    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode(i as f64 / 255.0) as f32))
+    &DECODE_F32
 }
 
 /// A value on 0 to 1 as the nearest 8-bit step.
@@ -91,37 +350,169 @@ pub(crate) fn to_byte(value: f64) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// `PREMULTIPLIED[a][c]`: the sRGB-encoded byte c premultiplied by alpha a
-/// in linear light, `encode(decode(c) × a)`. O(256²) once.
-fn premultiplied() -> &'static [[u8; 256]; 256] {
-    static TABLE: OnceLock<Box<[[u8; 256]; 256]>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = Box::new([[0; 256]; 256]);
-        for (alpha, row) in table.iter_mut().enumerate() {
-            for (color, entry) in row.iter_mut().enumerate() {
-                let linear = srgb_decode(color as f64 / 255.0) * alpha as f64 / 255.0;
-                *entry = to_byte(srgb_encode(linear));
+/// Margin around a half-step boundary beyond which the `f32` sRGB polynomial
+/// matches exact `f64` premultiplication.
+const PREMUL_NEAR: f32 = 1.0 / 2048.0;
+
+/// Exact `f64` sRGB premultiplication of channel byte `c` by alpha byte `a`. O(1).
+#[cold]
+#[inline(never)]
+fn premul_exact(c: u8, a: u8) -> u8 {
+    let linear = srgb_decode(f64::from(c) / 255.0) * f64::from(a) / 255.0;
+    to_byte(srgb_encode(linear))
+}
+
+/// Premultiplies one channel byte `c` by alpha byte `a` using `DECODE_F32` and
+/// the `f32` polynomial, resolving half-step ties in `f64`. O(1).
+#[inline(always)]
+fn premul_scalar(c: u8, a: u8) -> u8 {
+    let x = DECODE_F32[usize::from(c)] * (f32::from(a) * (1.0 / 255.0));
+    let step = encode(x) * 255.0;
+    let rounded = (step + 0.5) as u32;
+    if (step - rounded as f32).abs() > 0.5 - PREMUL_NEAR {
+        return premul_exact(c, a);
+    }
+    rounded as u8
+}
+
+/// Converts straight sRGB-encoded RGBA8 pixels to the texture form using the
+/// portable scalar path (zero heap allocation). O(pixels).
+fn to_texture_scalar(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let a = pixel[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            pixel.fill(0);
+            continue;
+        }
+        pixel[0] = premul_scalar(pixel[0], a);
+        pixel[1] = premul_scalar(pixel[1], a);
+        pixel[2] = premul_scalar(pixel[2], a);
+    }
+}
+
+/// Converts straight sRGB-encoded RGBA8 pixels to the texture form using AVX2
+/// with 8-pixel opaque/transparent skipping and exact `f64` tie-breaking.
+/// O(pixels).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn to_texture_avx2(pixels: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    let c5 = _mm256_set1_ps(-0.033_772_53);
+    let c4 = _mm256_set1_ps(0.312_001_53);
+    let c3 = _mm256_set1_ps(0.910_733_64);
+    let c2 = _mm256_set1_ps(-0.163_995_64);
+    let c1 = _mm256_set1_ps(0.033_302_05);
+    let c0 = _mm256_set1_ps(-0.058_269_132);
+    let c_lin = _mm256_set1_ps(12.92);
+    let c_thresh = _mm256_set1_ps(0.003_130_8);
+    let c_255 = _mm256_set1_ps(255.0);
+    let c_half = _mm256_set1_ps(0.5);
+    let c_abs = _mm256_set1_ps(-0.0);
+    let c_close = _mm256_set1_ps(0.5 - PREMUL_NEAR);
+
+    macro_rules! enc8 {
+        ($vals:expr) => {{
+            // SAFETY: `$vals` is 8 readable `f32`s and this function has AVX2.
+            let x = unsafe { _mm256_loadu_ps($vals.as_ptr()) };
+            let t = _mm256_sqrt_ps(_mm256_sqrt_ps(_mm256_sqrt_ps(x)));
+            let p = _mm256_add_ps(_mm256_mul_ps(c5, t), c4);
+            let p = _mm256_add_ps(_mm256_mul_ps(p, t), c3);
+            let p = _mm256_add_ps(_mm256_mul_ps(p, t), c2);
+            let p = _mm256_add_ps(_mm256_mul_ps(p, t), c1);
+            let p = _mm256_add_ps(_mm256_mul_ps(p, t), c0);
+            let lin = _mm256_mul_ps(x, c_lin);
+            let mask = _mm256_cmp_ps::<_CMP_LE_OQ>(x, c_thresh);
+            let srgb = _mm256_blendv_ps(p, lin, mask);
+            let step = _mm256_mul_ps(srgb, c_255);
+            let rounded = _mm256_cvttps_epi32(_mm256_add_ps(step, c_half));
+            let dist = _mm256_andnot_ps(c_abs, _mm256_sub_ps(step, _mm256_cvtepi32_ps(rounded)));
+            let close = _mm256_cmp_ps::<_CMP_GT_OQ>(dist, c_close);
+            let mut out = [0i32; 8];
+            // SAFETY: `out` is 32 writable bytes.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), rounded) };
+            (out, _mm256_movemask_ps(close))
+        }};
+    }
+
+    let alpha_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let zero = _mm256_setzero_si256();
+    let (chunks, rest) = pixels.as_chunks_mut::<32>();
+    for chunk in chunks {
+        // SAFETY: `chunk` is 32 readable/writable bytes.
+        let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+        let a = _mm256_and_si256(v, alpha_mask);
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi32(a, alpha_mask)) == -1 {
+            continue;
+        }
+        if _mm256_testz_si256(a, a) != 0 {
+            // SAFETY: `chunk` is 32 writable bytes.
+            unsafe { _mm256_storeu_si256(chunk.as_mut_ptr().cast(), zero) };
+            continue;
+        }
+        let mut r = [0.0f32; 8];
+        let mut g = [0.0f32; 8];
+        let mut b = [0.0f32; 8];
+        let mut am = [0u8; 8];
+        for i in 0..8 {
+            let px = &chunk[4 * i..4 * i + 4];
+            am[i] = px[3];
+            let af = f32::from(px[3]) * (1.0 / 255.0);
+            r[i] = DECODE_F32[usize::from(px[0])] * af;
+            g[i] = DECODE_F32[usize::from(px[1])] * af;
+            b[i] = DECODE_F32[usize::from(px[2])] * af;
+        }
+        let (rb, rclose) = enc8!(r);
+        let (gb, gclose) = enc8!(g);
+        let (bb, bclose) = enc8!(b);
+        let any_close = rclose | gclose | bclose;
+        for i in 0..8 {
+            let alpha = am[i];
+            if alpha == 255 {
+                continue;
+            }
+            if alpha == 0 {
+                chunk[4 * i..4 * i + 4].fill(0);
+            } else if any_close & (1 << i) != 0 {
+                let px = &mut chunk[4 * i..4 * i + 4];
+                px[0] = if rclose & (1 << i) != 0 {
+                    premul_exact(px[0], alpha)
+                } else {
+                    rb[i] as u8
+                };
+                px[1] = if gclose & (1 << i) != 0 {
+                    premul_exact(px[1], alpha)
+                } else {
+                    gb[i] as u8
+                };
+                px[2] = if bclose & (1 << i) != 0 {
+                    premul_exact(px[2], alpha)
+                } else {
+                    bb[i] as u8
+                };
+            } else {
+                chunk[4 * i] = rb[i] as u8;
+                chunk[4 * i + 1] = gb[i] as u8;
+                chunk[4 * i + 2] = bb[i] as u8;
             }
         }
-        table
-    })
+    }
+    to_texture_scalar(rest);
 }
 
 /// Converts straight sRGB-encoded RGBA8 pixels to the texture form: color
 /// premultiplied in linear light, then sRGB-encoded, with linear alpha.
-/// O(pixels).
+/// Zero heap allocation and zero cold table init. O(pixels).
 pub fn to_texture(pixels: &mut [u8]) {
-    let table = premultiplied();
-    for pixel in pixels.chunks_exact_mut(4) {
-        let alpha = pixel[3];
-        if alpha == 255 {
-            continue;
-        }
-        let row = &table[alpha as usize];
-        for channel in &mut pixel[..3] {
-            *channel = row[*channel as usize];
-        }
+    #[cfg(target_arch = "x86_64")]
+    if Kernel::chosen().level() == Level::Avx2 {
+        // SAFETY: `Kernel::chosen()` only reports `Level::Avx2` on AVX2 CPUs.
+        return unsafe { to_texture_avx2(pixels) };
     }
+    to_texture_scalar(pixels);
 }
 
 /// A 3 × 3 matrix, by rows.
@@ -276,6 +667,37 @@ impl Conversion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_texture_matches_f64_for_all_pairs() {
+        let mut expected = Vec::with_capacity(256 * 256 * 4);
+        let mut input = Vec::with_capacity(256 * 256 * 4);
+        for a in 0..=255u8 {
+            for c in 0..=255u8 {
+                let linear = srgb_decode(f64::from(c) / 255.0) * f64::from(a) / 255.0;
+                let p = to_byte(srgb_encode(linear));
+                expected.extend_from_slice(&[p, p, p, a]);
+                input.extend_from_slice(&[c, c, c, a]);
+            }
+        }
+        let mut got = input.clone();
+        to_texture(&mut got);
+        assert_eq!(got, expected, "dispatched to_texture mismatch");
+
+        let mut got_scalar = input;
+        to_texture_scalar(&mut got_scalar);
+        assert_eq!(got_scalar, expected, "scalar to_texture mismatch");
+
+        // Verify tail handling (< 8 pixels) matches too.
+        let mut tail_in = [
+            255u8, 128, 0, 127, 200, 100, 50, 0, 188, 188, 188, 255, 73, 19, 251, 3, 255, 0, 12,
+            254,
+        ];
+        let mut tail_scalar = tail_in;
+        to_texture(&mut tail_in);
+        to_texture_scalar(&mut tail_scalar);
+        assert_eq!(tail_in, tail_scalar);
+    }
 
     #[test]
     fn premultiplies_in_linear_light() {

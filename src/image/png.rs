@@ -341,7 +341,7 @@ pub fn decode(
     let again: usize = passes[..twice].iter().map(filtered).sum();
     let pixels = header.width * header.height;
     work.charge(FILTERED_WORK * (bytes + again) as u64 + PIXEL_WORK * pixels as u64)?;
-    let colors = Colors::new(&header, &metadata, work)?;
+    let colors = Colors::new(&header, &metadata, form, reduced, work)?;
     let mut stream = Stream::new(data_chunks, bytes, header.layout(header.width));
     let output = output[..part.size.bytes()].as_chunks_mut::<4>().0;
     if !reduced {
@@ -391,7 +391,7 @@ pub fn decode(
             rows.push(line.as_flattened());
         }
     }
-    if form == Form::Texture {
+    if form == Form::Texture && !colors.premultiplied {
         to_texture(output.as_flattened_mut());
     }
     Ok(size)
@@ -625,15 +625,24 @@ struct Colors {
     /// The transparent sample, or three with the first lowest, each in
     /// `depth` bits. Past any for none.
     key: u64,
+    /// Whether `table` is already converted to [`Form::Texture`].
+    premultiplied: bool,
 }
 
 impl Colors {
     /// Those of an image, charging `work` for the tables of a conversion.
     /// O(1).
-    fn new(header: &Header, metadata: &Metadata, work: &mut Work) -> Result<Colors, Error> {
+    fn new(
+        header: &Header,
+        metadata: &Metadata,
+        form: Form,
+        reduced: bool,
+        work: &mut Work,
+    ) -> Result<Colors, Error> {
         let mut conversion = color_conversion(metadata, work)?;
         let key = transparent(header, metadata);
         let mut table = [[0; 4]; 256];
+        let mut premultiplied = false;
         if matches!(header.color_type, 0 | 3) {
             table = if header.color_type == 3 {
                 palette(metadata)
@@ -643,6 +652,15 @@ impl Colors {
             if let Some(conversion) = conversion.take() {
                 conversion.apply(table.as_flattened_mut(), header.color_type == 0);
             }
+            // A 16-bit grey image with `tRNS` overwrites alpha to 0 in `finish`,
+            // and `Rows::push` expects straight RGBA8 when averaging reduced images.
+            if !reduced
+                && form == Form::Texture
+                && !(header.color_type == 0 && header.depth == 16 && key != u64::MAX)
+            {
+                to_texture(table.as_flattened_mut());
+                premultiplied = true;
+            }
         }
         Ok(Colors {
             color_type: header.color_type,
@@ -650,6 +668,7 @@ impl Colors {
             table,
             conversion,
             key,
+            premultiplied,
         })
     }
 
