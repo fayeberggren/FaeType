@@ -710,7 +710,7 @@ impl Lanes for Four {
             sag: HalfI,
             sign: HalfI,
         ) -> Step<HalfI> {
-            let (zero, one) = (HalfI(v::all(0)), HalfI(v::all(1)));
+            let zero = HalfI(v::all(0));
             Step::from_ends(
                 ends,
                 across,
@@ -722,13 +722,7 @@ impl Lanes for Four {
                     if unsafe { v::signs((high[0].max(high[1]) - next).above(zero).0) } == 0 {
                         return zero;
                     }
-                    let over0 = (high[0] - next).max(zero);
-                    let wide0 = (high[0] - low[0]).max(one);
-                    let sum0 = (over0 + (low[0] - next).max(zero) - bend).max(zero);
-                    let over1 = (high[1] - next).max(zero);
-                    let wide1 = (high[1] - low[1]).max(one);
-                    let sum1 = (over1 + (low[1] - next).max(zero) - bend).max(zero);
-                    (over0.min(wide0) * sum0).over(wide0) + (over1.min(wide1) * sum1).over(wide1)
+                    Step::past_of(low, high, next, bend)
                 },
             )
         }

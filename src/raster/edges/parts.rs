@@ -410,7 +410,7 @@ impl Parts {
         extent
     }
 
-    /// [`Parts::number`] of `n` curves with their boxes. O(n²) for n curves, or
+    /// [`Parts::number_or_extent`] of `n` curves with their boxes. O(n²) for n curves, or
     /// O(n) for more than [`CURVES`] curves or [`CONTOURS`] contours.
     #[inline(always)]
     fn sort<L: Lanes>(&mut self, l: L, curves: Curves, n: usize, within: [f32; 4], cubics: bool) {

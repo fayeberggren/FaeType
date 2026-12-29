@@ -827,7 +827,7 @@ fn encode_strip<const N: usize>(
 #[inline(always)]
 fn copy_small(dst: &mut [u8], src: &[u8]) {
     let mut rem = src.len();
-    debug_assert_eq!(dst.len(), rem);
+    assert_eq!(dst.len(), rem);
     let (mut d, mut s) = (dst.as_mut_ptr(), src.as_ptr());
     // SAFETY: `dst` and `src` are valid non-overlapping slices of length `rem`;
     // unaligned reads/writes stay within `0..rem`.

@@ -168,7 +168,7 @@ pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
 
     /// Evaluates `step` for eight lanes with a fast zero-crossing skip; [`Four`]
     /// runs 4-lane passes (skipping the upper half when `some & 0xf0 == 0`) so
-    /// 16-register CPUs avoid spilling. Bit-identical to [`step`]. O(1).
+    /// 16-register CPUs avoid spilling. Bit-identical to `step`. O(1).
     #[inline(always)]
     fn eval_step(
         self,

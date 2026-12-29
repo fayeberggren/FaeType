@@ -166,7 +166,7 @@ impl Figure {
 #[inline(always)]
 fn copy_inline(dst: &mut [u8], src: &[u8]) {
     let n = src.len();
-    debug_assert!(dst.len() >= n);
+    assert!(dst.len() >= n);
     let (mut d, mut s) = (dst.as_mut_ptr(), src.as_ptr());
     let mut rem = n;
     // SAFETY: `rem` tracks remaining bytes within `dst[..n]` and `src[..n]`;

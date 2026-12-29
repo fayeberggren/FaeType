@@ -123,24 +123,30 @@ impl<L: Lanes> Placed<L> {
 /// level for the others. O(1).
 #[cold]
 #[inline(never)]
-fn across<L: Lanes>(l: L, short: L::I, flat: L::I, placed: &mut Placed<L>) {
-    let (zero, one) = (l.wholes(0), l.wholes(1));
-    let [along, _, a, b, _, c1, ..] = placed.p;
-    let turned = (c1 & one) ^ (a.above(b) & one);
-    let line = [a.min(b), a.max(b), along, along, along, turned, zero, zero];
-    placed.some &= !(a.equal(b) & short).signs() as u8;
-    placed.p = [
-        placed.p[0].or(line[0], short),
-        placed.p[1].or(line[1], short),
-        placed.p[2].or(line[2], short),
-        placed.p[3].or(line[3], short),
-        placed.p[4].or(line[4], short),
-        placed.p[5].or(line[5], short),
-        placed.p[6].or(line[6], short),
-        placed.p[7].or(line[7], short),
-    ];
-    let notes = Notes::<L>::line(l, flat ^ l.wholes(-1), turned);
-    placed.notes = Notes(placed.notes.0.or(notes.0, short));
+fn across<L: Lanes>(l: L, short: &L::I, flat: &L::I, placed: &mut Placed<L>) {
+    l.apart(
+        #[inline(always)]
+        || {
+            let (short, flat) = (*short, *flat);
+            let (zero, one) = (l.wholes(0), l.wholes(1));
+            let [along, _, a, b, _, c1, ..] = placed.p;
+            let turned = (c1 & one) ^ (a.above(b) & one);
+            let line = [a.min(b), a.max(b), along, along, along, turned, zero, zero];
+            placed.some &= !(a.equal(b) & short).signs() as u8;
+            placed.p = [
+                placed.p[0].or(line[0], short),
+                placed.p[1].or(line[1], short),
+                placed.p[2].or(line[2], short),
+                placed.p[3].or(line[3], short),
+                placed.p[4].or(line[4], short),
+                placed.p[5].or(line[5], short),
+                placed.p[6].or(line[6], short),
+                placed.p[7].or(line[7], short),
+            ];
+            let notes = Notes::<L>::line(l, flat ^ l.wholes(-1), turned);
+            placed.notes = Notes(placed.notes.0.or(notes.0, short));
+        },
+    );
 }
 
 impl<'a, L: Lanes> Place<'a, L> {
@@ -203,7 +209,7 @@ impl<'a, L: Lanes> Place<'a, L> {
         let short = some.without(long.above(zero));
         if short.signs() != 0 {
             let mut tmp = placed;
-            across(l, short, flat, &mut tmp);
+            across(l, &short, &flat, &mut tmp);
             placed = tmp;
         }
         Some(placed)

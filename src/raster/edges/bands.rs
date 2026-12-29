@@ -47,6 +47,7 @@ pub struct Bands {
 impl Bands {
     /// Configures a single whole-view band covering `rows` without allocating
     /// band lists. O(1).
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub fn single(&mut self, rows: [i32; 2]) {
         self.nexts.clear();
