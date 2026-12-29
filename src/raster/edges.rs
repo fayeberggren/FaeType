@@ -12,6 +12,7 @@ pub mod lanes;
 mod mixed;
 mod parts;
 mod pieces;
+mod small;
 mod step;
 mod steps;
 pub mod strips;
@@ -338,6 +339,35 @@ impl Drawer {
                 if crossing[0] < crossing[2] && crossing[1] < crossing[3] {
                     at_level!(kernel, l => self.draw::<_, true>(l, shape, view, crossing, &mut out[first..], stride));
                 } else {
+                    #[cfg(target_arch = "x86_64")]
+                    if kernel.level() == crate::simd::Level::Avx2
+                        && shape.rule == FillRule::NonZero
+                        && (view[2] - view[0]) as usize == stride
+                        && view == shape.bounds
+                        && small::fits(view)
+                    {
+                        // SAFETY: `kernel.level() == Level::Avx2` proves AVX2 support,
+                        // `view == shape.bounds`, `small::fits(view)`, and `out[first..]`
+                        // holds `(bottom - top) * stride` bytes.
+                        let sure = unsafe {
+                            small::draw_avx2(
+                                shape,
+                                view,
+                                &mut self.bands,
+                                &mut self.marks,
+                                &mut out[first..],
+                            )
+                        };
+                        if !sure {
+                            // SAFETY: as above.
+                            let l = unsafe { lanes::Avx2::new() };
+                            let height = (view[3] - view[1]) as usize;
+                            self.deep.clear();
+                            self.deep.begin(l, &shape.place(l), [view[1], view[3]], height, 0);
+                            self.redo(l, shape, view, &mut out[first..], stride);
+                        }
+                        continue;
+                    }
                     at_level!(kernel, l => self.draw::<_, false>(l, shape, view, [0; 4], &mut out[first..], stride));
                 }
             }
