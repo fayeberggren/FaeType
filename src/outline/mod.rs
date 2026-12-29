@@ -774,15 +774,74 @@ impl Outlines {
     ) -> Result<()> {
         if let Some(source) = self.glyf_source(data, at, vmtx, gvar) {
             let coords = at.map_or(&[][..], |at| &at.coords);
-            glyf::outline_trace(&source, glyph, coords, &mut scratch.glyf, trace, work)
+            glyf::outline_trace(
+                &source,
+                glyph,
+                coords,
+                self.units_per_em,
+                &mut scratch.glyf,
+                trace,
+                work,
+            )
         } else if let Some(source) = self.cff_source(data, at) {
             let (hints, cff) = (&mut scratch.hints, &mut scratch.cff);
-            let mut pen = trace.pen();
-            cff::outline_with(&source, glyph, hints, cff, &mut pen, work).map(|()| pen.finish())
+            let mut pen = ClampedTrace {
+                pen: trace.pen(),
+                mapping: Mapping::new(IDENTITY, self.units_per_em),
+            };
+            cff::outline_with(&source, glyph, hints, cff, &mut pen, work).map(|()| pen.pen.finish())
         } else {
             trace.begin();
             Ok(())
         }
+    }
+}
+
+/// Wraps a [`crate::raster::edges::trace::Pen`] with [`Mapping`]'s clamping and
+/// offset rules so `Outlines::trace` matches `Outlines::commands` for CFF/CFF2.
+struct ClampedTrace<'a> {
+    pen: crate::raster::edges::trace::Pen<'a>,
+    mapping: Mapping,
+}
+
+impl Sink for ClampedTrace<'_> {
+    #[inline(always)]
+    fn move_to(&mut self, x: f32, y: f32) {
+        let [x, y] = self.mapping.map([x, y]);
+        self.pen.move_to(x, y);
+    }
+    #[inline(always)]
+    fn line_to(&mut self, x: f32, y: f32) {
+        let [x, y] = self.mapping.map([x, y]);
+        self.pen.line_to(x, y);
+    }
+    #[inline(always)]
+    fn quad_to(&mut self, bx: f32, by: f32, x: f32, y: f32) {
+        let [bx, by] = self.mapping.map([bx, by]);
+        let [x, y] = self.mapping.map([x, y]);
+        self.pen.quad_to(bx, by, x, y);
+    }
+    #[inline(always)]
+    fn cubic_to(&mut self, bx: f32, by: f32, cx: f32, cy: f32, x: f32, y: f32) {
+        let [bx, by] = self.mapping.map([bx, by]);
+        let [cx, cy] = self.mapping.map([cx, cy]);
+        let [x, y] = self.mapping.map([x, y]);
+        self.pen.cubic_to(bx, by, cx, cy, x, y);
+    }
+    #[inline(always)]
+    fn close(&mut self) {
+        self.pen.close();
+    }
+}
+
+impl CffSink for ClampedTrace<'_> {
+    #[inline(always)]
+    fn set_offset(&mut self, offset: Point) {
+        self.mapping.offset = offset;
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.pen.len()
     }
 }
 

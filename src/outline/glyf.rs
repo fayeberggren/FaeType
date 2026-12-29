@@ -372,12 +372,14 @@ pub fn outline(
     Ok(())
 }
 
-/// Makes `trace` `glyph` at `coords` in font units, as [`outline`] draws it.
+/// Makes `trace` `glyph` at `coords` in font units, as [`outline`] draws it,
+/// clamping out-of-limit coordinates via `Mapping` when needed.
 /// O(min(w, limit)) for the w work units it would spend.
 pub(crate) fn outline_trace(
     source: &Source,
     glyph: u16,
     coords: &[i32],
+    units_per_em: u16,
     scratch: &mut Scratch,
     trace: &mut Trace,
     work: &mut Work,
@@ -385,7 +387,16 @@ pub(crate) fn outline_trace(
     let mut budget = Budget::new(*work);
     let loaded = load(source, glyph, coords, scratch, &mut budget);
     *work = budget.work;
-    loaded?;
+    let mapping = super::Mapping::new(super::IDENTITY, units_per_em);
+    let kept = match loaded? {
+        Some(largest) => mapping
+            .kept_limit()
+            .is_some_and(|limit| largest as f32 <= limit),
+        None => mapping.keeps(&scratch.points[..scratch.count()]),
+    };
+    if !kept {
+        return trace_clamped(scratch, &mapping, trace);
+    }
     let room = scratch.count() + 8;
     let Scratch {
         points,
@@ -400,6 +411,54 @@ pub(crate) fn outline_trace(
         flags.resize(room, 0);
     }
     trace.quads(points, flags, ends);
+    Ok(())
+}
+
+/// Emits `scratch`'s contours into `trace` through `mapping`'s clamping rules,
+/// matching [`outline`] when coordinates exceed `±limit` or contain `-0.0`/`NaN`.
+/// O(p + n²) for p points and n contours, up to 64 of them.
+#[cold]
+#[inline(never)]
+fn trace_clamped(scratch: &mut Scratch, mapping: &Mapping, trace: &mut Trace) -> Result<()> {
+    struct Clamped<'a, S: Sink> {
+        sink: &'a mut S,
+        mapping: &'a Mapping,
+    }
+    impl<S: Sink> Sink for Clamped<'_, S> {
+        #[inline(always)]
+        fn move_to(&mut self, x: f32, y: f32) {
+            let [x, y] = self.mapping.map([x, y]);
+            self.sink.move_to(x, y);
+        }
+        #[inline(always)]
+        fn line_to(&mut self, x: f32, y: f32) {
+            let [x, y] = self.mapping.map([x, y]);
+            self.sink.line_to(x, y);
+        }
+        #[inline(always)]
+        fn quad_to(&mut self, cx: f32, cy: f32, px: f32, py: f32) {
+            let [cx, cy] = self.mapping.map([cx, cy]);
+            let [px, py] = self.mapping.map([px, py]);
+            self.sink.quad_to(cx, cy, px, py);
+        }
+        #[inline(always)]
+        fn cubic_to(&mut self, _c0x: f32, _c0y: f32, _c1x: f32, _c1y: f32, _px: f32, _py: f32) {
+            unreachable!("glyf outlines emit only lines and quadratic curves");
+        }
+        #[inline(always)]
+        fn close(&mut self) {
+            self.sink.close();
+        }
+    }
+    let mut pen = trace.pen();
+    draw_contours(
+        scratch,
+        &mut Clamped {
+            sink: &mut pen,
+            mapping,
+        },
+    );
+    pen.finish();
     Ok(())
 }
 

@@ -893,9 +893,6 @@ fn goes_on_overlapping(a: &Cubic, b: &Cubic) -> bool {
     // The ways that a comes and b goes; a[3] == b[0] == at has height 0.
     let at = b[0];
     let parts_along = |up: Point| {
-        if up == [0.0; 2] {
-            return false;
-        }
         let h = |p: Point| {
             let [x, y] = minus(p, at);
             x * up[0] + y * up[1]
@@ -967,11 +964,12 @@ mod tests {
 
     #[test]
     fn goes_on_overlapping_is_conservative_on_non_finite_projections() {
-        // fast_a = [1e20, 1e20] and from + to = [sqrt(2), sqrt(2)]; a[0] = [3e38, -3e38]
+        // fast_a = [1e20, 1e20] and from + to ≈ [1.60, 1.15]; a[0] = [3e38, -3e38]
         // yields (+inf) + (-inf) = NaN in both projections, while the other control points
         // appear cleanly separated. Dropping NaN in min/max would falsely return true.
+        // `between` is non-zero and straddled by a[0] and a[1], so it also returns false.
         let a = [[3e38, -3e38], [-1e20, -1e20], [-1e20, -1e20], [0.0, 0.0]];
-        let b = [[0.0, 0.0], [1e20, 1e20], [1e20, 1e20], [1e20, 1e20]];
+        let b = [[0.0, 0.0], [1e20, 0.5e20], [1e20, 0.5e20], [1e20, 0.5e20]];
         assert!(!goes_on_overlapping(&a, &b));
     }
 }

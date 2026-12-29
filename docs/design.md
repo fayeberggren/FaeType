@@ -1590,7 +1590,7 @@ of the layout.
 | The place (x, y) of the layout (`ParagraphLayout::to_page`; `from_page` is the way back) | (height − y, x) |
 | `Align::Left`, `Align::Right` | The line's top and bottom |
 | The next line | To the left, below in the layout. In `VerticalLr` to the right, above in the layout, whose first line's bottom is then its height |
-| A glyph of a run that is `turned` | Turned a quarter clockwise about its origin ([Step 1: outline](#step-1-outline)) |
+| A glyph of a run that is `turned` | Turned a quarter clockwise about its origin ([Step 1: outline and trace](#step-1-outline-and-trace)) |
 | Any other glyph | Upright |
 
 In horizontal text `to_page` changes nothing and no run is turned, so a caller
