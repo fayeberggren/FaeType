@@ -545,33 +545,39 @@ impl<'a> Brush<'a> for Solid {
 
     #[inline(always)]
     fn pixels(&mut self, _: Place, covers: &Covers, onto: &mut Pixels) {
-        for (block, cover) in onto.iter_mut().zip(covers) {
-            if self.opaque && *cover == [255; LANES] {
-                *block = self.eight;
-            } else if *cover != [0; LANES] {
-                block.over(&self.eight, &weights(cover));
+        if self.opaque {
+            for (block, cover) in onto.iter_mut().zip(covers) {
+                let bits = u64::from_ne_bytes(*cover);
+                if bits == u64::MAX {
+                    *block = self.eight;
+                } else if bits != 0 {
+                    block.over(&self.eight, &weights(cover));
+                }
+            }
+        } else {
+            for (block, cover) in onto.iter_mut().zip(covers) {
+                if u64::from_ne_bytes(*cover) != 0 {
+                    block.over(&self.eight, &weights(cover));
+                }
             }
         }
     }
 }
 
 /// A gradient's colours.
-pub(super) struct Shade<'a> {
+pub(super) struct Shade<'a, 's> {
     gradient: &'a Gradient,
-    /// Those of the tile it draws on.
-    colors: Pixels,
+    /// Reusable scratch tile for the tile it draws on.
+    colors: &'s mut Pixels,
 }
 
-impl<'a> Shade<'a> {
-    pub fn new(gradient: &'a Gradient) -> Shade<'a> {
-        Shade {
-            gradient,
-            colors: Pixels::default(),
-        }
+impl<'a, 's> Shade<'a, 's> {
+    pub fn new(gradient: &'a Gradient, colors: &'s mut Pixels) -> Shade<'a, 's> {
+        Shade { gradient, colors }
     }
 }
 
-impl<'a> Brush<'a> for Shade<'a> {
+impl<'a> Brush<'a> for Shade<'a, '_> {
     #[inline(always)]
     fn tile(&mut self, _: Place, below: Option<Tile<'a>>) -> Drawn<'a> {
         match below {
@@ -584,8 +590,8 @@ impl<'a> Brush<'a> for Shade<'a> {
 
     #[inline(always)]
     fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
-        self.gradient.paint(place, covers, &mut self.colors);
-        tiles::cover(onto, &self.colors, covers);
+        self.gradient.paint(place, covers, self.colors);
+        tiles::cover(onto, self.colors, covers);
     }
 }
 

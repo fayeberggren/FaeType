@@ -206,7 +206,8 @@ pub fn render(
     };
     let (ops, work) = (&compiled.ops, compiled.picture_work(style));
     let picture = paint::prepare(ops, area, Space::Linear, style.size, work)?;
-    let picture = picture.picture_with(Images::default(), scratch.drawer_mut());
+    let (drawer, paint) = scratch.paint_mut();
+    let picture = picture.picture_with(Images::default(), drawer, paint);
     scratch.trim_drawer();
     Ok(Rendered::Picture(ColorPicture {
         picture: picture?,
@@ -340,7 +341,7 @@ fn compile(
         f64::from(style.phase[1]),
     ];
     let scalars_empty = scalars.is_empty();
-    let (trace, commands) = scratch.take_picture_buffers();
+    let (trace, commands, arena) = scratch.take_picture_buffers();
     let mut compiler = Compiler {
         instance,
         colr,
@@ -360,7 +361,7 @@ fn compile(
         path: [0; MAX_DEPTH],
         path_len: 0,
         outlines: Outlines::Small(Vec::new()),
-        arena: TraceArena::default(),
+        arena,
         commands,
         coord_limit: (u32::from(face.units_per_em()) * 16).max(65_535) as f32,
         tracer: Tracer::with_trace(trace),
@@ -385,9 +386,10 @@ fn compile(
         work,
         commands,
         tracer,
+        arena,
         ..
     } = compiler;
-    scratch.put_picture_buffers(tracer.into_trace(), commands);
+    scratch.put_picture_buffers(tracer.into_trace(), commands, arena);
     let extent = result?;
     Ok(extent.map(|extent| Compiled {
         ops,

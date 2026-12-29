@@ -845,6 +845,8 @@ pub struct Scratch {
     work: u64,
     figure: Figure,
     drawer: Drawer,
+    arena: crate::raster::edges::trace::TraceArena,
+    paint: crate::paint::PaintScratch,
 }
 
 impl Scratch {
@@ -888,15 +890,22 @@ impl Scratch {
         self.fit.stems()
     }
 
-    /// Takes its reusable [`crate::raster::edges::trace::Trace`] and outline
-    /// command buffer out of the scratch for a picture compilation. O(1).
+    /// Takes its reusable [`crate::raster::edges::trace::Trace`], outline
+    /// command buffer, and [`crate::raster::edges::trace::TraceArena`] out of
+    /// the scratch for a picture compilation. O(1).
     pub(crate) fn take_picture_buffers(
         &mut self,
-    ) -> (crate::raster::edges::trace::Trace, Vec<Command>) {
+    ) -> (
+        crate::raster::edges::trace::Trace,
+        Vec<Command>,
+        crate::raster::edges::trace::TraceArena,
+    ) {
         let trace = self.figure.take_trace();
         let mut commands = take(&mut self.commands);
         commands.clear();
-        (trace, commands)
+        let mut arena = take(&mut self.arena);
+        arena.clear();
+        (trace, commands, arena)
     }
 
     /// Restores buffers taken with [`Scratch::take_picture_buffers`], dropping
@@ -906,6 +915,7 @@ impl Scratch {
         &mut self,
         mut trace: crate::raster::edges::trace::Trace,
         mut commands: Vec<Command>,
+        mut arena: crate::raster::edges::trace::TraceArena,
     ) {
         if commands.capacity() > 512 {
             commands = Vec::new();
@@ -913,20 +923,25 @@ impl Scratch {
         if trace.bytes_kept() > 16 * 1024 {
             trace = crate::raster::edges::trace::Trace::default();
         }
+        if arena.bytes_kept() > 32 * 1024 {
+            arena = crate::raster::edges::trace::TraceArena::default();
+        }
         self.figure.put_trace(trace);
         self.commands = commands;
+        self.arena = arena;
     }
 
-    /// Its reusable [`Drawer`], shrinking oversized temporary allocations after
-    /// use if needed. O(1).
-    pub(crate) fn drawer_mut(&mut self) -> &mut Drawer {
-        &mut self.drawer
+    /// Its reusable [`Drawer`] and [`crate::paint::PaintScratch`], shrinking
+    /// oversized temporary allocations after use if needed. O(1).
+    pub(crate) fn paint_mut(&mut self) -> (&mut Drawer, &mut crate::paint::PaintScratch) {
+        (&mut self.drawer, &mut self.paint)
     }
 
-    /// Releases oversized buffers held by [`Scratch::drawer`] after a large
-    /// picture draw. O(1).
+    /// Releases oversized buffers held by [`Scratch::drawer`] and
+    /// [`Scratch::paint`] after a large picture draw. O(1).
     pub(crate) fn trim_drawer(&mut self) {
         self.drawer.trim(16 * 1024);
+        self.paint.trim(32, 32 * 1024);
     }
 }
 

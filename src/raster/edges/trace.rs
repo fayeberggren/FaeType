@@ -612,6 +612,20 @@ pub(crate) struct TraceArena {
 }
 
 impl TraceArena {
+    /// Empties stored traces while keeping allocated capacity for reuse. O(1).
+    pub(crate) fn clear(&mut self) {
+        self.eights.clear();
+        self.numbers.clear();
+        self.boxes.clear();
+    }
+
+    /// Heap bytes currently held by the arena's buffers. O(1).
+    pub(crate) fn bytes_kept(&self) -> usize {
+        self.eights.capacity() * std::mem::size_of::<Eight>()
+            + self.numbers.capacity() * std::mem::size_of::<u16>()
+            + self.boxes.capacity() * std::mem::size_of::<Boxes>()
+    }
+
     /// Saves the traced curves, extent, and part numbering of `trace`.
     /// O(e + n) for e eights and n numbered curves.
     pub(crate) fn save(&mut self, trace: &Trace) -> SavedTrace {

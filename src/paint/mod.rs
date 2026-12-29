@@ -70,6 +70,7 @@ use crate::raster::Raster;
 use crate::raster::edges::Drawer;
 use crate::stroke::StrokeStyle;
 use draw::draw;
+pub(crate) use draw::PaintScratch;
 use image::Bytes;
 use pixels::Form;
 use plan::Plan;
@@ -537,21 +538,22 @@ impl Prepared<'_> {
     /// [`crate::image::Encoded::decode`] for each encoded image, at most once
     /// for each fill that draws it in each part.
     pub fn picture(self, images: Images) -> Result<Picture, Error> {
-        self.picture_with(images, &mut Drawer::default())
+        self.picture_with(images, &mut Drawer::default(), &mut PaintScratch::default())
     }
 
-    /// Like [`Prepared::picture`], reusing `drawer`'s scratch buffers. O(as for
-    /// [`Prepared::picture`]).
+    /// Like [`Prepared::picture`], reusing `drawer` and `scratch` buffers. O(as
+    /// for [`Prepared::picture`]).
     pub(crate) fn picture_with(
         self,
         images: Images,
         drawer: &mut Drawer,
+        scratch: &mut PaintScratch,
     ) -> Result<Picture, Error> {
         let form = match self.space {
             Space::Linear => Form::Linear,
             Space::Srgb => Form::Srgb,
         };
-        self.draw(form, images, drawer)
+        self.draw(form, images, drawer, scratch)
     }
 
     /// The pixels of a picture in [`Space::Srgb`], or, where all it paints has
@@ -565,18 +567,30 @@ impl Prepared<'_> {
             None => Form::Srgb,
         };
         Ok((
-            self.draw(form, images, &mut Drawer::default())?.pixels,
+            self.draw(
+                form,
+                images,
+                &mut Drawer::default(),
+                &mut PaintScratch::default(),
+            )?
+            .pixels,
             color,
         ))
     }
 
     /// The picture, its pixels in `form`. O(as for [`Self::picture`]).
-    fn draw(self, form: Form, mut images: Images, drawer: &mut Drawer) -> Result<Picture, Error> {
+    fn draw(
+        self,
+        form: Form,
+        mut images: Images,
+        drawer: &mut Drawer,
+        scratch: &mut PaintScratch,
+    ) -> Result<Picture, Error> {
         let Raster { width, height, .. } = self.area;
         let row = width as usize * form.bytes();
         let (mut pixels, bytes) = (Vec::new(), row * height as usize);
         self.planned
-            .draw(&mut images, drawer, form, &mut pixels, bytes, row)?;
+            .draw(&mut images, drawer, scratch, form, &mut pixels, bytes, row)?;
         Ok(Picture {
             width,
             height,
@@ -693,6 +707,7 @@ impl<'a> Planned<'a> {
         self,
         images: &mut Images,
         drawer: &mut Drawer,
+        scratch: &mut PaintScratch,
         form: Form,
         pixels: &mut Vec<u8>,
         bytes: usize,
@@ -710,7 +725,7 @@ impl<'a> Planned<'a> {
             // Clear without a drawing to begin it.
             let mut pixels = vec![0; if drawings.is_empty() { bytes } else { 0 }];
             for planned in drawings {
-                planned.draw(images, drawer, form, &mut pixels, bytes, row)?;
+                planned.draw(images, drawer, scratch, form, &mut pixels, bytes, row)?;
             }
             images.drawn.insert(key, pixels);
             drawn.push(key);
@@ -727,7 +742,7 @@ impl<'a> Planned<'a> {
                 let len = row.len();
                 &mut row[start.min(len)..end.min(len)]
             });
-            surface.draw(self.ops, parts, images, drawer, form, rows)?;
+            surface.draw(self.ops, parts, images, drawer, scratch, form, rows)?;
         }
         for key in drawn {
             images.drawn.remove(&key);
@@ -846,10 +861,12 @@ impl Surface {
         parts: Parts,
         images: &mut Images,
         drawer: &mut Drawer,
+        scratch: &mut PaintScratch,
         form: Form,
         mut rows: impl Iterator<Item = &'p mut [u8]>,
     ) -> Result<(), Error> {
-        let mut emit = |band: &Tiles| band.encode(form, &mut rows);
+        let mut emit =
+            |band: &Tiles, painted: &mut Vec<tiles::Pixels>| band.encode(form, &mut rows, painted);
         let mut first = Some(parts.first);
         for part in parts.rows {
             let plan = match first.take() {
@@ -864,7 +881,7 @@ impl Surface {
             let turns = parts.held < self.encoded.all;
             let later = if turns { work * below / rows.max(1) } else { 0 };
             images.work.reserve(later);
-            let drawn = draw(&plan, images, drawer, &mut emit);
+            let drawn = draw(&plan, images, drawer, scratch, &mut emit);
             images.work.release(later);
             drawn?;
         }

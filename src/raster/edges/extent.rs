@@ -160,17 +160,24 @@ impl Shape {
     }
 
     /// Whether it covers all of `[x0, y0, x1, y1]`, in pixels, whole, and none of
-    /// its edges passes there. O(p) for p pieces.
+    /// its edges passes there. O(1) when the shape's bounds do not enclose the
+    /// area, else O(p) for p pieces.
     pub fn surrounds(&self, area: [f64; 4]) -> bool {
-        at_level!(Kernel::chosen(), l => self.covers(l, area))
+        if self.form.eights().is_empty() {
+            return false;
+        }
+        let unit = f64::from(ONE);
+        let [x0, y0] = [area[0], area[1]].map(|v| (v * unit).floor() as i64);
+        let [x1, y1] = [area[2], area[3]].map(|v| (v * unit).ceil() as i64);
+        let [s0, s1, s2, s3] = self.spot.bounds(self.form.bounds).map(i64::from);
+        if s0 - 1 > x0 || s1 - 1 > y0 || s2 + 1 < x1 || s3 + 1 < y1 {
+            return false;
+        }
+        at_level!(Kernel::chosen(), l => self.covers(l, [x0, y0, x1, y1]))
     }
 
     #[inline(always)]
-    fn covers<L: Lanes>(&self, l: L, [x0, y0, x1, y1]: [f64; 4]) -> bool {
-        // All ends lie at whole units, so the sums are exact.
-        let unit = f64::from(ONE);
-        let [x0, y0] = [x0, y0].map(|v| (v * unit).floor() as i64);
-        let [x1, y1] = [x1, y1].map(|v| (v * unit).ceil() as i64);
+    fn covers<L: Lanes>(&self, l: L, [x0, y0, x1, y1]: [i64; 4]) -> bool {
         // At the area's top, and over its height.
         let (mut winding, mut cover) = (0, 0);
         for (piece, way) in self.changing(l) {

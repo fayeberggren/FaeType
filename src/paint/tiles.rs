@@ -167,6 +167,11 @@ fn within(bounds: &Bounds, [x, y]: Place, covers: &mut Covers) {
 }
 
 impl Coverage {
+    /// Heap bytes currently held by this coverage buffer. O(1).
+    pub(crate) fn bytes_kept(&self) -> usize {
+        self.values.capacity() * size_of::<Span>()
+    }
+
     /// Makes it that of no pixel but by what [`Self::shape`] writes, of a region in
     /// tiles that take what they hold already. O(p) for the region's p pixels.
     pub fn reset(&mut self, region: Bounds) {
@@ -228,16 +233,21 @@ impl Coverage {
             }
             within(&self.region, place, covers);
         } else {
-            let mut any = [0; COLUMNS * LANES];
-            for row in rows {
-                let row = row[at].as_flattened();
-                any = std::array::from_fn(|i| any[i] | row[i]);
+            let mut any = 0u64;
+            let mut all = u64::MAX;
+            for (dst, row) in covers.as_chunks_mut().0.iter_mut().zip(rows) {
+                let span = row[at];
+                let lo = u64::from_ne_bytes(span[0]);
+                let hi = u64::from_ne_bytes(span[1]);
+                any |= lo | hi;
+                all &= lo & hi;
+                *dst = span;
             }
-            if u128::from_ne_bytes(any) == 0 {
+            if any == 0 {
                 return [false; 2];
             }
-            for (covers, row) in covers.as_chunks_mut().0.iter_mut().zip(rows) {
-                *covers = row[at];
+            if all == u64::MAX {
+                return [true; 2];
             }
         }
         if *covers == WHOLE {
@@ -257,6 +267,19 @@ impl Coverage {
 }
 
 impl<'a> Tiles<'a> {
+    /// Reuses an existing tile-pixel buffer for a new layer. O(1).
+    pub fn from_held(held: Vec<Pixels>) -> Tiles<'a> {
+        Tiles {
+            held,
+            ..Tiles::default()
+        }
+    }
+
+    /// Returns the tile-pixel buffer for reuse across renders. O(1).
+    pub fn into_held(self) -> Vec<Pixels> {
+        self.held
+    }
+
     /// Transparent pixels over `window`. O(t) for its t tiles.
     #[cfg(test)]
     pub fn new(window: Bounds) -> Tiles<'a> {
@@ -357,18 +380,45 @@ impl<'a> Tiles<'a> {
     pub fn hold(&mut self, place: Place) -> &mut Pixels {
         let at = self.index(place);
         let tile = self.tiles[at];
-        let pixels = self.own(at);
         match tile {
+            Tile::Held(slot) => &mut self.held[slot as usize],
             Tile::One(pixel) => {
                 let block = Block::splat(pixel);
+                let slot = self.free.pop().unwrap_or(self.used);
+                self.tiles[at] = Tile::Held(slot);
+                if slot == self.used {
+                    self.used += 1;
+                    if slot as usize == self.held.len() {
+                        if self.held.is_empty() {
+                            self.held.reserve_exact(self.tiles.len().min(32));
+                        } else {
+                            self.held.reserve(1);
+                        }
+                        let dst = self.held.spare_capacity_mut()[0].as_mut_ptr();
+                        // SAFETY: `reserve`/`reserve_exact` guaranteed at least one spare
+                        // `Pixels` slot; we initialise every `Block` element before `set_len`.
+                        unsafe {
+                            let blocks = dst.cast::<Block>();
+                            for i in 0..BLOCKS {
+                                blocks.add(i).write(block);
+                            }
+                            self.held.set_len(slot as usize + 1);
+                        }
+                        return &mut self.held[slot as usize];
+                    }
+                }
+                let pixels = &mut self.held[slot as usize];
                 for own in pixels.iter_mut() {
                     *own = block;
                 }
+                pixels
             }
-            Tile::Shade(gradient) => gradient.paint(place, &WHOLE, pixels),
-            Tile::Held(_) => {}
+            Tile::Shade(gradient) => {
+                let pixels = self.own(at);
+                gradient.paint(place, &WHOLE, pixels);
+                pixels
+            }
         }
-        pixels
     }
 
     /// Room for the pixels of the tile that `tiles` holds in place `at`, with these
@@ -382,8 +432,8 @@ impl<'a> Tiles<'a> {
         if slot == self.used {
             self.used += 1;
             if self.held.is_empty() {
-                // Room for all of a small layer, or to grow from.
-                self.held.reserve_exact(self.tiles.len().min(8));
+                // Room for a whole band of a layer, or to grow from.
+                self.held.reserve_exact(self.tiles.len().min(32));
             }
             if slot as usize == self.held.len() {
                 self.held.push([CLEAR; BLOCKS]);
@@ -559,25 +609,20 @@ impl<'a> Tiles<'a> {
         }
     }
 
-    /// Writes its rows, top to bottom, to `rows` in `form`. O(p) for its p pixels.
-    pub fn encode<'r>(&self, form: Form, rows: &mut impl Iterator<Item = &'r mut [u8]>) {
-        let mut above: &[u8] = &[];
-        for y in self.down.clone() {
-            let own = self.rows(y);
-            let mut out: [&mut [u8]; ROWS] = Default::default();
-            for (out, _) in out.iter_mut().zip(own.clone()) {
-                *out = rows.next().unwrap_or_default();
-            }
-            Kernel::chosen().run(Strip {
-                tiles: self,
-                y,
-                form,
-                above,
-                out: &mut out,
-            });
-            let last: &mut [u8] = std::mem::take(&mut out[own.len() - 1]);
-            above = last;
-        }
+    /// Writes its rows, top to bottom, to `rows` in `form`, using `painted` as
+    /// scratch storage when encoding gradient tiles. O(p) for its p pixels.
+    pub fn encode<'r>(
+        &self,
+        form: Form,
+        rows: &mut impl Iterator<Item = &'r mut [u8]>,
+        painted: &mut Vec<Pixels>,
+    ) {
+        Kernel::chosen().run(EncodeBand {
+            tiles: self,
+            form,
+            rows,
+            painted,
+        });
     }
 
     /// The rows of pixels that the window has of the tiles in row `y`. O(1).
@@ -588,148 +633,172 @@ impl<'a> Tiles<'a> {
     }
 }
 
-/// Encodes a row of tiles: what the window has of its rows of pixels, one after
-/// another. O(p) for their p pixels.
-struct Strip<'r, 'o, 'a> {
+/// Encodes all tile rows of a band in one SIMD dispatch: what the window has of
+/// its rows of pixels, top to bottom. O(p) for their p pixels.
+struct EncodeBand<'r, 'a, I> {
     tiles: &'r Tiles<'a>,
-    y: i32,
     form: Form,
-    /// What the row of pixels above gave, empty for the first.
-    above: &'r [u8],
-    out: &'r mut [&'o mut [u8]; ROWS],
+    rows: &'r mut I,
+    painted: &'r mut Vec<Pixels>,
 }
 
-impl Task for Strip<'_, '_, '_> {
+impl<'o, I: Iterator<Item = &'o mut [u8]>> Task for EncodeBand<'_, '_, I> {
     #[inline(always)]
     fn run(self) {
         match self.form {
-            Form::Linear => self.encode::<{ 4 * LANES }>(Form::Linear),
-            Form::Srgb => self.encode::<{ 4 * LANES }>(Form::Srgb),
-            Form::Straight => self.encode::<{ 4 * LANES }>(Form::Straight),
-            Form::Alpha => self.encode::<LANES>(Form::Alpha),
+            Form::Linear => self.encode_band::<{ 4 * LANES }>(Form::Linear),
+            Form::Srgb => self.encode_band::<{ 4 * LANES }>(Form::Srgb),
+            Form::Straight => self.encode_band::<{ 4 * LANES }>(Form::Straight),
+            Form::Alpha => self.encode_band::<LANES>(Form::Alpha),
         }
     }
 }
 
-impl Strip<'_, '_, '_> {
-    /// The loop, compiled for each form alone, of which a block takes `N` bytes.
-    /// O(p) for the row's p pixels.
+impl<'o, I: Iterator<Item = &'o mut [u8]>> EncodeBand<'_, '_, I> {
+    /// Encodes every tile row of `self.tiles` in `form`. O(p) for the band's p
+    /// pixels.
     #[inline(always)]
-    fn encode<const N: usize>(self, form: Form) {
-        let (tiles, window) = (self.tiles, self.tiles.window);
-        let [across, _] = places(&window);
-        let rows = tiles.rows(self.y);
-        let top = (rows.start - self.y * ROWS as i32) as usize;
-        let out = &mut self.out[..rows.len()];
-        let row = &tiles.tiles[tiles.index([across.start, self.y])..][..across.len()];
-        fn slice(row: &mut [u8], part: Range<usize>) -> &mut [u8] {
-            let len = row.len();
-            &mut row[part.start.min(len)..part.end.min(len)]
-        }
-        let mut painted = [CLEAR; BLOCKS];
-        let mut at = 0;
-        while at < row.len() {
-            let (x, tile) = (across.start + at as i32, row[at]);
-            let first = at;
-            at += 1;
-            while at < row.len() && tile.levels(&row[at]) {
-                at += 1;
+    fn encode_band<const N: usize>(self, form: Form) {
+        let mut above: &[u8] = &[];
+        for y in self.tiles.down.clone() {
+            let own = self.tiles.rows(y);
+            let mut out: [&mut [u8]; ROWS] = Default::default();
+            for (out, _) in out.iter_mut().zip(own.clone()) {
+                *out = self.rows.next().unwrap_or_default();
             }
-            // The bytes of its pixels, and which these are of its own.
-            let left = (x * ACROSS).max(window.x0);
-            let right = (x + (at - first) as i32).saturating_mul(ACROSS);
-            let part = [left, right.min(window.x1)]
-                .map(|x| (i64::from(x) - i64::from(window.x0)) as usize * N / LANES);
-            let part = part[0]..part[1];
-            let skip = (left - x * ACROSS) as usize * N / LANES;
-            let above = tiles.tile([x, self.y - 1]);
-            let full = part.len() == COLUMNS * N;
-            let columns = skip / N..COLUMNS.min((skip + part.len()).div_ceil(N));
-            let mut bytes = [[0; N]; COLUMNS];
-            // The blocks that gave `bytes`.
-            let mut last: Option<&[Block]> = None;
-            let (pixels, repeats) = match tile {
-                Tile::One(pixel) => {
-                    let pixel = encoded(pixel, form);
+            encode_strip::<N>(self.tiles, y, form, above, &mut out[..own.len()], self.painted);
+            let last: &mut [u8] = std::mem::take(&mut out[own.len() - 1]);
+            above = last;
+        }
+    }
+}
+
+/// Encodes one tile row `y` into `out` in `form`, of which a block takes `N`
+/// bytes. O(p) for the row's p pixels.
+#[inline(always)]
+fn encode_strip<const N: usize>(
+    tiles: &Tiles<'_>,
+    y: i32,
+    form: Form,
+    above: &[u8],
+    out: &mut [&mut [u8]],
+    painted_buf: &mut Vec<Pixels>,
+) {
+    let window = tiles.window;
+    let [across, _] = places(&window);
+    let rows = tiles.rows(y);
+    let top = (rows.start - y * ROWS as i32) as usize;
+    let row = &tiles.tiles[tiles.index([across.start, y])..][..across.len()];
+    fn slice(row: &mut [u8], part: Range<usize>) -> &mut [u8] {
+        let len = row.len();
+        &mut row[part.start.min(len)..part.end.min(len)]
+    }
+    let mut at = 0;
+    while at < row.len() {
+        let (x, tile) = (across.start + at as i32, row[at]);
+        let first = at;
+        at += 1;
+        while at < row.len() && tile.levels(&row[at]) {
+            at += 1;
+        }
+        // The bytes of its pixels, and which these are of its own.
+        let left = (x * ACROSS).max(window.x0);
+        let right = (x + (at - first) as i32).saturating_mul(ACROSS);
+        let part = [left, right.min(window.x1)]
+            .map(|x| (i64::from(x) - i64::from(window.x0)) as usize * N / LANES);
+        let part = part[0]..part[1];
+        let skip = (left - x * ACROSS) as usize * N / LANES;
+        let above_tile = tiles.tile([x, y - 1]);
+        let full = part.len() == COLUMNS * N;
+        let columns = skip / N..COLUMNS.min((skip + part.len()).div_ceil(N));
+        let mut bytes = [[0; N]; COLUMNS];
+        // The blocks that gave `bytes`.
+        let mut last: Option<&[Block]> = None;
+        let (pixels, repeats) = match tile {
+            Tile::One(pixel) => {
+                let pixel = encoded(pixel, form);
+                for out in out.iter_mut() {
+                    level(slice(out, part.clone()), pixel, form);
+                }
+                continue;
+            }
+            Tile::Held(slot) => {
+                if let Tile::Held(above_slot) = above_tile
+                    && full
+                    && above.len() >= part.end
+                {
+                    let above_px = &tiles.held[above_slot as usize];
+                    bytes
+                        .as_flattened_mut()
+                        .copy_from_slice(&above[part.clone()]);
+                    last = Some(&above_px[BLOCKS - COLUMNS..]);
+                }
+                (&tiles.held[slot as usize], false)
+            }
+            Tile::Shade(gradient) => {
+                let [down, across] = gradient.repeats();
+                if down
+                    && !across
+                    && let Tile::Shade(above_g) = above_tile
+                    && std::ptr::eq(gradient, above_g)
+                    && above.len() >= part.end
+                {
                     for out in out.iter_mut() {
+                        let out = slice(out, part.clone());
+                        out.copy_from_slice(&above[part.start..part.start + out.len()]);
+                    }
+                    continue;
+                }
+                if painted_buf.is_empty() {
+                    painted_buf.push([CLEAR; BLOCKS]);
+                }
+                let painted = &mut painted_buf[0];
+                gradient.paint([x, y], &WHOLE, painted);
+                if across {
+                    for (r, out) in out.iter_mut().enumerate() {
+                        let pixel = encoded(painted[(top + r) * COLUMNS].get(0), form);
                         level(slice(out, part.clone()), pixel, form);
                     }
                     continue;
                 }
-                Tile::Held(slot) => {
-                    if let Tile::Held(above) = above
-                        && full
-                        && self.above.len() >= part.end
+                (&*painted, down)
+            }
+        };
+        for (r, out) in out.iter_mut().enumerate() {
+            if r == 0 || !repeats {
+                // Encoding is the dearest step of a plain picture, so a block
+                // like the one above it or before it copies that one's bytes.
+                let blocks = &pixels[(top + r) * COLUMNS..][..COLUMNS];
+                for c in columns.clone() {
+                    if let Some(last) = last
+                        && blocks[c].same(&last[c])
                     {
-                        let above = &tiles.held[above as usize];
-                        bytes
-                            .as_flattened_mut()
-                            .copy_from_slice(&self.above[part.clone()]);
-                        last = Some(&above[BLOCKS - COLUMNS..]);
-                    }
-                    (&tiles.held[slot as usize], false)
-                }
-                Tile::Shade(gradient) => {
-                    let [down, across] = gradient.repeats();
-                    if down
-                        && !across
-                        && let Tile::Shade(above) = above
-                        && std::ptr::eq(gradient, above)
-                        && self.above.len() >= part.end
-                    {
-                        for out in out.iter_mut() {
-                            let out = slice(out, part.clone());
-                            out.copy_from_slice(&self.above[part.start..part.start + out.len()]);
-                        }
                         continue;
                     }
-                    gradient.paint([x, self.y], &WHOLE, &mut painted);
-                    if across {
-                        for (r, out) in out.iter_mut().enumerate() {
-                            let pixel = encoded(painted[(top + r) * COLUMNS].get(0), form);
-                            level(slice(out, part.clone()), pixel, form);
-                        }
-                        continue;
-                    }
-                    (&painted, down)
+                    bytes[c] = if c > columns.start && blocks[c].same(&blocks[c - 1]) {
+                        bytes[c - 1]
+                    } else {
+                        encode_block(&blocks[c], form)
+                    };
                 }
-            };
-            for (r, out) in out.iter_mut().enumerate() {
-                if r == 0 || !repeats {
-                    // Encoding is the dearest step of a plain picture, so a block
-                    // like the one above it or before it copies that one's bytes.
-                    let blocks = &pixels[(top + r) * COLUMNS..][..COLUMNS];
-                    for c in columns.clone() {
-                        if let Some(last) = last
-                            && blocks[c].same(&last[c])
-                        {
-                            continue;
-                        }
-                        bytes[c] = if c > columns.start && blocks[c].same(&blocks[c - 1]) {
-                            bytes[c - 1]
-                        } else {
-                            encode_block(&blocks[c], form)
-                        };
-                    }
-                    last = Some(blocks);
-                }
-                let out = slice(out, part.clone());
-                if full && out.len() == COLUMNS * N {
-                    out.as_chunks_mut::<N>().0.copy_from_slice(&bytes);
+                last = Some(blocks);
+            }
+            let out = slice(out, part.clone());
+            if full && out.len() == COLUMNS * N {
+                out.as_chunks_mut::<N>().0.copy_from_slice(&bytes);
+                continue;
+            }
+            for c in columns.clone() {
+                let from = (c * N).max(skip)..(c * N + N).min(skip + out.len());
+                if from.start >= from.end {
                     continue;
                 }
-                for c in columns.clone() {
-                    let from = (c * N).max(skip)..(c * N + N).min(skip + out.len());
-                    if from.start >= from.end {
-                        continue;
-                    }
-                    let out = &mut out[from.start - skip..from.end - skip];
-                    // Whole blocks without a call.
-                    if let Ok(out) = <&mut [u8; N]>::try_from(&mut *out) {
-                        *out = bytes[c];
-                    } else {
-                        out.copy_from_slice(&bytes.as_flattened()[from]);
-                    }
+                let out = &mut out[from.start - skip..from.end - skip];
+                // Whole blocks without a call.
+                if let Ok(out) = <&mut [u8; N]>::try_from(&mut *out) {
+                    *out = bytes[c];
+                } else {
+                    out.copy_from_slice(&bytes.as_flattened()[from]);
                 }
             }
         }

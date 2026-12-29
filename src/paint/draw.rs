@@ -13,11 +13,44 @@ use super::{Bounds, Error, Images, MaskKind, Pixel, Shape, fraction};
 use crate::raster::edges::Drawer;
 use crate::simd::Kernel;
 
+/// Reusable pixel, coverage, and gradient scratch buffers shared across
+/// pictures so repeated renders (e.g. COLR glyphs) avoid per-picture tile and
+/// coverage reallocations.
+#[derive(Debug, Default)]
+pub(crate) struct PaintScratch {
+    cover: Coverage,
+    surface_held: Vec<Pixels>,
+    spare_held: Vec<Vec<Pixels>>,
+    tile_scratch: Vec<Pixels>,
+}
+
+impl PaintScratch {
+    /// Releases oversized buffers after a large picture so one huge render
+    /// does not pin peak memory across subsequent calls. O(s) for s spare
+    /// layers.
+    pub(crate) fn trim(&mut self, max_held_tiles: usize, max_cover_bytes: usize) {
+        if self.cover.bytes_kept() > max_cover_bytes {
+            self.cover = Coverage::default();
+        }
+        if self.surface_held.capacity() > max_held_tiles {
+            self.surface_held = Vec::new();
+        }
+        self.spare_held.truncate(1);
+        if let Some(held) = self.spare_held.first_mut()
+            && held.capacity() > max_held_tiles
+        {
+            *held = Vec::new();
+        }
+    }
+}
+
 /// What the steps of a plan draw with.
-struct Drawing<'a, 'i, 'd> {
+struct Drawing<'a, 'i, 'd, 's> {
     drawer: &'d mut Drawer,
     /// The coverage of the shape drawn last.
-    cover: Coverage,
+    cover: &'s mut Coverage,
+    /// Reusable single-tile scratch for gradient shading and encoding.
+    tile_scratch: &'s mut Vec<Pixels>,
     images: &'i mut Images,
     /// The bytes that encoded images may take, decoded.
     room: u64,
@@ -53,8 +86,8 @@ struct Layer<'a> {
     tiles: Tiles<'a>,
 }
 
-/// Takes a band of a picture's pixels.
-pub(super) type Emit<'a> = dyn FnMut(&Tiles) + 'a;
+/// Takes a band of a picture's pixels and reusable gradient scratch storage.
+pub(super) type Emit<'a> = dyn FnMut(&Tiles, &mut Vec<Pixels>) + 'a;
 
 /// Draws `plan`, its encoded images decoded into `images`, and gives `emit` each
 /// of its bands, top to bottom. O(n log n) for its n steps, and for each band
@@ -64,24 +97,40 @@ pub(super) fn draw(
     plan: &Plan,
     images: &mut Images,
     drawer: &mut Drawer,
+    scratch: &mut PaintScratch,
     emit: &mut Emit,
 ) -> Result<(), Error> {
     images.keep(plan.room);
+    let spare = scratch
+        .spare_held
+        .drain(..)
+        .map(Tiles::from_held)
+        .collect();
+    let mut surface = Tiles::from_held(std::mem::take(&mut scratch.surface_held));
     let mut drawing = Drawing {
         drawer,
-        cover: Coverage::default(),
+        cover: &mut scratch.cover,
+        tile_scratch: &mut scratch.tile_scratch,
         images,
         room: plan.room,
-        spare: Vec::new(),
+        spare,
     };
     let mut rows = Rows::new(&plan.scene);
-    let mut surface = Tiles::default();
+    let mut res = Ok(());
     for band in plan.scene.window.bands(plan.scene.whole) {
         surface.reset(band);
-        drawing.draw(&mut rows, band, &mut surface)?;
-        emit(&surface);
+        if let Err(err) = drawing.draw(&mut rows, band, &mut surface) {
+            res = Err(err);
+            break;
+        }
+        emit(&surface, drawing.tile_scratch);
     }
-    Ok(())
+    let spare = drawing.spare;
+    scratch.surface_held = surface.into_held();
+    scratch
+        .spare_held
+        .extend(spare.into_iter().map(Tiles::into_held));
+    res
 }
 
 impl<'a> Rows<'a> {
@@ -134,7 +183,7 @@ impl<'a> Rows<'a> {
     }
 }
 
-impl<'a> Drawing<'a, '_, '_> {
+impl<'a> Drawing<'a, '_, '_, '_> {
     /// Draws the rows of `band` on `surface`, the next ones of `rows`. O(as for
     /// [`draw`]).
     fn draw(
@@ -169,9 +218,14 @@ impl<'a> Drawing<'a, '_, '_> {
                     };
                     let onto = top(&mut layers, surface);
                     match shader {
-                        Shader::Solid(color) => onto.draw(Solid::new(*color), &self.cover),
-                        Shader::Gradient(gradient) => onto.draw(Shade::new(gradient), &self.cover),
-                        Shader::Image(texture) => onto.draw(texture.brush(pixels), &self.cover),
+                        Shader::Solid(color) => onto.draw(Solid::new(*color), self.cover),
+                        Shader::Gradient(gradient) => {
+                            if self.tile_scratch.is_empty() {
+                                self.tile_scratch.push([CLEAR; super::tiles::COLUMNS * super::tiles::ROWS]);
+                            }
+                            onto.draw(Shade::new(gradient, &mut self.tile_scratch[0]), self.cover);
+                        }
+                        Shader::Image(texture) => onto.draw(texture.brush(pixels), self.cover),
                     }
                 }
                 Step::Layer { window, .. } => layers.push(Layer {
@@ -246,7 +300,7 @@ impl<'a> Drawing<'a, '_, '_> {
             content,
             mask: mask.map(|(kind, mask)| (*kind, mask)),
         };
-        onto.draw(blend, &self.cover);
+        onto.draw(blend, self.cover);
     }
 
     /// Keeps the memory of `tiles` for another layer. O(1).

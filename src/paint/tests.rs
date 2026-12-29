@@ -1578,13 +1578,14 @@ fn tiles_of_one_colour_draw_as_their_pixels_do() {
     // A ground does leave tiles of one colour.
     let ops = [fill(solid(0.2, 1.0))];
     let plan = plan(&ops, area(128, 32), Space::Srgb);
-    let mut emit = |band: &Tiles| {
+    let mut emit = |band: &Tiles, _: &mut Vec<tiles::Pixels>| {
         assert!(matches!(band.tile([7, 3]), Tile::One([0.2, 0.5, 0.8, 1.0])));
     };
     draw(
         &plan,
         &mut Images::default(),
         &mut Drawer::default(),
+        &mut PaintScratch::default(),
         &mut emit,
     )
     .unwrap();
@@ -1786,7 +1787,15 @@ fn images_past_the_memory_take_turns() {
         let parts = surface.plan(ops, &mut Work::new(SIZE))?;
         let mut pixels = vec![0; 200 * 200 * 4];
         let rows = pixels.chunks_exact_mut(200 * 4);
-        let done = surface.draw(ops, parts, images, &mut Drawer::default(), Form::Srgb, rows);
+        let done = surface.draw(
+            ops,
+            parts,
+            images,
+            &mut Drawer::default(),
+            &mut PaintScratch::default(),
+            Form::Srgb,
+            rows,
+        );
         done.map(|()| (pixels, images.work.spent()))
     };
     let drawn = |ops: &[Op], left, work| draw(ops, left, &mut Images::new(image::Work::new(work)));
@@ -1851,6 +1860,7 @@ fn image(
     planned.draw(
         images,
         &mut Drawer::default(),
+        &mut PaintScratch::default(),
         Form::Straight,
         &mut pixels,
         bytes,
@@ -2590,7 +2600,7 @@ fn drawn_in(rows: i32, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
             ..all
         };
         let plan = Plan::new(ops, &surface, part, 0, &mut Work::unlimited()).unwrap();
-        let mut emit = |band: &Tiles| {
+        let mut emit = |band: &Tiles, _: &mut Vec<tiles::Pixels>| {
             for y in band.window().y0..band.window().y1 {
                 bits.extend((part.x0..part.x1).flat_map(|x| pixel(band, [x, y]).map(f32::to_bits)));
             }
@@ -2599,6 +2609,7 @@ fn drawn_in(rows: i32, ops: &[Op], area: Raster, space: Space) -> Vec<u32> {
             &plan,
             &mut Images::default(),
             &mut Drawer::default(),
+            &mut PaintScratch::default(),
             &mut emit,
         )
         .unwrap();
