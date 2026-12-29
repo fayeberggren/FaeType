@@ -424,7 +424,7 @@ impl GlyphCache {
     /// remembers it. O(k) for comparing the key with each of the
     /// boundedly many fallbacks of its hash.
     fn fallback(&self, key: &Key) -> Option<Option<u16>> {
-        let (hash, _) = key.lookup(&self.seed);
+        let hash = key.lookup_hash(&self.seed);
         let fallback = self.fallbacks.find(hash, |fallback| fallback.key == *key)?;
         Some(fallback.drawn)
     }
@@ -436,7 +436,7 @@ impl GlyphCache {
         if self.fallbacks.len() >= FALLBACKS {
             self.fallbacks = Table::default();
         }
-        let (hash, _) = key.lookup(&self.seed);
+        let hash = key.lookup_hash(&self.seed);
         self.fallbacks.remove(hash, |fallback| fallback.key == key);
         self.fallbacks.insert(hash, Fallback { key, drawn });
     }
@@ -530,7 +530,7 @@ impl GlyphCache {
         let Some(slot) = self.enter(&key, &image, hold) else {
             return Drawn::Image(image);
         };
-        let (hash, _) = key.lookup(&self.seed);
+        let hash = key.lookup_hash(&self.seed);
         self.images.remove(hash, &key);
         let pixels = Arc::unwrap_or_clone(image).pixels;
         Drawn::Upload { slot, pixels }
