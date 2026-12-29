@@ -44,24 +44,29 @@ impl<'a> Layout<'a> {
         (self.data.len() / 8 + 500).min(1 << 15)
     }
 
-    /// Where the lookup list stands, and the offsets in it.
-    fn list(self) -> Option<(usize, &'a [u8])> {
+    /// Where the lookup list stands, and the offsets in it. O(1).
+    pub fn list(self) -> Option<(usize, &'a [u8])> {
         let at = usize::from(word(self.data, 8).filter(|&at| at != 0)?);
         Some((at, array(self.data, at)))
     }
 
     /// Lookup `number`, if the table has it (T6). O(1).
     pub fn lookup(self, number: u16) -> Option<Lookup<'a>> {
-        let (list, offsets) = self.list()?;
+        self.lookup_in(self.list()?, number)
+    }
+
+    /// Lookup `number` in `list`, as [`Layout::list`] gives it (T6). O(1).
+    #[inline(always)]
+    pub fn lookup_in(self, (list, offsets): (usize, &'a [u8]), number: u16) -> Option<Lookup<'a>> {
         self.lookup_at(list, self::number(offsets, number.into())?)
     }
 
-    /// How many subtables lookup `number` names. O(1).
-    pub fn length(self, number: u16) -> usize {
-        let at = self.list().and_then(|(list, offsets)| {
-            Some(list + usize::from(self::number(offsets, number.into())?))
-        });
-        at.map_or(0, |at| count(self.data, at + 4))
+    /// How many subtables lookup `number` in `list` names. O(1).
+    #[inline(always)]
+    pub fn length_in(self, (list, offsets): (usize, &'a [u8]), number: u16) -> usize {
+        self::number(offsets, number.into())
+            .filter(|&offset| offset != 0)
+            .map_or(0, |offset| count(self.data, list + usize::from(offset) + 4))
     }
 
     fn lookup_at(self, list: usize, offset: u16) -> Option<Lookup<'a>> {
@@ -173,22 +178,40 @@ impl<'a> Lookup<'a> {
     /// Those in their order, `None` for one that begins at no glyph, to be asked for one
     /// glyph each. O(1) each.
     pub fn subtables(self) -> impl Iterator<Item = Option<Subtable>> + 'a {
-        let read = move |offset| Some(self.subtable(offset, None, None)?.0);
+        let read = move |offset| {
+            let at = (offset != 0).then_some(self.at + usize::from(offset))?;
+            let (kind, at, coverage) = self.layout.subtable(self.kind, at)?;
+            let covered = self
+                .layout
+                .data
+                .get(at as usize + usize::from(coverage)..)?;
+            let (first, last) = coverage_ranges(covered, 0, |_, _| {})?;
+            Some(Subtable {
+                at,
+                coverage,
+                first,
+                last,
+                glyphs: 0,
+                kind,
+                near: Near::default(),
+            })
+        };
         numbers(self.offsets).map(read)
     }
 
-    /// The one at `offset`, and its glyphs: they and maybe others, all between the first
-    /// and the last if its coverage lists more than `most`, or none if they don't matter.
-    /// The one `before` it in the lookup often has the same. `None` if it begins at no
-    /// glyph. O(most).
+    /// The one at `offset`, adding its glyphs into `sieve` (or all between its first and
+    /// its last if its coverage lists more than `most`). The one `before` it in the
+    /// lookup often has the same coverage, whose glyphs are already in `sieve`. `None`
+    /// if it begins at no glyph. O(most).
     #[inline(always)]
-    pub fn subtable(
+    pub fn subtable_into(
         &self,
         offset: u16,
         before: Option<&Subtable>,
-        most: Option<u16>,
-    ) -> Option<(Subtable, Sieve)> {
-        let at = Some(self.at + usize::from(offset)).filter(|_| offset != 0)?;
+        most: u16,
+        sieve: &mut Sieve,
+    ) -> Option<Subtable> {
+        let at = (offset != 0).then_some(self.at + usize::from(offset))?;
         let (kind, at, coverage) = self.layout.subtable(self.kind, at)?;
         let covered = |its: &Subtable| its.at as usize + usize::from(its.coverage);
         let mut its = Subtable {
@@ -200,23 +223,20 @@ impl<'a> Lookup<'a> {
             kind,
             near: Near::default(),
         };
-        let mut sieve = Sieve::default();
         match before.filter(|before| covered(before) == covered(&its)) {
             Some(before) => {
-                (its.first, its.last, its.glyphs) = (before.first, before.last, before.glyphs)
+                (its.first, its.last, its.glyphs) = (before.first, before.last, before.glyphs);
             }
             None => {
                 let covered = self.layout.data.get(covered(&its)..)?;
-                let add = |first, last| {
-                    if most.is_some() {
-                        sieve.add_range(first, last);
-                    }
-                };
-                (its.first, its.last) = coverage_ranges(covered, most.unwrap_or(0), add)?;
-                its.glyphs = sieve.narrow();
+                let mut glyphs = 0_u64;
+                let (first, last) = coverage_ranges(covered, most, |first, last| {
+                    sieve.add_range_into(&mut glyphs, first, last);
+                })?;
+                (its.first, its.last, its.glyphs) = (first, last, glyphs);
             }
         }
-        Some((its, sieve))
+        Some(its)
     }
 }
 

@@ -180,9 +180,11 @@ fn a_sieve_holds_every_glyph_covered() {
             let lookup = Layout { data, positions }.lookup(0).expect("a lookup");
             let offset = number(lookup.offsets, 0).expect("a subtable");
             let read = |before| {
-                lookup
-                    .subtable(offset, before, Some(64))
-                    .expect("a sound one")
+                let mut sieve = Sieve::default();
+                let subtable = lookup
+                    .subtable_into(offset, before, 64, &mut sieve)
+                    .expect("a sound one");
+                (subtable, sieve)
             };
             let (subtable, sieve) = read(None);
             assert!(glyphs.iter().all(|&glyph| sieve.may_hold(glyph)), "{count}");

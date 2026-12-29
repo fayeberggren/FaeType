@@ -12,7 +12,7 @@ use super::sieve::Sieve;
 use super::tags::{self, digits_without_letters, language_tags, tags_of};
 use super::{
     Ask, Checked, Choice, Direction, Entry, Feature, Job, Joiners, Layout, Part, Place, Reach,
-    Recipe, Run, Setting, Shaper, Subtable, hidden, native_direction,
+    Recipe, Run, Setting, Shaper, hidden, native_direction,
 };
 use crate::face::FaceInstance;
 use crate::tables::layout::{self, LangSys, Table};
@@ -616,16 +616,42 @@ impl Recipe {
         });
         wants.sort_by_key(|want| Reverse(want.turn()));
         let records = records(instance);
-        for (number, place) in [&checked.gsub, &checked.gpos].into_iter().enumerate() {
-            recipe.placing = recipe.entries.len() as u16;
-            let room = usize::from(u16::MAX - recipe.placing);
-            let named = lookups_of(number, tables[number], records[number], &wants, room);
+        let layouts = [0, 1].map(|number| {
+            let place = [&checked.gsub, &checked.gpos][number];
             let data = place.clone().and_then(|place| font.data().get(place));
-            let layout = Layout {
+            Layout {
                 data: data.unwrap_or(&[]),
                 positions: number == 1,
+            }
+        });
+        let lists = layouts.map(Layout::list);
+        let named = [0, 1].map(|number| {
+            lookups_of(
+                number,
+                tables[number],
+                records[number],
+                &wants,
+                u16::MAX.into(),
+            )
+        });
+        // Reserve once for both tables so `GPOS` never copies `GSUB`'s entries or subtables.
+        let (mut entries, mut subtables) = (0_usize, 0_usize);
+        for number in [0, 1] {
+            let Some(list) = lists[number] else {
+                continue;
             };
-            recipe.enter(layout, &named, &wants);
+            let mut count = 0_usize;
+            for one in named[number].chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+                entries += 1;
+                count += layouts[number].length_in(list, one[0].1);
+            }
+            subtables += count.min(layouts[number].room());
+        }
+        recipe.entries.reserve_exact(entries.min(u16::MAX.into()));
+        recipe.subtables.reserve_exact(subtables);
+        for number in [0, 1] {
+            recipe.placing = recipe.entries.len() as u16;
+            recipe.enter(layouts[number], lists[number], &named[number], &wants);
         }
         // The room for lookups and subtables that aren't there.
         recipe.entries.shrink_to_fit();
@@ -635,23 +661,39 @@ impl Recipe {
 
     /// Adds the entries of `GSUB` with the steps between its stages, or those of
     /// `GPOS`. O(settings of the features named + subtables).
-    fn enter(&mut self, layout: Layout, named: &[Named], wants: &[Want]) {
-        let mut room = layout.room();
+    fn enter(
+        &mut self,
+        layout: Layout,
+        list: Option<(usize, &[u8])>,
+        named: &[Named],
+        wants: &[Want],
+    ) {
         let last = if layout.positions {
             0
         } else {
             last_stage(self.part)
         };
-        // The lists stay as long as the face, so they get their size at once.
-        let lookups = named.chunk_by(|one, next| (one.0, one.1) == (next.0, next.1));
-        self.entries.reserve_exact(lookups.clone().count());
-        let sizes = lookups.clone().map(|one| layout.length(one[0].1));
-        self.subtables.reserve_exact(sizes.sum::<usize>().min(room));
-        let mut lookups = lookups.peekable();
+        let Some(list) = list else {
+            for stage in 0..=last {
+                let its = usize::from(stage).checked_sub(1);
+                if let Some(then) = its.and_then(|its| self.part.stages.get(its)?.then) {
+                    self.steps.push((self.entries.len() as u16, then));
+                }
+            }
+            return;
+        };
+        let mut room = layout.room();
+        let has_turns =
+            !layout.positions && wants.first().is_some_and(|want| want.turn().is_some());
+        let mut lookups = named
+            .chunk_by(|one, next| (one.0, one.1) == (next.0, next.1))
+            .peekable();
         for stage in 0..=last {
             while let Some(one) = lookups.next_if(|one| one[0].0 == stage) {
-                let wants = one.iter().map(|its| &wants[its.2 as usize]);
-                self.add(layout, one[0].1, wants, &mut room);
+                if self.entries.len() == usize::from(u16::MAX) {
+                    break;
+                }
+                self.add(layout, list, one, wants, has_turns, &mut room);
             }
             let its = usize::from(stage).checked_sub(1);
             if let Some(then) = its.and_then(|its| self.part.stages.get(its)?.then) {
@@ -670,59 +712,86 @@ impl Recipe {
     /// The entry of lookup `number` as far as `layout` tells, whose subtables join
     /// [`Recipe::subtables`]. `None` if none begins at a glyph, or there is no
     /// `room` for them any more. O(subtables).
+    #[cfg(test)]
     pub(super) fn read_in(
         &mut self,
         layout: Layout,
         number: u16,
         room: &mut usize,
     ) -> Option<Entry> {
-        let lookup = layout.lookup(number)?;
+        let list = layout.list()?;
+        let (entry, _) = self.read_in_list(layout, list, number, false, room)?;
+        Some(entry)
+    }
+
+    /// As [`Recipe::read_in`], using `list` directly and also telling whether any
+    /// subtable may pick alternates when `check_picks` is true. O(subtables).
+    fn read_in_list(
+        &mut self,
+        layout: Layout,
+        list: (usize, &[u8]),
+        number: u16,
+        check_picks: bool,
+        room: &mut usize,
+    ) -> Option<(Entry, bool)> {
+        let lookup = layout.lookup_in(list, number)?;
         *room = room.checked_sub(lookup.len())?;
         let first = self.subtables.len();
         let mut sieve = Sieve::default();
+        let mut plain = layout.positions && matches!(lookup.kind, 2 | 9);
+        let mut picks = false;
         for offset in numbers(lookup.offsets) {
             let before = self.subtables[first..].last();
-            if let Some((subtable, glyphs)) = lookup.subtable(offset, before, Some(64)) {
-                sieve.add_all(&glyphs);
+            if let Some(subtable) = lookup.subtable_into(offset, before, 64, &mut sieve) {
+                if plain {
+                    plain = subtable.kind == 2 && !subtable.has_second(layout.data);
+                }
+                if check_picks {
+                    picks |= matches!(subtable.kind, 3 | 5 | 6);
+                }
                 self.subtables.push(subtable);
             }
         }
-        let subtables = &self.subtables[first..];
-        let adjusts = |its: &Subtable| its.kind == 2 && !its.has_second(layout.data);
-        Some(Entry {
-            lookup: number,
-            flags: lookup.flags,
-            mark_set: lookup.mark_set,
-            backwards: subtables.first()?.kind == 8 && !layout.positions,
-            plain: layout.positions && subtables.iter().all(adjusts),
-            subtables: first as u32..self.subtables.len() as u32,
-            sieve,
-            ..Entry::default()
-        })
+        let first_sub = self.subtables.get(first)?;
+        Some((
+            Entry {
+                lookup: number,
+                flags: lookup.flags,
+                mark_set: lookup.mark_set,
+                backwards: first_sub.kind == 8 && !layout.positions,
+                plain,
+                subtables: first as u32..self.subtables.len() as u32,
+                sieve,
+                ..Entry::default()
+            },
+            picks,
+        ))
     }
 
-    /// Adds the entry of a lookup that the features `wants` name, which stand in
-    /// their turn. O(their settings), and as [`Recipe::read_in`].
-    fn add<'a>(
+    /// Adds the entry of a lookup that the features in `one` name, which stand in
+    /// their turn. O(their settings), and as [`Recipe::read_in_list`].
+    fn add(
         &mut self,
         layout: Layout,
-        lookup: u16,
-        wants: impl Iterator<Item = &'a Want<'a>>,
+        list: (usize, &[u8]),
+        one: &[Named],
+        wants: &[Want],
+        has_turns: bool,
         room: &mut usize,
     ) {
-        let Some(entry) = self.read_in(layout, lookup, room) else {
+        let Some((mut entry, picks)) =
+            self.read_in_list(layout, list, one[0].1, has_turns, room)
+        else {
             return;
         };
         let positions = layout.positions;
-        // One of alternates, or a context that may call one.
-        let may_pick = |its: &Subtable| matches!(its.kind, 3 | 5 | 6);
-        let picks = !positions && self.subtables_of(&entry).iter().any(may_pick);
         let (number, start) = (self.entries.len() as u16, self.choices.len());
         let (mut input, mut around, mut switches) = (u8::MAX, u8::MAX, 0);
         let (mut everywhere, mut picked) = (false, !picks);
         // The feature of the smallest tag decides, a required one before all.
         let (mut decides, mut inside) = (None, false);
-        for want in wants {
+        for &(_, _, place) in one {
+            let want = &wants[place as usize];
             let pass = pass(want.ask.joiners, positions);
             (input, around) = (input & pass[0], around & pass[1]);
             if decides.is_none_or(|tag| want.tag < tag) {
@@ -747,19 +816,22 @@ impl Recipe {
             }
         }
         // Behind 65.535 choices, an entry takes those of the one before it.
-        let choices = match (u16::try_from(self.choices.len()), self.entries.last()) {
-            (Err(_), Some(before)) => before.choices.clone(),
-            (end, _) => start as u16..end.unwrap_or(0),
+        let choices = if !picks {
+            start as u16..start as u16
+        } else {
+            let choices = match (u16::try_from(self.choices.len()), self.entries.last()) {
+                (Err(_), Some(before)) => before.choices.clone(),
+                (end, _) => start as u16..end.unwrap_or(0),
+            };
+            self.choices.truncate(usize::from(u16::MAX));
+            choices
         };
-        self.choices.truncate(usize::from(u16::MAX));
-        self.entries.push(Entry {
-            switches: if everywhere { 0 } else { switches },
-            input,
-            around,
-            inside,
-            choices,
-            ..entry
-        });
+        entry.switches = if everywhere { 0 } else { switches };
+        entry.input = input;
+        entry.around = around;
+        entry.inside = inside;
+        entry.choices = choices;
+        self.entries.push(entry);
     }
 }
 

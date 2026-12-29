@@ -19,17 +19,23 @@ impl Sieve {
         self.0[usize::from(glyph >> 6 & 3)] |= u64::from(counts) << (glyph & 63);
     }
 
-    /// Adds the glyphs from `first` to `last`, which isn't before it. O(1).
+    /// Adds the glyphs from `first` to `last` (which isn't before it) to `self`, and
+    /// their last 6 bits to `narrow`. O(1).
     #[inline(always)]
-    pub fn add_range(&mut self, mut first: u16, last: u16) {
+    pub fn add_range_into(&mut self, narrow: &mut u64, mut first: u16, last: u16) {
         if first == last {
-            return self.add(first, true);
+            let bit = 1_u64 << (first & 63);
+            self.0[usize::from(first >> 6 & 3)] |= bit;
+            *narrow |= bit;
+            return;
         }
         // Behind 256 glyphs come the same bits again.
         let last = last.min(first.saturating_add(255));
         loop {
             let end = last.min(first | 63);
-            self.0[usize::from(first >> 6 & 3)] |= u64::MAX >> (63 - (end - first)) << (first & 63);
+            let mask = u64::MAX >> (63 - (end - first)) << (first & 63);
+            self.0[usize::from(first >> 6 & 3)] |= mask;
+            *narrow |= mask;
             if end == last {
                 return;
             }
@@ -37,6 +43,7 @@ impl Sieve {
         }
     }
 
+    #[cfg(test)]
     pub fn add_all(&mut self, other: &Sieve) {
         (self.0.iter_mut().zip(other.0)).for_each(|(own, more)| *own |= more);
     }
@@ -50,6 +57,7 @@ impl Sieve {
     }
 
     /// The same by the last 6 bits alone: bit `glyph & 63` for each.
+    #[cfg(test)]
     pub fn narrow(&self) -> u64 {
         self.0.iter().fold(0, |all, word| all | word)
     }
@@ -67,8 +75,10 @@ mod tests {
         for first in ends {
             for last in ends.into_iter().filter(|&last| last >= first) {
                 let mut sieve = Sieve::default();
-                sieve.add_range(first, last);
+                let mut narrow = 0;
+                sieve.add_range_into(&mut narrow, first, last);
                 assert_eq!(sieve, Sieve::of(first..=last), "{first} to {last}");
+                assert_eq!(narrow, sieve.narrow(), "{first} to {last}");
             }
         }
     }
