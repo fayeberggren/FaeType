@@ -237,6 +237,141 @@ pub(super) fn code_lengths(counts: &[u32], limit: usize) -> Vec<u8> {
     lengths
 }
 
+/// Largest alphabet supported by [`fast_code_lengths`]: Brotli's 704 commands.
+pub(super) const MAX_ALPHABET: usize = 704;
+
+/// Stack-allocated length-limited Huffman code lengths (≤ `limit` bits) for
+/// `counts` (at most [`MAX_ALPHABET`] symbols), written into `out` (`out.len()
+/// == counts.len()`). Builds the exact Huffman tree in O(s) via two sorted
+/// queues and clamps depths exceeding `limit` while restoring an exact Kraft
+/// sum of 2^`limit`. O(s log s) for s symbols, zero heap allocations.
+pub(super) fn fast_code_lengths(counts: &[u32], limit: usize, out: &mut [u8]) {
+    debug_assert_eq!(counts.len(), out.len());
+    debug_assert!(counts.len() <= MAX_ALPHABET);
+    debug_assert!(limit <= MAX_LENGTH);
+    out.fill(0);
+    let mut leaves = [(0u32, 0u16); MAX_ALPHABET];
+    let mut n = 0usize;
+    for (sym, &count) in counts.iter().enumerate() {
+        if count > 0 {
+            leaves[n] = (count, sym as u16);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        out[usize::from(leaves[0].1)] = 1;
+        return;
+    }
+    if n == 2 {
+        out[usize::from(leaves[0].1)] = 1;
+        out[usize::from(leaves[1].1)] = 1;
+        return;
+    }
+    leaves[..n].sort_unstable_by_key(|&(count, _)| count);
+    // Two-queue Huffman tree construction (van Leeuwen): internal nodes are
+    // produced in non-decreasing weight order.
+    let mut node_weight = [0u64; MAX_ALPHABET];
+    let mut node_parent = [0u16; MAX_ALPHABET];
+    let mut leaf_parent = [0u16; MAX_ALPHABET];
+    let mut leaf_i = 0usize;
+    let mut node_head = 0usize;
+    for node_i in 0..(n - 1) {
+        let mut combined = 0u64;
+        for _ in 0..2 {
+            let take_leaf = leaf_i < n
+                && (node_head == node_i || u64::from(leaves[leaf_i].0) <= node_weight[node_head]);
+            if take_leaf {
+                combined += u64::from(leaves[leaf_i].0);
+                leaf_parent[leaf_i] = node_i as u16;
+                leaf_i += 1;
+            } else {
+                combined += node_weight[node_head];
+                node_parent[node_head] = node_i as u16;
+                node_head += 1;
+            }
+        }
+        node_weight[node_i] = combined;
+    }
+    let mut node_depth = [0u16; MAX_ALPHABET];
+    for node_i in (0..(n - 2)).rev() {
+        node_depth[node_i] = node_depth[usize::from(node_parent[node_i])] + 1;
+    }
+    let mut bl_count = [0u32; MAX_LENGTH + 1];
+    let mut max_depth = 0usize;
+    for &parent in &leaf_parent[..n] {
+        let depth = usize::from(node_depth[usize::from(parent)]) + 1;
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        bl_count[depth.min(limit)] += 1;
+    }
+    if max_depth > limit {
+        // Restore exact Kraft sum == 1 << limit after clamping depths > limit.
+        let full = 1u64 << limit;
+        let mut kraft = 0u64;
+        for d in 1..=limit {
+            kraft += u64::from(bl_count[d]) << (limit - d);
+        }
+        while kraft > full {
+            let mut d = limit - 1;
+            while bl_count[d] == 0 {
+                d -= 1;
+            }
+            bl_count[d] -= 1;
+            bl_count[d + 1] += 1;
+            kraft -= 1u64 << (limit - 1 - d);
+        }
+        while kraft < full {
+            let rem = full - kraft;
+            let mut d = limit;
+            while d >= 2 && (bl_count[d] == 0 || (1u64 << (limit - d)) > rem) {
+                d -= 1;
+            }
+            bl_count[d] -= 1;
+            bl_count[d - 1] += 1;
+            kraft += 1u64 << (limit - d);
+        }
+    }
+    // Assign shorter lengths to higher-frequency symbols.
+    let mut idx = n;
+    for len in 1..=limit {
+        let count = bl_count[len] as usize;
+        for _ in 0..count {
+            idx -= 1;
+            out[usize::from(leaves[idx].1)] = len as u8;
+        }
+    }
+}
+
+/// Builds bit-reversed canonical RFC 1951 prefix codes into `codes` for
+/// `lengths`. O(s) for s symbols, zero heap allocations.
+pub(super) fn canonical_codes(lengths: &[u8], codes: &mut [u16]) {
+    debug_assert_eq!(lengths.len(), codes.len());
+    let mut bl_count = [0u32; MAX_LENGTH + 1];
+    for &len in lengths {
+        bl_count[usize::from(len)] += 1;
+    }
+    bl_count[0] = 0;
+    let mut next_code = [0u32; MAX_LENGTH + 1];
+    let mut code = 0u32;
+    for bits in 1..=MAX_LENGTH {
+        code = (code + bl_count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    for (out, &len) in codes.iter_mut().zip(lengths) {
+        if len > 0 {
+            let c = next_code[usize::from(len)];
+            next_code[usize::from(len)] = c + 1;
+            *out = (c as u16).reverse_bits() >> (16 - len);
+        } else {
+            *out = 0;
+        }
+    }
+}
+
 /// A prefix code to write with: each symbol's code, its most significant
 /// bit lowest, and length.
 #[derive(Debug)]
@@ -250,18 +385,7 @@ impl Code {
     /// O(s) for s symbols.
     pub(super) fn new(lengths: Vec<u8>) -> Self {
         let mut codes = vec![0; lengths.len()];
-        let mut next = Some(0);
-        for length in 1..=MAX_LENGTH as u8 {
-            for (code, _) in codes
-                .iter_mut()
-                .zip(&lengths)
-                .filter(|(_, l)| **l == length)
-            {
-                let bits = next.expect("the lengths fit");
-                *code = bits as u16;
-                next = successor(bits, u32::from(length));
-            }
-        }
+        canonical_codes(&lengths, &mut codes);
         Code { lengths, codes }
     }
 
@@ -270,15 +394,6 @@ impl Code {
     pub(super) fn write(&self, out: &mut Writer, symbol: usize) {
         out.bits(self.codes[symbol].into(), self.lengths[symbol].into());
     }
-}
-
-/// The code of `length` bits that counts one up from `code`, both with their
-/// most significant bit lowest, or `None` after the last, all ones. O(1).
-#[inline]
-fn successor(code: u32, length: u32) -> Option<u32> {
-    let zeros = !code & ((1 << length) - 1);
-    let last = 1 << zeros.checked_ilog2()?;
-    Some(code & (last - 1) | last)
 }
 
 #[cfg(test)]
@@ -483,5 +598,16 @@ mod tests {
         assert_eq!(table(&lengths, 10).unwrap().0, Fill::Complete);
         assert_eq!(code_lengths(&[0, 0, 9], 15), [0, 0, 1]);
         assert_eq!(code_lengths(&[0, 0], 15), [0, 0]);
+        // `fast_code_lengths` produces complete, valid codes within `limit`.
+        let mut fast = vec![0u8; counts.len()];
+        fast_code_lengths(&counts, 15, &mut fast);
+        assert!(fast.iter().all(|&l| l <= 15));
+        assert_eq!(table(&fast, 10).unwrap().0, Fill::Complete);
+        let mut single = [0u8; 3];
+        fast_code_lengths(&[0, 0, 9], 15, &mut single);
+        assert_eq!(single, [0, 0, 1]);
+        let mut empty = [9u8; 2];
+        fast_code_lengths(&[0, 0], 15, &mut empty);
+        assert_eq!(empty, [0, 0]);
     }
 }

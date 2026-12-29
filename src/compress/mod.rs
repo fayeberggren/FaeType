@@ -28,6 +28,7 @@ use std::fmt;
 
 pub use brotli::{from_brotli, to_brotli};
 pub use checksum::{adler32, crc32};
+pub(crate) use deflate::Deflate;
 pub use deflate::to_zlib;
 pub use inflate::{Inflate, WINDOW};
 pub use input::Split;
