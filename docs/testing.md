@@ -236,8 +236,8 @@ decoder work at the axes' extremes and named instances as well:
 | Suite | What must keep its margin | Sizes, px |
 |---|---|---|
 | `tests/outlines.rs` | Each script's reference characters for grid fitting under their decoder-work limit | |
-| `tests/outlines.rs` | Every real glyph under the decoder-work, flattening, and fill-work limits, filled and stroked | 8 to 4.096 |
-| `tests/outlines.rs` | Each raster's flattening under its cap | 8 to 4.096 |
+| `tests/outlines.rs` | Every real glyph under the decoder-work and fill-work limits, filled and stroked | 8 to 4.096 |
+| `tests/outlines.rs` | Each raster's pieces within its cap | 8 to 4.096 |
 | `tests/color.rs` | Every colour glyph of the emoji fonts, and of the variable COLR fonts at each axis's extremes, each named instance, and 16 places inside each design space, under the decoding-work cap | 20, 256, 1.024, and 4.096 |
 | `tests/color.rs` | Each fill and clip of those glyphs under the paint fill-work limit | Ten sizes from 8 to 4.096 |
 | `tests/color.rs` | Every picture of those glyphs and of HarfBuzz's SVG-in-OpenType test fonts under the picture's work limit | 8 to 1.024, and within the limit itself at 2.048 |
@@ -267,8 +267,8 @@ each of its subcells that two lines cross. It compares:
 the exact area that a shape's curves fill of each pixel, cut in `f64` into lines
 that stay within 1/4.096 px of them, overlapping contours as their union. For
 each curve through a pixel, that area is off by under a tenth of a level. The
-suite's errors, unlike those of `tests/raster.rs`, also hold what flattening,
-rounding, and supersampling cost. It draws, at 8, 12, 16, 24, 48, 96, and 288 px
+suite's errors, unlike those of `tests/raster.rs`, also hold what piece
+approximation and rounding cost. It draws, at 8, 12, 16, 24, 48, 96, and 288 px
 and four positions within a pixel:
 
 - 64 glyphs of each of 17 faces, unfitted against the outline, and grid-fitted

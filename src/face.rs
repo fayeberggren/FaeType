@@ -9,8 +9,8 @@
 //! is `CFF ` or `CFF2`. A [`FaceInstance`] is the face at normalized variation
 //! coordinates, with the region scalars of its item variation stores computed
 //! once: its metrics, its character coverage through `cmap`, its outlines, its
-//! `MATH` and `BASE` tables and its baselines at a size, and the flattened 24.8
-//! lines the atlas fills from.
+//! `MATH` and `BASE` tables and its baselines at a size, and the traced
+//! outlines the atlas fills from.
 
 use std::borrow::Cow;
 use std::fmt;

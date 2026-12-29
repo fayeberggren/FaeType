@@ -95,7 +95,7 @@ Each part is built, in the module named here.
 | Discovery | `discovery` | `FontCollection`: directories, the Fontconfig subset, face records, the cache, rescan, matching, fallback, inotify watching |
 | Rasterisation, CPU | `raster`, `raster::edges` | Curves as monotone pieces (`Form`), part numbering (`parts`), banded CPU drawing (`Drawer`), and per-pixel settling of overlapping parts (`mixed`, `cells`) |
 | Rasterisation, GPU | `raster::gpu`, `shader` | The batch format (`RasterBatch`), and the accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the cells bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
-| Sparse strips | `strips` | Binning, strips, gap windings, and spans |
+| Sparse strips | `raster::edges::strips` | Piece binning per tile row, strip accumulation metadata, gap windings, and spans |
 | SIMD kernels | `simd` | The levels that the rasteriser and the paint pipeline are compiled for, AVX2, SSE4.2, and NEON, and three small helpers chosen at compile time ([SIMD kernels](#simd-kernels)). Each matches its scalar form bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
 | Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), lines drawn again from the slots they have (`mark`, `lease`, `renew`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
 | Shared cache | `shared` | `SharedCache`: strike files, their validation and mapping, lookup and insertion by atlas glyph key, publishing, the strike and directory limits, eviction |
@@ -2336,18 +2336,15 @@ the first of it. The limits grow with the size s that they draw at
 A picture's limit counts its compilation's work, its own surface's pixels, and
 everything it draws, in pixel operations ([Paint pipeline](#paint-pipeline)).
 
-**A glyph or path** (`raster::Figure`) counts its outline's own lines, once
-flattened and before their [union](#overlapping-contours), whose work counts for
-itself:
+**A glyph or path** (`raster::Figure`) traces its curves directly into monotone
+pieces (`raster::edges::form::Form`), without flattening into polylines or
+computing a geometric union:
 
 | Counts | For each |
 |---|---|
-| 8 units (`raster::CROSSING`) | Point, and boundary between two rows or columns of pixels that a line crosses |
+| 8 units (`raster::CROSSING`) | Point, and boundary between two rows or columns of pixels that a piece crosses |
 | 1 unit | Pixel of its raster |
-| 264 units, where they come to less than the pixels | Tile of 16 × 16 pixels that its lines may touch: one a contour, and one for each boundary between tiles that a line crosses |
-
-Drawn four times as large, it crosses four times the boundaries, and a pixel
-counts 4.
+| 264 units, where they come to less than the pixels | Tile of 16 × 16 pixels that its pieces may touch |
 
 **A paint fill or clip** (`raster::Shape`) counts, over the pixels of its bounds
 that its layer holds:
@@ -2380,8 +2377,8 @@ never loses a glyph for what it drew before.
 | Part of a draw | Limit | Past it |
 |---|---|---|
 | Loading an outline | 3 × 2²¹ units of [decoder work](#outlines-and-variations) | `.notdef` draws |
-| Flattening an outline for its raster | A 16th of the glyph's fill limit, and at most 2²¹ points (`face::max_flattened`) | `.notdef` draws |
-| Finding the [union](#overlapping-contours) of its contours | An eighth of the glyph's fill limit, a unit of it counted as 96 | The glyph draws four times as large |
+| Forming pieces for its raster | Up to 16 MiB of pieces (`raster::edges::PIECES`, 2¹⁹ eights) | `.notdef` draws |
+| Numbering [overlapping parts](#overlapping-contours) | Bounded by curve and contour counts (`parts::CURVES` = 512, `parts::CONTOURS` = 64) | Each contour takes rising part numbers, settling every pixel where two parts meet |
 | Filling an outline | The [glyph's fill limit](#fill-work) | `.notdef` draws |
 | Its grid fitting | None of its own, since the points and hint masks that a load may give bound it | — |
 | Reading an SVG glyph's document | The [limits of a document](#svg), and 128 MiB [once parsed](#colour-glyphs) | The next format draws |
@@ -2479,15 +2476,13 @@ work fits it:
 | Glyph limit | 2.098.176 | 3.149.824 | 5.259.264 | 9.502.720 | 35.651.584 | 152.043.520 | 806.354.944 |
 | Glyph | 32,2 | 43,9 | 57,3 | 61,0 | 61,7 | 60,2 | 50,7 |
 | Stroke, against 4 × the glyph limit | 12,9 | 12,9 | 12,8 | 13,2 | 14,3 | 15,8 | 19,0 |
-| Flattening cap | 131.136 | 196.864 | 328.704 | 593.920 | 2.097.152 | 2.097.152 | 2.097.152 |
-| Raster's flattening | 14,6 | 21,7 | 34,1 | 46,9 | 104,6 | 59,2 | 32,2 |
 | Picture limit | 5.259.264 | 6.356.992 | 8.650.752 | 13.631.488 | 54.525.952 | 406.847.488 | 2.147.483.648 |
 | Colour picture | 7,8 | 9,2 | 11,6 | 15,0 | 7,4 | 6,1 | 2,2 |
 | SVG picture | 623,0 | 468,7 | 221,2 | 79,3 | 29,6 | 13,9 | 2,9 |
 
 | Row | What was drawn |
 |---|---|
-| Glyph, and a raster's flattening | The glyphs of the test data's real fonts, at the default location and 16 places inside each design space |
+| Glyph | The glyphs of the test data's real fonts, at the default location and 16 places inside each design space |
 | Stroke | Every such glyph's outline, 1/25 em wide with round joins, at the glyph's size |
 | Colour picture | The pictures of the test data's COLR fonts, the variable ones at each axis's extremes and 16 places inside each design space, and of HarfBuzz's SVG-in-OpenType test fonts, counted in all |
 | SVG picture | resvg's test documents, each drawn with its longer side at the size |
@@ -2505,7 +2500,7 @@ to a limit than the test data's:
 |---|---|
 | 1554 of Handjet, in loading | 1,94 ([Outlines and variations](#outlines-and-variations)) |
 | 1554, 1555, 1562, and 1563 of Handjet, in filling | They pass it from about 165.000 px, where `.notdef` draws |
-| 308 of Rubik Pixels, of 298 components | 7,8 the glyph limit and 4,0 the flattening cap at 8 px, and more at larger sizes |
+| 308 of Rubik Pixels, of 298 components | 7,8 the glyph limit at 8 px, and more at larger sizes |
 | 303 of Jersey 25 Charted, of 654 components | 33 the glyph limit at 4.096 px |
 | 408 of Bitcount Ink, 44 overlapping layers of gradients, with its like in five sister fonts | 2,1 or more the picture limit from 8 to 512 px, 1,9 at 1.024, 1,7 at 2.048, and 1,0 at 3.650. It passes the limit from about 3.700 px, where its outline draws |
 
@@ -2582,89 +2577,64 @@ gap's winding. So the same two kernels fill both.
 They divide only non-negative values. SPIR-V states no rounding for `OpSDiv`,
 and Vulkan makes `OpSRem` of a negative operand poison without `maintenance8`.
 
-Tests compare their cells and coverage, bit for bit, with those of steps 3 and 4
-in plain code (`raster::reference`), which the CPU's [cells](#cells) give too.
+Tests compare their cells and coverage, bit for bit, with the CPU's [cells](#cells)
+and the exact curve-stepping arithmetic in `raster::edges::deep`.
 
 ### Cells
 
-On the CPU, `raster::cells::Rasterizer` draws every glyph and path. It fills
-*polylines*, lines from point to point, with the coverage of steps 3 and 4, bit
-for bit, and works only where they pass. They need not be closed, as a
-[union](#overlapping-contours)'s are not, and may lie anywhere. It draws any
-rectangle of a raster into a caller's image, which holds 0 before.
+On the CPU, `raster::edges::Drawer` draws every `raster::Shape` (from a glyph,
+path, stroke, or paint operation). It walks monotone cubic pieces eight at a
+time in bands, accumulating signed row/column coverage changes in `i16` sums
+with a 1/1.024 px fixed-point scale, and records per-pixel touches whenever
+pieces from non-adjacent [parts](#overlapping-contours) may share a pixel.
 
-- **Cells** are those of steps 3 and 4, in bands of 8 rows, a column's 8 side by
-  side. So one vector holds a column of a band, and one addition moves the sums
-  of 8 rows on by a pixel.
-- **Blocks** are 8 × 8 cells. A word a band has a bit for each block, or for 2,
-  4, … of them where a band has more than 64, and a line sets the bits of those
-  it touches. Only these blocks are summed and cleared. Between two of them a
-  row has one coverage, filled as a run. Where a window has at most 16 blocks,
-  all are summed, since marking costs more.
-- **Windows** are the bands drawn at a time: 32 KiB of cells, or one band where
-  that is more, from 1.022 px wide on. A line waits in a list for the window it
-  begins in, then for each next one that it goes on in. It goes on there, as
-  below the top of the rectangle, in its exact state, found in O(1).
-- **Lines** are set up four at a time. Then each is walked alone, row by row.
-  It takes no line longer than 1.024 px: `raster::cut` splits these first.
-
-| Work | Time | Memory |
-|---|---|---|
-| l lines through r rows and c columns | O(l + r + c) | 4 bytes a line for the lists |
-| b blocks touched, at most 2 (r + c), and p pixels in runs, 32 at a time | O(b + p / 32) | 4 bytes a pixel, at most 32 KiB or a band |
-
-**Exactness.** Take the piece of a line within one row and one column. It takes
-the time T, 256 for a whole row, and its ends lie E from the column's right edge
-together, 256 each for a whole column. So its area is T E / 2, and step 3
-rounds it to
-
-    (⌊4 ⌈E⌉ T + ½⌋ − ⌊4 W π + ½⌋ − ⌊⌊256 (T − W)⌋ ⌊256 π⌋ / 2¹⁴ + ½⌋ + 4) >> 3
-
-with π = ⌈E⌉ − E, and W the whole number above T where the line leaves its row,
-else the one below. `Rasterizer` holds T and E in `f64`. What it rounds is a
-multiple of some 1/n with n ≤ 2¹⁸, the longest line, and `f64` errs by less than
-2⁻³⁴ here. So it keeps every distance 2⁻³³ too long, which rounds each half up
-and takes no line past an edge that it ends on.
-
-**CPU levels.** The code is one source, compiled for each level that
-`simd::Kernel` knows. Two operations are also written by hand: a block's sums,
-coverage, and clearing for AVX2, SSE4.2, and NEON, and the areas of the two end
-pieces of a row that crosses columns for SSE4.1.
+- **Bands** (`raster::edges::bands`): rows are processed in bands sized so the
+  accumulation buffer fits within `mixed::PIXELS`. Pieces that continue into
+  later bands or begin below the current band are kept in per-band lists without
+  re-placing them.
+- **Steps** (`raster::edges::steps`): eight pieces at a time advance along their
+  main axis in fixed-point arithmetic (1/1.024 px). Steep and upright pieces
+  update up to three pixels per row; flat pieces update adjacent rows; level
+  lines only contribute to part touches.
+- **Settling** (`raster::edges::mixed`, `raster::edges::cells`): pixels touched
+  by a single part (or two adjacent parts) resolve directly from the row prefix
+  sum. Pixels touched by multiple non-adjacent parts are settled individually
+  from their recorded touches by cutting the pixel into rows of cells and
+  counting the covered fraction, matching the GPU's `Kernel::Settle` bit for bit.
+- **Deep sums** (`raster::edges::deep`): if a pixel's winding sum overflows
+  16 bits, `Marks::settle_again` recomputes coverage from full 32-bit sums.
+- **CPU levels**: the same source compiles for each level that `simd::Kernel`
+  knows (AVX2, SSE4.2, and NEON), using `lanes::make` and `lanes::map` so no
+  out-of-line scalar array helpers are called inside target-feature kernels.
 
 ### Sparse strips
 
-A large path touches few of the pixels it spans with an edge. So it is cut into
-tiles of 16 × 16 pixels, and only the tiles that an edge touches are
-rasterised.
+A large path touches few of the pixels it spans with an edge. So `raster::edges::strips::Tiling`
+cuts the shape into tiles of 16 × 16 pixels, and only the tiles that an edge
+touches are rasterised.
 
 | Term | Meaning |
 |---|---|
-| Edge tile | A tile that a segment touches |
+| Edge tile | A tile that a piece touches |
 | Strip | Consecutive edge tiles of one tile row |
-| Gap | The tiles between two strips, which no segment touches |
+| Gap | The tiles between two strips, which no piece touches |
 | Span | A gap that the path fills |
 
-**Binning.** The CPU flattens the path. For each tile row that a segment
-touches, it records the run of tiles that the segment touches there. That
-includes horizontal segments, which add no cover but part windings inside a
-tile. Then it sorts the runs by row and column with a radix sort. This takes
-O(segments + tile rows they cross).
+**Binning.** For each tile row that a monotone piece crosses, `Tiling` marks the
+touched tiles as bits, processing eight pieces at a time along their main axis,
+so strips come out in order without sorting. Horizontal pieces are included
+where needed so windings between strips stay exact.
 
-**Strips.** The GPU executor accumulates and resolves each strip as it does an
-atlas entry. One sum per pixel row runs across all of a strip's tiles, so cover
-carries from tile to tile. The sum starts from the winding of the gap before
-the strip, 0 for the first, so a tile with filled area to its left resolves
-correctly. The result goes into slots of the strip page, and the caller draws
-each tile as a quad.
+**Strips.** The GPU executor accumulates, resolves, and settles each strip as it
+does an atlas entry. One sum per pixel row runs across all of a strip's tiles,
+starting from the winding of the gap before the strip (0 for the first), so
+cover carries from tile to tile. The result goes into slots of the strip page,
+and the caller draws each tile as a quad.
 
-**Spans.** No segment crosses a gap, so its winding is the same in all of its
-pixel rows: the sum of the signed crossings of the segments to its left. Where a
-level segment that a [union](#overlapping-contours) leaves out would part the
-gap's rows, that sum is no whole number of tile sides, and the gap joins the
-strip on its left. The CPU counts it in one left-to-right pass per tile row. A
-filled gap, whose winding is not 0, becomes one quad of full coverage, or one
-per tile under a transform that does more than translate. This takes
-O(crossings + spans).
+**Spans.** No piece crosses a gap, so its winding is the same in all of its
+pixel rows: the sum of the signed crossings to its left. A filled gap, whose
+winding is not 0, becomes one quad of full coverage, or one per tile under a
+transform that does more than translate.
 
 **Quads.** A quad is its box alone, with hard edges. So neighbouring tiles and
 spans, which share whole edges, split every pixel exactly. An empty pixel
@@ -2685,98 +2655,21 @@ two contours overlap inside one pixel, the part they both cover counts twice,
 and the edges there come out too dark. Accumulation is exact when the winding
 over the outline takes only the values 0 and s, for one s of +1 or −1.
 
-A glyph or a path whose contours may overlap is drawn from their *union*, the
-lines that enclose once what the contours fill together:
+Rather than flattening and computing a geometric union, the rasteriser numbers
+contours' curves into *parts* (`raster::edges::parts`):
 
-| Outline | Drawn from |
-|---|---|
-| A glyph, a stroke, and an SVG fill under either rule | Its union |
-| Any other path | Its union, if its flag says that contours may overlap (`Path::overlap`), or if it fills under even-odd |
-
-A font's own marks do not count: `OVERLAP_SIMPLE` on a glyph's first point and
-`OVERLAP_COMPOUND` on a component. Fonts leave them out where contours overlap,
-as Symbols Nerd Font does on 2.546 of its icons, and set them where none do, as
-Noto Sans Bold does on its Latin letters. Drawn as they are, those icons would
-be up to 208 of 255 steps off at 16 px.
-
-**Finding the union** (`overlap`) works on the flattened 24.8 segments,
-those longer than 1.024 px split as for step 3. It keeps the segments that have
-the filled side on one side alone, leaves out those inside, and cuts a segment
-where that changes. Both fill rules work this way.
-
-**Chains.** A contour goes down and up in turn, so it falls into *chains*, runs
-of segments none of which goes the other way. A level segment belongs to the run
-before it. Chains start and end in twos, where the contour turns. Each lies in
-memory from its top down, and what happens to them is a list in order of height,
-so that a horizontal line can pass down over the outline.
-
-**Clean outlines.** Most outlines are their own union: those of the Latin letters
-in static fonts, such as Noto Sans, and seven of ten in six variable `gvar`
-fonts, such as Adwaita Sans. A first sweep tells it, in O(n) for n points
-(`Chains::are_clean`). It holds the chains that the line crosses in order.
-Where each runs the other way than the one left of it, and no two neighbours
-ever change places, the winding is 0 and one of ±1 in turn. Two neighbours are
-looked at only when something comes between them or one of them ends, over the
-heights since they became neighbours. This sweep never takes an outline for
-clean that is not. One that it cannot tell goes to the second.
-
-**The union** of the others takes a second sweep over the same chains (Bentley
-and Ottmann):
-
-- **Neighbours.** The line holds the chains that it crosses, in order, each with
-  the winding left of it. Two chains can only cross while they are neighbours, so
-  each is looked at against a new neighbour, as far down as both go on.
-- **Strips.** Points have whole coordinates, so nothing begins or ends between
-  two whole heights. In such a strip the chains are ordered by where they cross
-  its middle, and two that cross it at one place by number. Everything happens
-  at whole heights, and the windings that are left there follow from each other.
-  So the union's lines add up to a whole winding in every pixel row. A segment
-  that is cut moves by up to half a unit, 1/512 px, but no row is left open,
-  which would draw a streak.
-- **Exact order.** Which of two segments lies left is the sign of a sum of
-  products in `i64`. No position is computed, so segments on one line stay in
-  the order of their numbers from strip to strip.
-- **Search.** The chains in order are a linked list, which a chain that starts
-  goes along to its place. A search that passes 16 chains raises the last of them
-  onto a lane above, on which later searches overtake, and so on for the lanes.
-  Few glyphs have one.
-
-At one height, in this order:
-
-1. Chains that end leave.
-2. Neighbours that have changed places are sorted, with all beside them that are
-   out of order. So k chains through one point take O(k log k).
-3. Chains that start are put in, each in its own place.
-4. Windings that no longer follow from the one to their left are put right, from
-   left to right. Where two neighbours start or end together, none is.
-5. New neighbours are looked at. A look compares at most 32 pairs of segments,
-   and goes on when the line gets there.
-
-It takes O((n + x) log n) time and O(n + x) memory for n points and x crossings,
-where k chains that cross at one place count as k, and 8 bytes a chain for each
-lane. Its memory stays with the caller from shape to shape, but for that of a
-shape that needs much more than a letter, which it frees.
-
-| Answer | Meaning | Drawn |
-|---|---|---|
-| `Clean` | The first sweep tells that the windings are 0 and one of ±1 | The outline's own segments |
-| `Lines` | The union's lines | These. They hold only some of its level segments, which add no area |
-| `TooDear` | The work passed its limit | The outline's own segments, four times as large |
-
-**Its limit** is an eighth of the [fill limit](#fill-work) of the glyph or path,
-and in a picture of 2²⁰ + 2¹⁷ s + 64 s² for a picture drawn at s: about what
-drawing it four times as large takes instead. A unit of the union's work is a
-point, a chain that a search or a sort passes, a pair of segments that a look
-compares, or a winding changed. It retires 80 to 150 instructions, or up to 350
-in an outline of a few points and in one that crosses itself thousands of times.
-It counts as 96 units of fill work (`raster::UNION`). Few glyphs pass the limit:
-
-- 942 glyph rasters and 9.322 strokes of the test data's real fonts, over the
-  sizes of [Margins of real fonts](#margins-of-real-fonts).
-- Of 34 variable families from Google Fonts, glyphs of Geist Pixel, Tilt Prism,
-  Noto Emoji, and Noto Sans Arabic, up to 32 px.
-- Of Handjet, whose letters are made of many dots, two in five of the glyphs at
-  16 px, at the corners of its design space, and a few at 4.096 px inside it.
+- Two curves whose part numbers differ by at most 1 (or whose part number is 0)
+  are known not to overlap in a pixel, so the fast prefix-sum accumulation is
+  exact.
+- Two curves whose part numbers differ by more than 1 may share a pixel. When
+  both touch the same pixel, `Marks` records all touches for that pixel and
+  `cells` settles its exact subpixel coverage by cell integration, matching the
+  GPU's `Kernel::Settle` bit for bit.
+- Curves are compared up to `parts::CURVES` (512) curves and `parts::CONTOURS`
+  (64) contours; larger outlines fall back to monotonically rising part numbers
+  so any pixel shared by different parts is still settled safely.
+- A font's own `OVERLAP_SIMPLE` and `OVERLAP_COMPOUND` flags are ignored because
+  fonts frequently omit them on overlapping glyphs or set them on clean ones.
 
 **Supersampling** draws the outline four times as large, then averages each 4 × 4
 block into its pixel, rounding to nearest. Area counted twice survives only in
@@ -2933,7 +2826,6 @@ pixels.
 | That paints nothing | Nothing |
 | A picture or bitmap past 256 px a side, or drawn while every page of its kind is full and used this frame | An image of its drawn size, kept as below |
 | An outline past an entry's size, or drawn while every R8 page is full and used this frame | [Sparse strips](#sparse-strips), or its [cells](#cells) on the CPU, each frame |
-| An outline that only the CPU draws, since its [union](#overlapping-contours) takes too long | Its pixels, uploaded into its entry. Without one, an image, kept as below |
 
 The cache remembers by its coverage key what each colour glyph and refused
 outline falls back to, and which glyphs draw nothing, up to 4.096 before it
@@ -3184,7 +3076,7 @@ light does. sRGB-encoded values are those that image files and screens hold. A
 | One group layer | 4.096 × 4.096 pixels, or 8.192 a side in an image drawn before the picture |
 | Memory of the layers and images alive at once | 64 MiB, past which the picture draws in parts, at most 64. It counts the rows that are drawn at once of the group layers, 32 or all, at 16 bytes a pixel of premultiplied `f32` colour, so 2²² layer pixels; the rows that filters hold and what their blurs work in; and what the picture's [images](#embedded-images) take past 16 s² bytes, s as below, up to 256 MiB: what images that cover the picture once take, each drawn at just over half its size. It does not count the picture's own working surface, up to 2 MiB, or 256 MiB at 4.096 × 4.096 where all rows are drawn at once; nor a shape's coverage, a byte for each pixel of the rows drawn at once; nor the shapes' points, 8 bytes each, of which a picture compiles to at most 2²³. A pattern's tile or a filtered image, drawn before the picture, counts its layers beside the images drawn before the picture that something still shows, its own among them, and of the surface it draws on what passes the s² pixels that the picture's own may take: only one exists at a time |
 | Pixel operations | 2²² + 2¹⁷ s + 2⁸ s², and at most 2³¹, which it reaches from 2.649 px (`paint::max_work`). s is a COLR or SVG glyph's pixels per em, or the longer side of a whole SVG document or of the area it draws in, whichever is longer, in whole pixels rounded up. An SVG document may take 512 more for each element and path segment it has, whatever its size (`svg::OWN_WORK`): drawing one that covers next to nothing takes no more, so a map of half a million points draws as an icon too |
-| Compiled COLR glyph | 64 MiB of ops, outline commands, flattened points, and colour stops |
+| Compiled COLR glyph | 64 MiB of ops, outline commands, traced outlines, monotone pieces, and colour stops |
 | Decoding work of a COLR glyph | 2²⁴ units, and no more than its picture's limit, which its drawing then shares |
 
 A picture that would pass another limit is abandoned: a glyph draws its monochrome
@@ -3331,10 +3223,9 @@ tiles and filtered images draw within it. Where parts of up to four
 of a pattern's tiles show, each draws alone. Their content compiles once, or,
 where the tile has over four times the parts' pixels, for each part whose images
 hold only what it shows. Compiling
-counts the points that flattening samples, each dash length resolved, and 2
-pixel operations for each unit of its [unions](#overlapping-contours)' work and
-16 for each of its strokes', which makes each of these cost what others do. On a
-CPU with AVX2:
+counts each dash length resolved, each piece formed, and the part-numbering
+work for overlapping contours, with 16 pixel operations for each stroke unit,
+which makes each of these cost what others do. On a CPU with AVX2:
 
 | Pixel operation | Retired instructions |
 |---|---|
@@ -3356,9 +3247,9 @@ them takes more, 84 to 162, the most of a drop shadow between pixels.
 - each distinct glyph's outline load once, by its
   [decoder work](#outlines-and-variations), whether it succeeds or fails. The
   load stops once it passes what the glyph has left;
-- on every visit, the commands transformed, the points that flattening samples,
-  kept or dropped, and 2 for each unit of its
-  [union](#overlapping-contours)'s work;
+- on every visit, `CURVE` for each of its commands (and fallback commands
+  when an outline exceeds `coord_limit` or is drawn under an extreme transform,
+  which are cached after the first fallback load);
 - each varied paint field's delta, at the most regions per delta set that the
   store has, with four for every clip-box lookup.
 
@@ -3883,10 +3774,10 @@ share.
 | `shape(instance, run, features) -> ShapedRun` | [Shaping](#shaping) a run: glyph IDs, advances and offsets in font units, clusters as byte offsets from the run's start, and where a line can break. `ShapeCache::shape` is the cached form, and `ShapeCache::has_vertical_form` says whether a character may stand upright |
 | `ParagraphLayout::new(cache, text, spans, style)` | A text of one or more paragraphs laid out through your `ShapeCache` (below), by a `ParagraphStyle`: its writing mode and direction, the width and number of its lines, their alignment and [height](#step-4-reorder-and-align), and the [indent](#step-3-break-lines) of the first |
 | `GlyphCache` | The [atlas](#atlas) (below) |
-| `raster::Figure` | What fills a glyph (`Scratch::figure`, after `FaceInstance::raster`) or a path under a fill rule (`Path::figure`): its `raster()`, and its `shape()`, the polylines from that raster's corner |
-| `raster::cells::Rasterizer` | [Cells](#cells): `fill` draws a figure into your R8 buffer on the CPU. `Scratch::fill` does so for the last glyph |
-| `RasterBatch` | The jobs of the GPU executor: `push` adds a figure's, unless it is [supersampled](#overlapping-contours), and `push_strip` a strip's |
-| `strips::Tiling` | A figure's [sparse strips](#sparse-strips) and spans (`build`), unless it is supersampled |
+| `raster::Figure` | What fills a glyph (`Scratch::figure`, after `FaceInstance::raster`) or a path under a fill rule (`Path::figure`): its `raster()`, and its `shape()` (`raster::Shape`) |
+| `raster::Drawer` | [Cells](#cells): `fill` draws a `Shape` into an R8 buffer on the CPU. `Scratch::fill` does so for the last glyph |
+| `RasterBatch` | The jobs of the GPU executor: `push` adds a figure's, and `push_strip` a strip's |
+| `raster::edges::strips::Tiling` | A figure's [sparse strips](#sparse-strips) and spans (`build`) |
 | `stroke(path, style, transform, tolerance) -> (Path, u64)` | The [stroker](#stroker). `Stroked` is a centre line and its style, as an atlas key holds them |
 | `raster::gpu::{Kernel, Push, plan, coverage}` | The [GPU executor](#gpu-executor)'s SPIR-V modules and push constants, and each sequence's clear, dispatches, and copies |
 | `shared::SharedCache` | The [shared cache](#shared-cache): `open(dir)`, `begin_frame(now)`, `find(file, key)` and `insert` on atlas glyph keys, `publish`, and `close` |
@@ -3943,7 +3834,7 @@ What FæType does when it cannot draw something as asked:
 | A character that no face has | `.notdef` of the primary face |
 | A face whose `hhea`, or whichever table gives its metrics, has 0 for both ascender and descender | It takes `OS/2`'s typographic ones, or its Windows ones where those are 0 too. Without either, its lines have no height |
 | A family-list style whose collection has no face that loads, so no primary face | Its text lays out without glyphs, advance, or line height. Lines, cursors, carets, and breaking again work, and nothing is drawn |
-| An outline, its flattening, or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. The [atlas](#atlas) remembers which. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
+| An outline or its fill over a limit (below) | `.notdef` of its face, logged once per face, or nothing when `.notdef` is itself over a limit. The [atlas](#atlas) remembers which. `FaceInstance::polygons` returns the error and leaves its polygons as they were |
 | A glyph whose raster passes 2²⁰ px a side | Nothing |
 | COLR or SVG over limits | Monochrome coverage: the outline, or the EBDT bitmap that replaces it at a strike's size. One log line names the glyph each time its picture is abandoned, which the [atlas](#atlas) then remembers |
 | Stroke past its limits (2¹⁹ vertices, 2²¹ points, 2²¹ steps along its dashes), or a stroke's or path's fill past 4 times the [fill-work limit](#fill-work) of the size it draws at | An empty outline |
@@ -3956,10 +3847,7 @@ The limits on an outline glyph are:
 
 - composite depth, visits, points, decoder work, and charstring operations
   ([Outlines and variations](#outlines-and-variations));
-- a flattening of 2²¹ points (`MAX_FLATTENED`), and in a raster a 16th of its
-  size's glyph limit (`face::max_flattened`). The heaviest glyph of the
-  test data's real fonts samples 65.101 points at 4.096 px per em, and 970.705
-  at 2²⁰ px, where its raster spans 648.561 px;
+- up to 16 MiB of monotone pieces (`raster::edges::PIECES`, 2¹⁹ eights);
 - its size's [fill-work limit](#fill-work).
 
 ## Budgets
@@ -4048,9 +3936,9 @@ builds that change little or none of its code (3, the re-break).
 | Keystroke | A letter put after each character in turn of the middle one of 200 Latin paragraphs, per grapheme cluster of that paragraph: its preparation, a shaping cache miss, and its lines |
 | Atlas hit | The finds of one drawn sentence, per glyph |
 | Line drawn again under its lease | The renewals of the leases of 48 lines, per line, whose slots lie in two pages |
-| CPU rasterisation | From glyph ID to coverage: the outline load, flattening, union of overlapping contours, clearing the image, and the [cells](#cells)' fill. A stroked icon counts from its centre line |
-| Sparse strips | From glyph ID to the words that the GPU reads: the outline load, flattening, strips, and batch |
-| GPU rasterisation, CPU-side work | A frame of one sentence's distinct glyphs, per glyph: their flattening and jobs, the batch's words, each sequence's dispatch plan with its push constants, and each job's copy region (`raster::gpu`) |
+| CPU rasterisation | From glyph ID to coverage: the outline trace, piece formation, part numbering, clearing the image, and the [cells](#cells)' fill. A stroked icon counts from its centre line |
+| Sparse strips | From glyph ID to the words that the GPU reads: the outline trace, piece formation, strips, and batch |
+| GPU rasterisation, CPU-side work | A frame of one sentence's distinct glyphs, per glyph: piece formation and jobs, the batch's words, each sequence's dispatch plan with its push constants, and each job's copy region (`raster::gpu`) |
 | Cold discovery scan | A scan without an index cache, and writing it, per face recorded. It sees the 852 font files (842 faces) that `tests/data/budgets-fonts.txt` lists, through a tree of links to them alone. They are fetched at pinned commits, and none is derived |
 | Start that asks what an earlier one asked | A scan of the same files whose cache holds, and the faces that `sans-serif` tries, opened. As none of the files is under `/usr/share`, each is compared with its stamp |
 | Start that asks something new | The same at a size that no start asked for, for which the index and the configuration are read |
@@ -4171,11 +4059,10 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
 - **Validation:** fonts with out-of-range counts, coordinates, deltas, stem
   hints, and blue values load with the clamping rules applied.
 - **Rasterisation reference:** an `f64` computation of the exact filled area
-  per pixel from the same flattened segments, by horizontal strips at every row
-  boundary, end point, and intersection, O(s² + strips × s) for s segments. It
-  runs on random sets of overlapping contours and on every glyph of the corpus,
-  a variable face's at its default location, each axis's extremes, each named
-  instance, and 16 places inside its design space.
+  per pixel from the outline's curves, cut into segments staying within
+  1/4.096 px of each curve. It runs on random sets of overlapping contours and
+  on every glyph of the corpus, a variable face's at its default location, each
+  axis's extremes, each named instance, and 16 places inside its design space.
 
   | Outlines | Match the reference within |
   |---|---|
@@ -4414,7 +4301,7 @@ No input may panic, and what comes of it has to be sound:
 |---|---|---|
 | Texts of every script with bidi controls, joiners, variation selectors, lone marks, and emoji sequences, in whole and damaged fonts at random coordinates, with random features, ranges, and languages, in all four directions | Clusters are in order, begin at characters, and have one flag each. Shaping through a cache, with nothing or everything learnt, or without the text farther off than the context gives the same. A run cut where the flag allows it gives the same in two pieces, but for the exceptions that `src/shape/mod.rs` lists. No run takes more instructions or glyphs than [its limits](shaping/shaping.md#limits) | `tests/fuzz/` |
 | Paragraphs of such texts in styles of up to three fonts, some with letter spacing or an inline box, in horizontal and vertical lines at random widths, line limits, line heights, alignments, and indents, broken again and edited | Each equals a new layout of its text. Clusters partition the text, advances and boxes add up to the lines' widths, each box lies within its line's height, and only what [step 3](#step-3-break-lines) names overflows. A point in a cluster hits it, carets and hits agree, and paint moves nothing. Justification parts neighbours on the page by equal shares, as [step 4](#step-4-reorder-and-align) says, and fills the width, in lines without a tab, a box, or a ligature | `tests/fuzz/` |
-| Glyphs about each [limit of an outline](#outlines-and-variations), below and past it: trees of composites, with and without variations, and charstrings of nested subroutines and blends. Then the same fonts damaged | A glyph loads or fails as a count of its visits, points, levels, operands, operators, and work says, takes exactly that work, and draws only within the flattening and fill limits | `tests/fuzz/` |
+| Glyphs about each [limit of an outline](#outlines-and-variations), below and past it: trees of composites, with and without variations, and charstrings of nested subroutines and blends. Then the same fonts damaged | A glyph loads or fails as a count of its visits, points, levels, operands, operators, and work says, takes exactly that work, and draws only within the piece and fill limits | `tests/fuzz/` |
 | Mutated fonts, WOFF and WOFF2 among them: outlines at random coordinates and modes, rasters, colour glyphs, bitmaps, `MATH`, `BASE`, and conversion to the other kind of outlines | [Testing](testing.md#font-fuzzing) lists it | `tests/font_fuzz.rs` |
 | Mutated images and compressed streams | [Codecs](codecs.md#tests) | `tests/codec_fuzz.rs` |
 | Mutated SVG documents | One that draws gives a picture of the size asked for, and lists its shapes | `tests/svg_fuzz.rs` |
@@ -4446,7 +4333,7 @@ What once failed stays as a test of its own.
 | Technique | From |
 |---|---|
 | Accumulation-buffer coverage | Raph Levien's font-rs |
-| Curve flattening | Wang's formula |
+| Monotone curve stepping | Fixed-point stepping and per-pixel cell settling (`raster::edges`) |
 | Sparse strips | Vello |
 | Outline-analysis grid fitting | The papers on FreeType's autohinter |
 
