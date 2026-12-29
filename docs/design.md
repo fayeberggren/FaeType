@@ -879,19 +879,20 @@ begun.
 Most lookups do nothing at most glyphs, and two things find that out for less
 than a try:
 
-- **Marks.** Beside each record stand 64 bits, one for each of 64 entries, which
-  say whether the entry may act on the glyph. They come from what earlier runs
-  have [learnt](#what-a-face-keeps); without that all are set. An entry goes only
-  to the glyphs marked for it, and one that no glyph is marked for is left out
-  whole. An edit takes the marks of the glyphs that it changes and of the one
-  before them, and these are asked for again before the next entry.
+- **Marks.** When earlier runs have [learnt](#what-a-face-keeps) a box, 64 bits
+  stand beside each record, one for each of 64 entries, saying whether the entry
+  may act on the glyph. An entry goes only to the glyphs marked for it, and one
+  that no glyph is marked for is left out whole. An edit takes the marks of the
+  glyphs that it changes and of the one before them, and these are asked for
+  again before the next entry. Without a box no marks are kept.
 - **Sieves.** A recipe keeps which glyphs each entry and each of its subtables
   begin at: 256 and 64 bits, by the last bits of the glyph's number, and the first
   and the last one of a subtable. Of a coverage that lists more than 64 glyphs or
   ranges only the two ends are read. The row has a sieve of its own glyphs, and an
   entry whose sieve shares no bit with it is passed by in one step. A try goes
   through the sieves of the subtables alone, and only where one has the glyph does
-  it read of that subtable, first the coverage and then the rest.
+  it read of that subtable, first the coverage (shared across subtables that name
+  the same one) and then the rest.
 
 A contextual lookup can hold a rule for each distance at which some glyph may
 stand, each in a subtable of its own, and Duployan's do. So a try finds the
@@ -899,17 +900,20 @@ glyphs around its own once, for all rules of all subtables, each with the last
 answer of a class table or a coverage about it.
 
 The rules of a set mostly fail at the same place, the nearest glyph beside the
-first one. So where one fails, those behind it that ask for another glyph there
-are passed over, for a comparison each (`compare.rs`). A set of eight rules or more
-keeps lists of the rules that each failure has left, so that the next failure
-looks at those alone, and the same letters go from list to list, a step for each
-failure (`sets.rs`). A list costs more than one search, so a set has them once as
-many of its rules have been passed over as there are in it.
+first one. Before scanning a set of up to 32 rules by glyph, a try checks whether
+what stands beside the first glyph rules every rule out (`rules.rs`). Where a rule
+fails, those behind it that ask for another glyph there are passed over, for a
+comparison each (`compare.rs`). A set of eight rules or more keeps lists of the
+rules that each failure has left, so that the next failure looks at those alone,
+and the same letters go from list to list, a step for each failure (`sets.rs`). A
+list costs more than one search, so a set has them once as many of its rules have
+been passed over as there are in it.
 
 A subtable with one rule by coverage keeps which glyphs that rule rules out at the
-nearest place, 31 bits by the last bits of their numbers, once a try has failed
-for it twice. Then the glyph beside the first one tells that the rule doesn't fit
-before anything of the subtable is read (`lookups.rs`).
+nearest place, 31 bits by the last bits of their numbers, from its first try on.
+Then what stands beside the first glyph (including the end of the row or syllable)
+tells that the rule doesn't fit before its coverage or anything else of the
+subtable is read (`lookups.rs`).
 
 ### Scripts
 
