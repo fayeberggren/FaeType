@@ -241,9 +241,6 @@ pub struct Units {
     wholes: Vec<(usize, u32)>,
     /// Shared single-character tables keyed by `(look.nr, direction, letters)`.
     singles: Vec<SinglesTable>,
-    /// How often text was shaped, and how much of it.
-    pub lessons: [usize; 2],
-    pub flushed: usize,
 }
 
 /// Direct-mapped cache of standalone single-character units shared across scripts of one look.
@@ -327,7 +324,7 @@ impl PartialEq for Look {
 }
 
 impl Units {
-    /// Forgets its units if they take more than their share. For a time when no line is at work.
+    /// Forgets its units if they take more than their share. For a time when no line is at work. O(units).
     #[inline(always)]
     pub fn rest(&mut self) {
         if self.bytes() > BUDGET {
@@ -341,31 +338,41 @@ impl Units {
             *self = Units {
                 looks,
                 voices,
-                flushed: self.flushed + 1,
                 ..Units::default()
             };
         }
     }
 
-    /// Begins anew if it knows too many looks. For a time when no text is at work.
+    /// Begins anew if it knows too many looks. For a time when no text is at work. O(1) amortised.
     pub fn renew(&mut self) {
         if self.looks.len().max(self.voices.len()) > LOOKS {
             *self = Units::default();
         }
     }
 
-    /// The glyphs of a text by itself, in its order.
+    /// The glyphs of a text by itself, in its order. O(text) plus shaping cost.
     pub fn alone(&mut self, lay: &Lay, text: &str) -> Vec<ShapedGlyph> {
         let voice = self.voice(lay, Script::Common);
         self.shape(&Asked { text, lay, voice }, text, 0..text.len(), None)
             .0
     }
 
+    /// Approximate heap bytes retained by this unit cache. O(looks + singles).
     pub fn bytes(&self) -> usize {
         let singles: usize = self
             .singles
             .iter()
             .map(|t| t.slots.len() * size_of::<Single>())
+            .sum();
+        let looks: usize = self
+            .looks
+            .iter()
+            .map(|l| {
+                size_of::<Look>()
+                    + l.coords.len() * size_of::<i32>()
+                    + l.language.len()
+                    + l.features.len() * size_of::<Feature>()
+            })
             .sum();
         self.places.bytes(0)
             + self.units.capacity() * size_of::<Unit>()
@@ -374,6 +381,11 @@ impl Units {
             + self.wide.capacity() * size_of::<WideGlyph>()
             + self.offsets.capacity() * 8
             + self.sums.capacity() * 40
+            + self.looks.capacity() * size_of::<Arc<Look>>()
+            + looks
+            + self.voices.capacity() * size_of::<Voice>()
+            + self.singles.capacity() * size_of::<SinglesTable>()
+            + self.wholes.capacity() * size_of::<(usize, u32)>()
             + singles
     }
 
@@ -418,36 +430,67 @@ impl Units {
         Some(&self.singles[usize::from(idx)].slots)
     }
 
-    /// Returns or allocates the shared single-character table index for `voice`. O(tables).
-    fn singles_slot(&mut self, voice: u16) -> usize {
+    /// Returns or allocates the shared single-character table index for `voice`.
+    /// Returns `None` if `u16::MAX` tables already exist. O(tables).
+    fn singles_slot(&mut self, voice: u16) -> Option<usize> {
         if let Some(idx) = self.voices[usize::from(voice)].singles {
-            return usize::from(idx);
+            return Some(usize::from(idx));
         }
         let v = &self.voices[usize::from(voice)];
         let key = (v.look.nr, v.direction, v.letters);
-        let idx = self
+        let idx = if let Some(pos) = self
             .singles
             .iter()
             .position(|t| (t.look, t.direction, t.letters) == key)
-            .unwrap_or_else(|| {
-                let slots: Box<[Single]> = vec![Single::default(); SINGLES_MIN].into_boxed_slice();
-                self.singles.push(SinglesTable {
-                    look: key.0,
-                    direction: key.1,
-                    letters: key.2,
-                    count: 0,
-                    slots,
-                });
-                self.singles.len() - 1
+        {
+            pos
+        } else {
+            if self.singles.len() >= usize::from(u16::MAX) {
+                return None;
+            }
+            let slots: Box<[Single]> = vec![Single::default(); SINGLES_MIN].into_boxed_slice();
+            self.singles.push(SinglesTable {
+                look: key.0,
+                direction: key.1,
+                letters: key.2,
+                count: 0,
+                slots,
             });
+            self.singles.len() - 1
+        };
         self.voices[usize::from(voice)].singles = Some(idx as u16);
-        idx
+        Some(idx)
+    }
+
+    /// Evicts a single-character unit from `voice`'s shared [`SinglesTable`], if present. O(1).
+    fn evict_single(&mut self, voice: u16, text_range: Range<usize>) {
+        let Some(idx) = self.voices[usize::from(voice)].singles else {
+            return;
+        };
+        let own = &self.texts[text_range];
+        if let Ok(s) = std::str::from_utf8(own)
+            && let Some(ch) = s.chars().next()
+            && s.len() == ch.len_utf8()
+        {
+            let code = u32::from(ch);
+            let tbl = &mut self.singles[usize::from(idx)];
+            let slot = single_slot(code, tbl.slots.len() - 1);
+            if tbl.slots[slot].ch == code {
+                tbl.slots[slot].ch = 0;
+                tbl.count = tbl.count.saturating_sub(1);
+            }
+        }
     }
 
     /// Inserts `entry` into `voice`'s shared single-character table, growing up to [`SINGLES_MAX`]
     /// at 50% load factor. Amortized O(1).
     fn singles_insert(&mut self, voice: u16, entry: Single) {
-        let idx = self.singles_slot(voice);
+        if self.bytes() > BUDGET {
+            return;
+        }
+        let Some(idx) = self.singles_slot(voice) else {
+            return;
+        };
         let tbl = &mut self.singles[idx];
         let slot = single_slot(entry.ch, tbl.slots.len() - 1);
         if tbl.slots[slot].ch == 0 {
@@ -495,7 +538,7 @@ impl Units {
     /// Keeps `glyphs`, whose clusters are counted from `start` on, and gives their range and how wide
     /// they are. O(glyphs).
     fn keep(&mut self, glyphs: &[ShapedGlyph], start: u32) -> ([u32; 2], i32) {
-        let (from, mut advance) = (self.glyphs.len() as u32, 0);
+        let (from, mut advance) = (self.glyphs.len() as u32, 0i32);
         grow(&mut self.glyphs, glyphs.len());
         for its in glyphs {
             let offset = [its.x_offset, its.y_offset];
@@ -533,7 +576,7 @@ impl Units {
                     }
                 };
             self.glyphs.push(glyph);
-            advance += its.x_advance;
+            advance = advance.saturating_add(its.x_advance);
         }
         ([from, self.glyphs.len() as u32], advance)
     }
@@ -624,7 +667,7 @@ impl Units {
             });
             self.voices.len() - 1
         });
-        at as u16
+        u16::try_from(at).expect("too many font voices in one layout")
     }
 
     pub fn is_whole(&self, voice: u16) -> bool {
@@ -664,6 +707,7 @@ impl Units {
             .copied()
     }
 
+    /// Inserts an unshaped unit record for `text` in `voice` between `sides`. O(text).
     fn put(&mut self, voice: u16, sides: [u8; 2], text: &str, state: State) -> u32 {
         let (nr, from) = (self.units.len() as u32, self.texts.len() as u32);
         grow(&mut self.texts, text.len());
@@ -711,7 +755,7 @@ impl Units {
         }
     }
 
-    /// What stands behind a part that ends at `at` and whose run ends there or goes on.
+    /// What stands behind a part that ends at `at` and whose run ends there or goes on. O(joining chars).
     pub fn right(&self, voice: u16, text: &str, at: usize, ends: bool) -> u8 {
         match ends {
             false => ON,
@@ -723,6 +767,7 @@ impl Units {
     /// The glyphs of the bytes `range` of `text`, what those that end at `ends` have to do with
     /// each other, and whether a whole run may be sliced safely at safe-to-break boundaries. In the
     /// order of the text, and along the line, their clusters counted from the start.
+    /// O(glyphs + range) plus shaping cost.
     fn shape(
         &mut self,
         asked: &Asked,
@@ -730,8 +775,6 @@ impl Units {
         range: Range<usize>,
         ends: Option<&[u32]>,
     ) -> (Vec<ShapedGlyph>, Option<Vec<crate::shape::Edge>>, bool) {
-        self.lessons[0] += 1;
-        self.lessons[1] += range.len();
         let Voice {
             ref look,
             script,
@@ -810,6 +853,10 @@ impl Units {
         mut ahead: impl FnMut(&Units, usize, u8) -> Option<(Range<usize>, [u8; 2], Option<u32>)>,
     ) -> bool {
         let (text, voice) = (asked.text, asked.voice);
+        if self.bytes() > BUDGET {
+            self.make_whole(voice);
+            return false;
+        }
         let mut parts: Vec<Part> = Vec::new();
         // The unit before the next one, and whether that is new.
         let mut last: Option<(Range<usize>, u32, bool)> =
@@ -1008,8 +1055,12 @@ impl Units {
             }
             for nr in first..last {
                 if nr == first {
-                    let its = &mut self.units[parts[first].unit as usize];
-                    (its.state, its.right) = (State::Open, ON);
+                    let (v_idx, text_range) = {
+                        let its = &mut self.units[parts[first].unit as usize];
+                        (its.state, its.right) = (State::Open, ON);
+                        (its.voice, its.text[0] as usize..its.text[1] as usize)
+                    };
+                    self.evict_single(v_idx, text_range);
                 } else {
                     self.put(
                         voice,
@@ -1139,13 +1190,9 @@ impl Units {
                             class: place.class(),
                         };
                         self.singles_insert(voice, entry);
-                    } else if let Some(idx) = self.voices[usize::from(voice)].singles {
-                        let tbl = &mut self.singles[usize::from(idx)];
-                        let slot = single_slot(code, tbl.slots.len() - 1);
-                        if tbl.slots[slot].ch == code {
-                            tbl.slots[slot].ch = 0;
-                            tbl.count = tbl.count.saturating_sub(1);
-                        }
+                    } else {
+                        let text_range = self.units[unit as usize].text;
+                        self.evict_single(voice, text_range[0] as usize..text_range[1] as usize);
                     }
                 }
             }
@@ -1176,7 +1223,7 @@ impl Units {
         !(within && edges[0].open)
     }
 
-    /// Takes those of `parts` out that the font was asked for in vain.
+    /// Takes those of `parts` out that the font was asked for in vain. O(parts).
     fn forget(&mut self, parts: &[Part]) {
         for part in parts {
             let unit = self.units[part.unit as usize];
@@ -1211,7 +1258,7 @@ impl Units {
         self.clear_singles(voice);
     }
 
-    /// Has a unit hang together with what follows it from now on.
+    /// Has a unit hang together with what follows it from now on. O(SINGLES) if flipping to whole, else O(1).
     pub fn open(&mut self, unit: u32) {
         let its = &mut self.units[unit as usize];
         let v_idx = its.voice;
@@ -1222,27 +1269,14 @@ impl Units {
         voice.open += 1;
         voice.whole |= voice.count >= 32 && 4 * voice.open > voice.count;
         let now_whole = voice.whole;
-        let singles_idx = voice.singles;
         if !was_whole && now_whole {
             self.clear_singles(v_idx);
-        } else if let Some(idx) = singles_idx {
-            let own = &self.texts[text_range];
-            if let Ok(s) = std::str::from_utf8(own)
-                && let Some(ch) = s.chars().next()
-                && s.len() == ch.len_utf8()
-            {
-                let code = u32::from(ch);
-                let tbl = &mut self.singles[usize::from(idx)];
-                let slot = single_slot(code, tbl.slots.len() - 1);
-                if tbl.slots[slot].ch == code {
-                    tbl.slots[slot].ch = 0;
-                    tbl.count = tbl.count.saturating_sub(1);
-                }
-            }
+        } else {
+            self.evict_single(v_idx, text_range);
         }
     }
 
-    /// What of a unit says how near the next one stands, and what of that.
+    /// What of a unit says how near the next one stands, and what of that. O(text bytes of unit).
     fn foot(&self, unit: u32) -> u64 {
         let its = &self.units[unit as usize];
         match its.tail {
@@ -1251,10 +1285,12 @@ impl Units {
         }
     }
 
+    /// Key identifying the leading glyph and codepoint of `unit`. O(1).
     fn head(&self, unit: u32) -> u64 {
         self.mark(&self.units[unit as usize], false)
     }
 
+    /// Packs the first or last glyph and UTF-8 lead bytes of `its` into a hash key. O(text bytes of unit) when `last`.
     fn mark(&self, its: &Unit, last: bool) -> u64 {
         let [glyphs, text] =
             [its.glyphs, its.text].map(|range| range[0] as usize..range[1] as usize);
@@ -1290,7 +1326,7 @@ impl Units {
         }
     }
 
-    /// Whether the end of a run in `voice` may be shaped before something else.
+    /// Whether the end of a run in `voice` may be shaped before something else. O(1).
     pub fn is_bound(&self, voice: u16) -> bool {
         self.voices[usize::from(voice)].bound
     }
@@ -1322,7 +1358,7 @@ impl Units {
         (at, true)
     }
 
-    /// The end of the run that was shaped last as a whole and can be cut safely at `at`.
+    /// The end of the run that was shaped last as a whole and can be cut safely at `at`. O(WHOLES × range).
     pub fn covered(&self, asked: &Asked, at: usize) -> Option<usize> {
         self.wholes.iter().find_map(|&(from, nr)| {
             let its = &self.units[nr as usize];
@@ -1404,6 +1440,21 @@ impl Units {
         let known = self
             .find(asked.voice, sides, text)
             .filter(|&nr| self.units[nr as usize].state == State::Shaped);
+        if known.is_none() && self.bytes() > BUDGET {
+            let start = if begins(asked.text, range.start) {
+                range.start
+            } else {
+                0
+            };
+            let (glyphs, _, _) = self.shape(
+                asked,
+                &asked.text[start..],
+                range.start - start..range.end - start,
+                None,
+            );
+            let (kept, _) = self.keep(&glyphs, 0);
+            return (range.start, kept);
+        }
         let mut sliceable = false;
         let nr = known.unwrap_or_else(|| {
             let nr = self.put(asked.voice, sides, text, State::Shaped);
@@ -1456,4 +1507,34 @@ fn begins(text: &str, at: usize) -> bool {
         .chars()
         .next_back()
         .is_none_or(|its| Place::of(its).class().bidi() == BidiClass::B)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_saturates_extreme_advances() {
+        let mut units = Units::default();
+        let g1 = ShapedGlyph {
+            glyph: 1,
+            cluster: 0,
+            x_advance: i32::MAX,
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+            unsafe_to_break: false,
+        };
+        let g2 = ShapedGlyph {
+            glyph: 2,
+            cluster: 1,
+            x_advance: i32::MAX,
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+            unsafe_to_break: false,
+        };
+        let (_, adv) = units.keep(&[g1, g2], 0);
+        assert_eq!(adv, i32::MAX);
+    }
 }

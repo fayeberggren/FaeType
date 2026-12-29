@@ -36,7 +36,7 @@ pub(super) struct Unmarked;
 pub(super) enum Hard {
     Unmarked,
     /// Units on it hang together that weren't known to: it begins anew.
-    Astray,
+    Astray(u16),
 }
 
 /// A line: its bytes, what it starts from, and how far its content reaches.
@@ -510,7 +510,7 @@ impl Machine {
         Machine::default()
     }
 
-    /// A walk at the start of a line.
+    /// A walk at the start of a line. O(log marks).
     pub(super) fn walk(&self, road: &Road, start: usize, state: Node) -> Walk {
         let leg = road.leg(start);
         Walk {
@@ -522,7 +522,7 @@ impl Machine {
         }
     }
 
-    /// Goes on with the next leg.
+    /// Goes on with the next leg. O(1).
     pub(super) fn hop(&self, road: &Road, walk: &mut Walk) {
         if road.hops(&walk.leg) {
             walk.run = None;
@@ -535,7 +535,7 @@ impl Machine {
 
     /// The line from `start` on, and what the next one of its paragraph starts from. It ends at
     /// the last place where a line may end that fits, or else at the last cluster that
-    /// does, or else at the first cluster.
+    /// does, or else at the first cluster. O(bytes of the line) plus shaping cost.
     pub(super) fn line(
         &mut self,
         road: &Road,
@@ -557,21 +557,27 @@ impl Machine {
     }
 
     /// Has `each` do its work, anew each time that units turn out to hang together which weren't known to.
+    /// After a bounded restart cap, flips offending voices to whole-run shaping so progress is guaranteed.
+    /// O(1) restarts per voice beyond the cap, plus cost of `each`.
     #[inline(always)]
     pub(super) fn steady<T>(
         &mut self,
         mut each: impl FnMut(&mut Machine) -> Result<T, Hard>,
     ) -> Result<T, Unmarked> {
+        const MAX_RESTARTS: u32 = 32;
         self.units.rest();
-        let mut rounds = 0;
+        let mut rounds = 0u32;
         loop {
             match each(self) {
-                Err(Hard::Astray) => {}
+                Err(Hard::Astray(voice)) => {
+                    rounds += 1;
+                    if rounds >= MAX_RESTARTS {
+                        self.units.make_whole(voice);
+                    }
+                }
                 Err(Hard::Unmarked) => return Err(Unmarked),
                 Ok(done) => return Ok(done),
             }
-            rounds += 1;
-            assert!(rounds < 10_000, "a line begins anew without end");
         }
     }
 
@@ -660,6 +666,7 @@ impl Machine {
                 bottom: 0.0,
             }
         };
+        let mut reshapes = 0u32;
         'line: loop {
             let ends = walk.at == text.len();
             if walk.at == walk.leg.until && (!ends || walk.leg.kind != Kind::Text) {
@@ -787,20 +794,22 @@ impl Machine {
                         cur_run.last = Some((walk.at, single.unit));
                         prev_tail = single.voice & units::SINGLE_TAIL != 0;
                         stepped = true;
-                        let adv = i32::from(single.advance) + sum_add;
+                        let adv = i32::from(single.advance).saturating_add(sum_add);
                         if adv < 0 {
                             plain_hang = false;
                         }
-                        walk.x += i64::from(adv) * scale;
+                        walk.x = walk.x.saturating_add(i64::from(adv).saturating_mul(scale));
                         walk.node = after;
                         walk.at = next_at;
                         cur = next;
                     }
                     if stepped {
                         walk.run = Some(cur_run);
-                        if broke {
-                            break 'line;
-                        }
+                    }
+                    if broke {
+                        break 'line;
+                    }
+                    if stepped {
                         continue;
                     }
                 }
@@ -828,26 +837,31 @@ impl Machine {
                     pending.clear();
                 }
                 let [own, next] = piece.sums;
-                if own + next < 0
+                let sum_add = own.saturating_add(next);
+                if sum_add < 0
                     || unit.advance < 0
                     || (unit.content != i32::MIN && unit.content > unit.advance)
                     || unit.flags & UNIT_PLAIN_HANG == 0
                 {
                     plain_hang = false;
                 }
-                let from = walk.x + i64::from(own + next) * scale;
+                let from = walk
+                    .x
+                    .saturating_add(i64::from(sum_add).saturating_mul(scale));
                 if unit.content != i32::MIN {
-                    fit.content = from + i64::from(unit.content) * scale;
+                    fit.content =
+                        from.saturating_add(i64::from(unit.content).saturating_mul(scale));
                 }
-                walk.x = from + i64::from(unit.advance) * scale;
+                walk.x = from.saturating_add(i64::from(unit.advance).saturating_mul(scale));
                 walk.node = piece.after;
                 self.step(&mut walk, &piece);
                 continue;
             }
             // The place of the piece without what the one before it adds, and with it.
             let bare = walk.x;
-            let mut from = bare + i64::from(piece.sums[0] + piece.sums[1]) * scale;
-            if piece.sums[0] + piece.sums[1] < 0
+            let piece_sum = piece.sums[0].saturating_add(piece.sums[1]);
+            let mut from = bare.saturating_add(i64::from(piece_sum).saturating_mul(scale));
+            if piece_sum < 0
                 || piece.advance < 0
                 || !text.as_bytes()[walk.at..piece.end].is_ascii()
                     && text[walk.at..piece.end].chars().any(|c| {
@@ -904,7 +918,7 @@ impl Machine {
                     };
                     let least = match flags & AFTER {
                         _ if first => exact.unwrap(),
-                        0 => from + pen.x * scale,
+                        0 => from.saturating_add(pen.x.saturating_mul(scale)),
                         _ => content,
                     };
                     if let (None, true) = (exact, defer)
@@ -926,7 +940,11 @@ impl Machine {
                         let (end, full) = match exact {
                             Some(end) => {
                                 let full = if plain_hang {
-                                    if first { bare } else { from + pen.x * scale }
+                                    if first {
+                                        bare
+                                    } else {
+                                        from.saturating_add(pen.x.saturating_mul(scale))
+                                    }
                                 } else {
                                     i64::MIN
                                 };
@@ -945,6 +963,7 @@ impl Machine {
                                         piece.unit.is_some(),
                                         at,
                                         white,
+                                        &mut reshapes,
                                     )?,
                                     i64::MIN,
                                 )
@@ -988,7 +1007,7 @@ impl Machine {
                 }
                 if flags & HANGS != 0 {
                     pen.pass(&self.units, &piece, at);
-                    content = from + pen.x * scale;
+                    content = from.saturating_add(pen.x.saturating_mul(scale));
                     (fit.white, fit.base) = (
                         at,
                         walk.run
@@ -1005,13 +1024,15 @@ impl Machine {
                         && text[near.0..at]
                             .chars()
                             .all(|its| is_default_ignorable(its.into()));
-                    let gap = own + if first { near.1 } else { own };
-                    from += gap;
-                    walk.run.iter_mut().for_each(|run| run.x += gap);
+                    let gap = own.saturating_add(if first { near.1 } else { own });
+                    from = from.saturating_add(gap);
+                    walk.run
+                        .iter_mut()
+                        .for_each(|run| run.x = run.x.saturating_add(gap));
                 }
             }
             fit.content = content;
-            walk.x = from + i64::from(piece.advance) * scale;
+            walk.x = from.saturating_add(i64::from(piece.advance).saturating_mul(scale));
             walk.node = self.then.expect("a state");
             self.step(&mut walk, &piece);
             // White space beyond the limit hangs. Other text there ends the walk, and need not be read up
@@ -1037,6 +1058,7 @@ impl Machine {
                     cand.is_unit,
                     cand.at,
                     cand.white,
+                    &mut reshapes,
                 )?;
                 if end <= lim {
                     let most = fit.best.map_or(end, |best| best.end.max(end));
@@ -1106,12 +1128,14 @@ impl Machine {
         let begins = piece.origin.0;
         match white {
             Some((white, _, content)) if safe || white < begins => Some(content),
-            None if safe => Some(from + pen.x * scale),
+            None if safe => Some(from.saturating_add(pen.x.saturating_mul(scale))),
             _ => None,
         }
     }
 
-    /// How far the line reaches if it ends at an unsafe cut `at` by shaping `begins..at`. O(bytes shaped).
+    /// How far the line reaches if it ends at an unsafe cut `at` by shaping `begins..at`.
+    /// Falls back to whole-run shaping once `reshapes` reaches the cap to avoid `learn` thrashing.
+    /// O(bytes shaped).
     #[allow(clippy::too_many_arguments)]
     fn unsafe_reach(
         &mut self,
@@ -1124,18 +1148,23 @@ impl Machine {
         is_unit: bool,
         at: usize,
         white: Option<(usize, i64, i64)>,
+        reshapes: &mut u32,
     ) -> Result<i64, Hard> {
+        const MAX_UNIT_RESHAPES: u32 = 64;
+        *reshapes = reshapes.saturating_add(1);
+        let force_whole = !is_unit || *reshapes >= MAX_UNIT_RESHAPES;
         let scale = road.lay(leg).scale;
-        let (base, glyphs) = self.part(road, leg, run, begins..at, origin_left, !is_unit)?;
+        let (base, glyphs) = self.part(road, leg, run, begins..at, origin_left, force_whole)?;
         let own = self.units.glyphs[glyphs[0] as usize..glyphs[1] as usize].iter();
         // Letter spacing moves the piece on, and what it was cut out of with it.
         let here = || if is_unit { from } else { run.x };
         let (until, start) = white.map_or_else(|| (at, here()), |white| (white.0, white.1));
         let sum: i64 = own
             .take_while(|&&glyph| self.units.glyph_cluster(glyph) < until - base)
-            .map(|&glyph| i64::from(self.units.glyph_advance(glyph)))
-            .sum();
-        Ok(start + sum * scale)
+            .fold(0i64, |acc, &glyph| {
+                acc.saturating_add(i64::from(self.units.glyph_advance(glyph)))
+            });
+        Ok(start.saturating_add(sum.saturating_mul(scale)))
     }
 
     /// Opens the unit before `run`'s current place, or falls back to whole runs for its voice if
@@ -1150,7 +1179,7 @@ impl Machine {
         }
     }
 
-    /// The bytes `range` in `run`'s voice as a run whose line ends there.
+    /// The bytes `range` in `run`'s voice as a run whose line ends there. O(range) plus shaping cost.
     fn part(
         &mut self,
         road: &Road,
@@ -1178,18 +1207,18 @@ impl Machine {
                 .learn(&asked, None, range.clone(), sides, |_, _, _| None)
         {
             self.astray(run);
-            return Err(Hard::Astray);
+            return Err(Hard::Astray(run.voice));
         }
         let Some(nr) = known(&self.units) else {
             self.astray(run);
-            return Err(Hard::Astray);
+            return Err(Hard::Astray(run.voice));
         };
         Ok((range.start, self.units.units[nr as usize].glyphs))
     }
 
     /// What stands at `walk` in its leg, or on its line up to `stop` if that is known and is to be drawn. A
     /// run is begun if one begins there. If `words` are at work, what the rules say of its letters may be known
-    /// all together, and else is in [`Machine::letters`].
+    /// all together, and else is in [`Machine::letters`]. O(bytes of the piece) plus shaping cost.
     #[inline(always)]
     pub(super) fn piece(
         &mut self,
@@ -1508,10 +1537,10 @@ impl Machine {
                 };
                 if !self.units.learn(&asked, before, at..end, sides, ahead) {
                     self.astray(run);
-                    return Err(Hard::Astray);
+                    return Err(Hard::Astray(run.voice));
                 }
                 // If it isn't known now, the one before it goes on with it.
-                found = Some(known(&self.units).ok_or(Hard::Astray)?);
+                found = Some(known(&self.units).ok_or(Hard::Astray(run.voice))?);
             }
             if let Some(Some((nr, sums))) = found {
                 self.then = Some(node);
@@ -1562,7 +1591,7 @@ impl Machine {
             let most = if stop.is_some() {
                 until
             } else {
-                until.min(floor_char_boundary(text, from + size))
+                until.min(ceil_char_boundary(text, from + size))
             };
             // What the line before was cut out of may go on far enough.
             let covered = self.units.covered(&asked, from).filter(|&end| {
@@ -1591,7 +1620,9 @@ impl Machine {
                 .get(whole.next as usize)
                 .filter(|&&glyph| self.units.glyph_cluster(glyph) < at - base)
             {
-                walk.x += i64::from(self.units.glyph_advance(glyph)) * road.lay(&leg).scale;
+                walk.x = walk.x.saturating_add(
+                    i64::from(self.units.glyph_advance(glyph)).saturating_mul(road.lay(&leg).scale),
+                );
                 whole.next += 1;
             }
             run.whole = Some(whole);
@@ -1612,10 +1643,9 @@ impl Machine {
             .iter()
             .take_while(|&&glyph| self.units.glyph_cluster(glyph) < end - whole.base)
             .count();
-        let advance = own[..count]
-            .iter()
-            .map(|&glyph| self.units.glyph_advance(glyph))
-            .sum();
+        let advance = own[..count].iter().fold(0i32, |acc, &glyph| {
+            acc.saturating_add(self.units.glyph_advance(glyph))
+        });
         let glyphs = whole.next as usize..whole.next as usize + count;
         Ok(Piece {
             end,
@@ -1633,7 +1663,7 @@ impl Machine {
     }
 
     /// The unit at `walk` up to `end`, where its line does, out of the one that goes on there, if that is
-    /// safe.
+    /// safe. O(bytes of the unit).
     fn cut(&self, road: &Road, walk: &Walk, voice: u16, left: u8) -> Option<Piece> {
         let (at, end) = (walk.at, self.letters.last()?.at);
         let end = Place::read(road.text.as_bytes(), end)?.1;
@@ -1650,10 +1680,9 @@ impl Machine {
         let safe = own
             .get(count)
             .is_some_and(|&glyph| self.units.glyph_is_safe(glyph, end - at));
-        let advance = own[..count]
-            .iter()
-            .map(|&glyph| self.units.glyph_advance(glyph))
-            .sum();
+        let advance = own[..count].iter().fold(0i32, |acc, &glyph| {
+            acc.saturating_add(self.units.glyph_advance(glyph))
+        });
         let glyphs = glyphs.start..glyphs.start + count;
         (unit.state == State::Shaped && safe).then_some(Piece {
             end,
@@ -1727,6 +1756,7 @@ impl Machine {
         Ok(Some((scale, then, plain_hang)))
     }
 
+    /// Collects breakable [`Atom`]s for paragraph `[start..end]` in one walk. O(bytes of the paragraph).
     fn atoms_of_once(
         &mut self,
         road: &Road,
@@ -1905,10 +1935,10 @@ impl Machine {
                         prev_tail = single.voice & units::SINGLE_TAIL != 0;
                         prev_right_safe = true;
                         stepped = true;
-                        let adv = i64::from(i32::from(single.advance) + sum_add);
-                        cur_x += adv;
+                        let adv = i64::from(i32::from(single.advance).saturating_add(sum_add));
+                        cur_x = cur_x.saturating_add(adv);
                         content_x = cur_x;
-                        walk.x += adv * scale;
+                        walk.x = walk.x.saturating_add(adv.saturating_mul(scale));
                         walk.node = after;
                         walk.at = next_at;
                         cur = next;
@@ -1920,12 +1950,17 @@ impl Machine {
                 }
             }
             let piece = self.piece(road, &mut walk, None, true)?;
-            let sum_add = i64::from(piece.sums[0] + piece.sums[1]);
+            let sum_add = i64::from(piece.sums[0].saturating_add(piece.sums[1]));
             if piece.known {
                 let unit = &self.units.units[piece.unit.expect("a unit") as usize];
                 if piece.breaks_before && walk.at > start {
+                    let left_safe = unit.left == ANY
+                        && prev_right_safe
+                        && walk
+                            .run
+                            .is_none_or(|r| self.units.left(r.voice, text, walk.at) <= START);
                     let (next_kern, unsafe_cut) = match i16::try_from(sum_add) {
-                        Ok(k) if unit.left <= START && prev_right_safe => (k, false),
+                        Ok(k) if left_safe => (k, false),
                         _ => (0, true),
                     };
                     held = None;
@@ -1937,19 +1972,21 @@ impl Machine {
                         return Ok(None);
                     }
                 }
-                let from_x = cur_x + sum_add;
+                let from_x = cur_x.saturating_add(sum_add);
                 if unit.content != i32::MIN {
-                    content_x = from_x + i64::from(unit.content);
+                    content_x = from_x.saturating_add(i64::from(unit.content));
                 }
-                cur_x = from_x + i64::from(unit.advance);
-                walk.x = road.indent(start) + cur_x * scale;
+                cur_x = from_x.saturating_add(i64::from(unit.advance));
+                walk.x = road
+                    .indent(start)
+                    .saturating_add(cur_x.saturating_mul(scale));
                 walk.node = piece.after;
                 prev_right_safe = unit.right == ANY;
                 self.step(&mut walk, &piece);
                 continue;
             }
             let bare_x = cur_x;
-            let from_x = bare_x + sum_add;
+            let from_x = bare_x.saturating_add(sum_add);
             let mut pen = Pen {
                 next: piece.glyphs.start,
                 x: 0,
@@ -2016,8 +2053,15 @@ impl Machine {
                     let first = at == piece.origin.0 && at == walk.at;
                     let hangs = flags & AFTER != 0;
                     let (now_x, end_x, next_kern, unsafe_cut) = if first {
+                        let unit_left_ok = match piece.unit {
+                            Some(u) => self.units.units[u as usize].left == ANY,
+                            None => piece.origin.2 == START,
+                        };
+                        let ctx_ok = walk
+                            .run
+                            .is_none_or(|r| self.units.left(r.voice, text, at) <= START);
                         let (k, unsafe_cut) = match i16::try_from(sum_add) {
-                            Ok(k) if piece.origin.2 <= START && prev_right_safe => (k, false),
+                            Ok(k) if unit_left_ok && prev_right_safe && ctx_ok => (k, false),
                             _ => (0, true),
                         };
                         let end_x = if hangs { content_x } else { bare_x };
@@ -2031,7 +2075,7 @@ impl Machine {
                             .filter(|_| pen.next < piece.glyphs.end);
                         let safe =
                             next.is_some_and(|&g| self.units.glyph_is_safe(g, at - piece.base));
-                        let now = from_x + pen.x;
+                        let now = from_x.saturating_add(pen.x);
                         let end_x = if hangs { content_x } else { now };
                         (now, end_x, 0, !safe)
                     };
@@ -2046,11 +2090,13 @@ impl Machine {
                 }
                 if flags & HANGS != 0 {
                     pen.pass(&self.units, &piece, at);
-                    content_x = from_x + pen.x;
+                    content_x = from_x.saturating_add(pen.x);
                 }
             }
-            cur_x = from_x + i64::from(piece.advance);
-            walk.x = road.indent(start) + cur_x * scale;
+            cur_x = from_x.saturating_add(i64::from(piece.advance));
+            walk.x = road
+                .indent(start)
+                .saturating_add(cur_x.saturating_mul(scale));
             walk.node = self.then.expect("a state");
             prev_right_safe = piece
                 .unit
@@ -2076,8 +2122,10 @@ impl Machine {
             self.units.glyphs[range[0] as usize..range[1] as usize]
                 .iter()
                 .take_while(|&&glyph| self.units.glyph_cluster(glyph) < white)
-                .map(|&glyph| self.units.glyph_advance(glyph))
-                .sum()
+                .fold(0i32, |acc, &glyph| {
+                    acc.saturating_add(self.units.glyph_advance(glyph))
+                })
+                .max(i32::MIN + 1)
         });
         let after_first = self.letters.get(1).map_or(after, |letter| letter.node);
         let own_bytes = self.units.unit_text(nr);
@@ -2124,6 +2172,17 @@ fn floor_char_boundary(s: &str, i: usize) -> usize {
     i
 }
 
+/// Smallest UTF-8 char boundary in `s` at or after `i` (MSRV 1.88 replacement for
+/// `str::ceil_char_boundary`). O(1).
+#[inline(always)]
+fn ceil_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 impl Pen {
     /// Goes past the glyphs of `piece` before the byte `at`. O(1) for each over all of it.
     fn pass(&mut self, units: &Units, piece: &Piece, at: usize) {
@@ -2131,8 +2190,27 @@ impl Pen {
             .get(self.next)
             .filter(|&&glyph| units.glyph_cluster(glyph) < at - piece.base)
         {
-            self.x += i64::from(units.glyph_advance(glyph));
+            self.x = self.x.saturating_add(i64::from(units.glyph_advance(glyph)));
             self.next += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ceil_char_boundary;
+
+    #[test]
+    fn ceil_char_boundary_rounds_up_on_multibyte_utf8() {
+        let s = "aé中😀";
+        assert_eq!(ceil_char_boundary(s, 0), 0);
+        assert_eq!(ceil_char_boundary(s, 1), 1);
+        assert_eq!(ceil_char_boundary(s, 2), 3);
+        assert_eq!(ceil_char_boundary(s, 3), 3);
+        assert_eq!(ceil_char_boundary(s, 4), 6);
+        assert_eq!(ceil_char_boundary(s, 5), 6);
+        assert_eq!(ceil_char_boundary(s, 7), 10);
+        assert_eq!(ceil_char_boundary(s, 10), 10);
+        assert_eq!(ceil_char_boundary(s, 99), 10);
     }
 }

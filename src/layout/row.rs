@@ -76,6 +76,8 @@ pub(super) struct HitRow {
     back: bool,
     /// 0 = mixed/unsorted, 1 = strictly ascending `at`, 2 = strictly descending `at` (pure RTL).
     order: u8,
+    /// Whether cluster right edges (`x + width`) are monotonically non-decreasing.
+    mono: bool,
 }
 
 impl HitRow {
@@ -98,6 +100,9 @@ impl HitRow {
         } else {
             0
         };
+        let mono = cells
+            .windows(2)
+            .all(|w| w[0].x.saturating_add(w[0].width) <= w[1].x.saturating_add(w[1].width));
         HitRow {
             cells,
             bytes: row.bytes,
@@ -106,6 +111,7 @@ impl HitRow {
             width: row.width,
             back: row.back,
             order,
+            mono,
         }
     }
 
@@ -131,6 +137,7 @@ impl HitRow {
         let mut i = 0;
         let mut expected: u32 = 0;
         let mut pen = indent;
+        let mut mono = true;
         while i < glyphs.len() {
             let c = glyphs[i].cluster;
             if c != expected {
@@ -142,20 +149,26 @@ impl HitRow {
                 adv += i64::from(glyphs[i].advance);
                 i += 1;
             }
-            let w = adv * scale;
+            let w = adv.saturating_mul(scale);
+            if w < 0 {
+                mono = false;
+            }
             cells.push(HitCell {
                 x: pen,
                 width: w,
                 at: c,
                 end_back: c + 1,
             });
-            pen += w;
+            pen = pen.saturating_add(w);
             expected = c + 1;
         }
         if expected != until {
             return None;
         }
         if until < bytes {
+            if width < pen {
+                mono = false;
+            }
             cells.push(HitCell {
                 x: width,
                 width: 0,
@@ -171,17 +184,27 @@ impl HitRow {
             width,
             back: false,
             order: 1,
+            mono,
         })
     }
 
-    /// Nearest cluster boundary to `x` in line-relative byte offset. O(log clusters).
+    /// Nearest cluster boundary to `x` in line-relative byte offset. O(log clusters) when right
+    /// edges are monotonic, O(clusters) otherwise.
     #[inline]
     pub(super) fn hit(&self, x: i64) -> u32 {
-        let at = self.cells.partition_point(|cell| cell.x + cell.width <= x);
+        let at = if self.mono {
+            self.cells
+                .partition_point(|cell| cell.x.saturating_add(cell.width) <= x)
+        } else {
+            self.cells
+                .iter()
+                .position(|cell| cell.x.saturating_add(cell.width) > x)
+                .unwrap_or(self.cells.len())
+        };
         let Some(&cell) = self.cells.get(at).or(self.cells.last()) else {
             return 0;
         };
-        let right = (cell.x + cell.width - x).abs() < (x - cell.x).abs();
+        let right = cell.x.saturating_add(cell.width).abs_diff(x) < x.abs_diff(cell.x);
         let at = if right == cell.back() {
             cell.at
         } else {
@@ -557,77 +580,6 @@ impl Row {
             each([left, right], [left, right].map(|at| &self.cells[at]));
             left = right;
         }
-    }
-
-    /// The place between clusters that is nearest to `x`, as a byte of the line. O(log clusters).
-    pub fn hit(&self, x: i64) -> u32 {
-        let at = self.cells.partition_point(|cell| cell.x + cell.width <= x);
-        let Some(cell) = self.cells.get(at).or(self.cells.last()) else {
-            return 0;
-        };
-        let right = (cell.x + cell.width - x).abs() < (x - cell.x).abs();
-        let at = if right == cell.back {
-            cell.at
-        } else {
-            cell.end
-        };
-        at.min(self.until)
-    }
-
-    /// The last cluster in the text that begins at the byte `at` or before it. O(log clusters), or
-    /// O(clusters) in a line with text from right to left.
-    fn holding(&self, at: u32) -> Option<&Cell> {
-        match self.sorted {
-            true => self.cells[..self.cells.partition_point(|cell| cell.at <= at)].last(),
-            false => self
-                .cells
-                .iter()
-                .filter(|cell| cell.at <= at)
-                .max_by_key(|cell| cell.at),
-        }
-    }
-
-    /// The caret at the byte `at` of the line, and the other one where the clusters beside it lie
-    /// apart, each with whether it stands by text from right to left. As [`Row::holding`].
-    pub fn caret(&self, at: u32) -> ((i64, bool), Option<(i64, bool)>) {
-        let at = at.min(self.until);
-        let at = self
-            .holding(at)
-            .filter(|_| at < self.bytes)
-            .map_or(at, |cell| cell.at);
-        let [before, after] = self.carets(at);
-        let (first, other) = if before.1 == self.back || after.1 != self.back {
-            (before, after)
-        } else {
-            (after, before)
-        };
-        (first, (first.0 != other.0).then_some(other))
-    }
-
-    /// Where carets stand at the byte `at` of the line: behind the cluster before it, and before
-    /// the one behind it, each with its direction. As [`Row::holding`].
-    fn carets(&self, at: u32) -> [(i64, bool); 2] {
-        let holding = |at: u32| self.holding(at);
-        let (left, right) = if self.back {
-            (-self.width, -self.indent)
-        } else {
-            (self.indent, self.width)
-        };
-        let (start, end) = if self.back {
-            (right, left)
-        } else {
-            (left, right)
-        };
-        let edge =
-            |cell: &Cell, behind: bool| cell.x + if behind != cell.back { cell.width } else { 0 };
-        [
-            at.checked_sub(1)
-                .and_then(holding)
-                .map_or((start, self.back), |cell| (edge(cell, true), cell.back)),
-            holding(at)
-                .filter(|_| at < self.bytes)
-                .map_or((end, self.back), |cell| (edge(cell, false), cell.back)),
-        ]
     }
 }
 

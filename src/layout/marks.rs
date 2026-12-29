@@ -21,10 +21,6 @@ use crate::unicode::props::{self, BidiClass, GraphemeBreak, LineBreak, Place, Sc
 use crate::unicode::segment::{BREAK, GRAPHEME, flags};
 use crate::unicode::{bidi, complex, has_language};
 
-/// For checks: all runs come out as a whole.
-#[allow(dead_code)]
-pub(super) static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// What stands on a line from a mark on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -232,12 +228,44 @@ impl Prose {
         self.marks[last..]
             .iter_mut()
             .for_each(|mark| mark.at = moved(mark.at as usize) as u32);
-        self.frames.retain(|its| !within.contains(&its.0));
+        self.frames.retain(|its| {
+            !within.contains(&its.0) && !(within.is_empty() && its.0 == within.start)
+        });
         self.frames
             .iter_mut()
             .filter(|its| its.0 >= within.end)
             .for_each(|its| its.0 = moved(its.0));
         self.begin(machine, cache, within.start..moved(within.end), first..last);
+        if self.lays.len() > 256 {
+            self.compact_lays();
+        }
+    }
+
+    /// Drops unreferenced entries from `self.lays` and remaps span, mark, and ellipsis indices.
+    /// O(spans + marks + lays).
+    fn compact_lays(&mut self) {
+        let mut remap = vec![u16::MAX; self.lays.len()];
+        let mut kept = Vec::with_capacity(self.lays.len().min(64));
+        kept.push(std::mem::take(&mut self.lays[0]));
+        remap[0] = 0;
+        let mut keep = |idx: &mut u16| {
+            let old = usize::from(*idx);
+            if remap[old] == u16::MAX {
+                remap[old] = kept.len() as u16;
+                kept.push(std::mem::take(&mut self.lays[old]));
+            }
+            *idx = remap[old];
+        };
+        for span in &mut self.spans {
+            keep(&mut span.2);
+        }
+        for mark in &mut self.marks {
+            keep(&mut mark.lay);
+        }
+        if let Some(rest) = &mut self.rest {
+            keep(&mut rest.lay);
+        }
+        self.lays = kept;
     }
 
     /// Gives the text from the last span up to `end` a style. O(1).
@@ -303,9 +331,7 @@ impl Prose {
             .spans
             .partition_point(|its| its.0 <= range.start && its.0 < self.text.len());
         let mut start = range.start;
-        let mut all = WHOLE.load(std::sync::atomic::Ordering::Relaxed)
-            || self.flow.vertical
-            || self.mixed && self.flow.line_height.is_some();
+        let mut all = self.flow.vertical || self.mixed && self.flow.line_height.is_some();
         for (end, styled, lay) in &self.spans[first..] {
             let end = *end.min(&range.end);
             if start > range.start && start < end && !stands_apart(&self.text, start) {
@@ -470,6 +496,7 @@ impl Prose {
         self.lay_with(machine, face, style, &features, setting, with)
     }
 
+    /// Builds a [`Lay`] for `face` and `style`, returning its index in `self.lays`. O(lays).
     fn lay_with(
         &mut self,
         machine: &mut Machine,
@@ -481,7 +508,7 @@ impl Prose {
     ) -> u16 {
         let size = pixels(style);
         // Rounded down, so that what fits a line exactly still does.
-        let scale = (f64::from(size) / f64::from(face.face().units_per_em()) * UNIT) as i64;
+        let scale = (f64::from(size) / f64::from(face.face().units_per_em().max(1)) * UNIT) as i64;
         let rounded = size.round() as u16;
         let mut lay = Lay {
             look: Some(machine.units.look(face, rounded, &style.language, features)),
@@ -499,12 +526,17 @@ impl Prose {
         self.put(lay)
     }
 
+    /// Interns `lay` in `self.lays` and returns its index. O(lays).
     fn put(&mut self, lay: Lay) -> u16 {
         let at = self
             .lays
             .iter()
             .position(|its| *its == lay)
             .unwrap_or_else(|| {
+                assert!(
+                    self.lays.len() < usize::from(u16::MAX),
+                    "too many distinct text layouts"
+                );
                 self.lays.push(lay);
                 self.lays.len() - 1
             });
@@ -660,7 +692,6 @@ impl Prose {
     /// Makes all marks of the paragraph at `start`, and gives its end. O(characters), and the search for
     /// their faces.
     fn mark_all(&mut self, machine: &mut Machine, cache: &mut ShapeCache, start: usize) -> usize {
-        let whole = WHOLE.load(std::sync::atomic::Ordering::Relaxed);
         let end = bidi::paragraphs(&self.text[start..])
             .next()
             .map_or(start, |its| start + its.end);
@@ -747,7 +778,7 @@ impl Prose {
             let up = item.orientation == Orientation::Upright;
             let set = |lay: &mut Lay| {
                 (lay.back, lay.letters, lay.whole, lay.up, lay.presentation) =
-                    (back, letters, whole, up, item.presentation);
+                    (back, letters, false, up, item.presentation);
                 lay.way =
                     way::MARKED | (u8::from(east) * way::EAST) | (u8::from(spaced) * way::SPACED);
             };

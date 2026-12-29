@@ -3613,3 +3613,567 @@ fn an_indent_lies_as_a_box_before_the_text() {
     }
     assert!(lines > 700, "{lines}");
 }
+
+/// Builds a minimal SFNT font (em = 1000) with custom character->glyph mappings (advance 500 each)
+/// plus optional GSUB and GPOS tables.
+fn synthetic_sfnt(
+    chars: &[(char, u16)],
+    gsub: Option<Vec<u8>>,
+    gpos: Option<Vec<u8>>,
+    kern: Option<Vec<u8>>,
+) -> FaceInstance {
+    use crate::outline::glyf;
+    use crate::tables::tests::{Bytes, sfnt};
+    let count = chars.iter().map(|&(_, g)| g).max().unwrap_or(0) + 1;
+    let mut hmtx = Bytes::default();
+    hmtx.u16(500).i16(0);
+    let mut glyphs = vec![vec![]];
+    let contour = [(0, 0, true), (500, 0, true), (0, 500, true)].to_vec();
+    for _ in 1..count {
+        hmtx.u16(500).i16(0);
+        glyphs.push(glyf::tests::simple_glyph(
+            std::slice::from_ref(&contour),
+            false,
+        ));
+    }
+    let (glyf, loca, _) = glyf::tests::tables(&glyphs);
+    let mut groups: Vec<_> = chars.to_vec();
+    groups.sort_by_key(|&(c, _)| c);
+    let mut cmap = Bytes::default();
+    cmap.u16(0).u16(1).u16(3).u16(10).u32(12);
+    cmap.u16(12)
+        .u16(0)
+        .u32(16 + 12 * groups.len() as u32)
+        .u32(0)
+        .u32(groups.len() as u32);
+    for (c, g) in groups {
+        cmap.u32(u32::from(c)).u32(u32::from(c)).u32(u32::from(g));
+    }
+    let mut head = Bytes::default();
+    head.u32(0x0001_0000).bytes(&[0; 8]).u32(0x5f0f_3cf5);
+    head.u16(0).u16(1000).bytes(&[0; 34]);
+    let mut hhea = Bytes::default();
+    hhea.u32(0x0001_0000).bytes(&[0; 30]).u16(count);
+    let mut maxp = Bytes::default();
+    maxp.u32(0x0000_5000).u16(count);
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"cmap", cmap.0),
+        (b"glyf", glyf),
+        (b"head", head.0),
+        (b"hhea", hhea.0),
+        (b"hmtx", hmtx.0),
+        (b"loca", loca),
+        (b"maxp", maxp.0),
+    ];
+    if let Some(t) = gsub {
+        tables.push((b"GSUB", t));
+    }
+    if let Some(t) = gpos {
+        tables.push((b"GPOS", t));
+    }
+    if let Some(t) = kern {
+        tables.push((b"kern", t));
+    }
+    tables.sort_by_key(|&(tag, _)| tag);
+    let face = crate::face::Face::parse(std::borrow::Cow::Owned(sfnt(0x0001_0000, &tables)), 0)
+        .expect("valid synthetic sfnt");
+    FaceInstance::new(std::sync::Arc::new(face), &[])
+}
+
+/// Wraps OpenType layout lookup subtables in a ScriptList (`DFLT`/`dflt`) + FeatureList (`tag`)
+/// + LookupList header.
+fn ot_table(tag: &[u8; 4], lookups: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    use crate::tables::tests::Bytes;
+    // Header: major(2), minor(2), scriptList(2), featureList(2), lookupList(2) = 10
+    let mut script_list = Bytes::default();
+    script_list.u16(1).bytes(b"DFLT").u16(8);
+    // Script table: defaultLangSys=4, langSysCount=0
+    script_list.u16(4).u16(0);
+    // LangSys: lookupOrder=0, reqFeatureIndex=0xFFFF, featureCount=1, featureIndex=0
+    script_list.u16(0).u16(0xFFFF).u16(1).u16(0);
+
+    let mut feature_list = Bytes::default();
+    feature_list.u16(1).bytes(tag).u16(8);
+    // Feature table: params=0, lookupCount=1, lookupListIndex=0
+    feature_list.u16(0).u16(1).u16(0);
+
+    let mut lookup_list = Bytes::default();
+    let header_len = 2 + 2 * lookups.len();
+    lookup_list.u16(lookups.len() as u16);
+    let mut bodies = Vec::with_capacity(lookups.len());
+    let mut off = header_len;
+    for &(kind, ref subtable) in lookups {
+        lookup_list.u16(off as u16);
+        let mut lk = Bytes::default();
+        // Lookup: type, flag=0, subTableCount=1, offset=8
+        lk.u16(kind).u16(0).u16(1).u16(8);
+        lk.bytes(subtable);
+        off += lk.0.len();
+        bodies.push(lk.0);
+    }
+    for b in bodies {
+        lookup_list.bytes(&b);
+    }
+
+    let script_off = 10usize;
+    let feat_off = script_off + script_list.0.len();
+    let lk_off = feat_off + feature_list.0.len();
+    let mut out = Bytes::default();
+    out.u16(1)
+        .u16(0)
+        .u16(script_off as u16)
+        .u16(feat_off as u16)
+        .u16(lk_off as u16);
+    out.bytes(&script_list.0)
+        .bytes(&feature_list.0)
+        .bytes(&lookup_list.0);
+    out.0
+}
+
+#[test]
+fn singles_table_evicts_entry_when_learn_opens_it() {
+    use crate::tables::tests::Bytes;
+    // Ligature: U+4E00 (1) + U+4E01 (2) -> glyph 3.
+    let mut sub = Bytes::default();
+    // LigatureSubstFormat1: fmt=1, covOff=8, ligSetCount=1, ligSetOff=14
+    sub.u16(1).u16(8).u16(1).u16(14);
+    // CoverageFormat1 at 8 (len 6): fmt=1, count=1, gid=1
+    sub.u16(1).u16(1).u16(1);
+    // LigatureSet at 14 (len 4): count=1, ligOff=4
+    sub.u16(1).u16(4);
+    // Ligature at 18: ligGlyph=3, compCount=2, comp=[2]
+    sub.u16(3).u16(2).u16(2);
+    let gsub = ot_table(b"liga", &[(4, sub.0)]);
+    let face = synthetic_sfnt(
+        &[('\u{4e00}', 1), ('\u{4e01}', 2), ('\u{4e02}', 3)],
+        Some(gsub),
+        None,
+        None,
+    );
+    let mut cache = ShapeCache::new();
+    let s = style(&[&face], 100.0);
+    let flow = wide(f32::INFINITY);
+
+    // Step 1: cache U+4E00 as a standalone single-char unit in SinglesTable.
+    let single = "\u{4e00}";
+    let _ = ParagraphLayout::new(
+        &mut cache,
+        single,
+        &[StyleSpan {
+            range: 0..single.len(),
+            style: s.clone(),
+        }],
+        &flow,
+    );
+
+    // Step 2: lay out U+4E00 U+4E01 so `learn` transitions U+4E00 to State::Open and evicts it.
+    let pair = "\u{4e00}\u{4e01}";
+    let layout = ParagraphLayout::new(
+        &mut cache,
+        pair,
+        &[StyleSpan {
+            range: 0..pair.len(),
+            style: s.clone(),
+        }],
+        &flow,
+    );
+    let ids: Vec<u16> = first(&layout)
+        .runs()
+        .flat_map(|r| r.glyphs())
+        .map(|g| g.id)
+        .collect();
+    assert_eq!(ids, [3]);
+
+    // Step 3: lay out again to confirm no stale SinglesTable entry causes an infinite loop or wrong glyph.
+    let again = ParagraphLayout::new(
+        &mut cache,
+        pair,
+        &[StyleSpan {
+            range: 0..pair.len(),
+            style: s,
+        }],
+        &flow,
+    );
+    let ids2: Vec<u16> = first(&again)
+        .runs()
+        .flat_map(|r| r.glyphs())
+        .map(|g| g.id)
+        .collect();
+    assert_eq!(ids2, [3]);
+}
+
+#[test]
+fn rebreak_after_mid_dependent_unit_matches_fresh_layout() {
+    use crate::tables::tests::Bytes;
+    // ' ' = 1, 'a' = 2, 'b' = 3.
+    // Lookup 0: ChainContextPosFormat3 (backtrack=[' '], input=['b']) -> applies lookup 1 at seq 0.
+    // Lookup 1: SinglePosFormat1 (gid=3, valueFormat=XAdvance(4), xAdvance=+300).
+    let mut single_pos = Bytes::default();
+    single_pos.u16(1).u16(8).u16(4).i16(300);
+    // CoverageFormat1 at 8: gid=3
+    single_pos.u16(1).u16(1).u16(3);
+
+    let mut ctx = Bytes::default();
+    // Format 3: fmt=3, backCount=1, backCov=18, inCount=1, inCov=24, laCount=0, posCount=1, seq=0, lkIdx=1
+    ctx.u16(3)
+        .u16(1)
+        .u16(18)
+        .u16(1)
+        .u16(24)
+        .u16(0)
+        .u16(1)
+        .u16(0)
+        .u16(1);
+    // Backtrack coverage at 18: gid=1 (' ')
+    ctx.u16(1).u16(1).u16(1);
+    // Input coverage at 24: gid=3 ('b')
+    ctx.u16(1).u16(1).u16(3);
+
+    let gpos = ot_table(b"kern", &[(8, ctx.0), (1, single_pos.0)]);
+    let face = synthetic_sfnt(&[(' ', 1), ('a', 2), ('b', 3)], None, Some(gpos), None);
+    let mut cache = ShapeCache::new();
+    let s = style(&[&face], 100.0);
+    let text = "aa bb";
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: s,
+    }];
+
+    // First lay out unwrapped so "bb" is shaped right after ' ' (`edge.back == true`, `left == MID`).
+    let mut rebroken = ParagraphLayout::new(&mut cache, text, &spans, &wide(f32::INFINITY));
+    let unwrapped_w = first(&rebroken).content_width();
+    // At 100px / 1000 upm: 'a'=50, ' '=50, 'b'=50 (+30 after ' ').
+    // Unwrapped = 50+50+50+80+50 = 280.
+    assert_eq!(unwrapped_w, 280.0);
+
+    // Rebreak to 160px so "bb" wraps to line 2 (no longer preceded by ' ' -> 'b' is 50, "bb" is 100).
+    rebroken.rebreak(&mut cache, 160.0, None, Align::Start);
+    let fresh = ParagraphLayout::new(&mut cache, text, &spans, &wide(160.0));
+    assert_eq!(rebroken.line_count(), 2);
+    assert_eq!(rebroken.line_count(), fresh.line_count());
+    for (a, b) in rebroken.lines().zip(fresh.lines()) {
+        assert_eq!(a.range, b.range);
+        assert_eq!(a.content_width(), b.content_width());
+        let ga: Vec<_> = a.runs().flat_map(|r| r.glyphs()).collect();
+        let gb: Vec<_> = b.runs().flat_map(|r| r.glyphs()).collect();
+        assert_eq!(ga, gb);
+    }
+    assert_eq!(lines(&rebroken)[1].content_width(), 100.0);
+}
+
+#[test]
+fn rtl_cross_unit_kerning_matches_whole_run_shaping() {
+    use crate::tables::kern::tests::{pairs, table};
+    // Cross-unit RTL kerning: unit 1 is "\u{10900} ", unit 2 is "\u{10901}".
+    // Kern pair (' ', '\u{10901}', 120) sits right across the unit boundary.
+    let mut rows = vec![(1u16, 3u16, 120i16), (2u16, 1u16, 80i16)];
+    rows.sort();
+    let kern = table(false, &[(1, 0, pairs(&rows))]);
+    let face = synthetic_sfnt(
+        &[(' ', 1), ('\u{10900}', 2), ('\u{10901}', 3)],
+        None,
+        None,
+        Some(kern),
+    );
+    let mut cache = ShapeCache::new();
+    let text = "\u{10900} \u{10901}";
+    let size = 100.0;
+    let flow = ParagraphStyle {
+        direction: Some(Direction::RightToLeft),
+        max_width: f32::INFINITY,
+        ..ParagraphStyle::default()
+    };
+    let layout = ParagraphLayout::new(
+        &mut cache,
+        text,
+        &[StyleSpan {
+            range: 0..text.len(),
+            style: style(&[&face], size),
+        }],
+        &flow,
+    );
+    let line = first(&layout);
+    let laid: Vec<_> = line.runs().flat_map(|r| r.glyphs()).collect();
+
+    // Whole-run reference shaping.
+    let shaped = cache.shape(
+        &face,
+        &crate::shape::Run {
+            text,
+            range: 0..text.len(),
+            script: Script::Phoenician,
+            language: "",
+            direction: Direction::RightToLeft,
+            size: size.round() as u16,
+        },
+        &[],
+    );
+    let scale = size / f32::from(shaped.units_per_em);
+    let mut pen = 0.0f32;
+    let expected: Vec<_> = shaped
+        .glyphs
+        .iter()
+        .map(|g| {
+            let x = pen + g.x_offset as f32 * scale;
+            pen += g.x_advance as f32 * scale;
+            (g.glyph, g.cluster as usize, x, g.x_advance as f32 * scale)
+        })
+        .collect();
+    let actual: Vec<_> = laid
+        .iter()
+        .map(|g| (g.id, g.cluster, g.x, g.advance))
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    for (a, e) in actual.iter().zip(expected.iter()) {
+        assert_eq!((a.0, a.1), (e.0, e.1));
+        assert!((a.2 - e.2).abs() < 1e-3, "x mismatch: {a:?} vs {e:?}");
+        assert!((a.3 - e.3).abs() < 1e-3, "adv mismatch: {a:?} vs {e:?}");
+    }
+    // Also confirm `Drawn::left()` / cluster edges agree via `line.clusters()`.
+    let clusters: Vec<_> = line.clusters().collect();
+    assert_eq!(clusters.len(), 3);
+    assert!(
+        clusters
+            .windows(2)
+            .all(|w| (w[0].right - w[1].left).abs() < 1e-3)
+    );
+}
+
+#[test]
+fn singles_fast_path_breaks_when_first_char_triggers_break() {
+    let face = synthetic_sfnt(&[('a', 1), ('\u{4e00}', 2)], None, None, None);
+    let mut cache = ShapeCache::new();
+    let s = style(&[&face], 100.0);
+    // Warm SinglesTable with U+4E00 (adv = 50px at 100px / 1000 upm).
+    let warm = "\u{4e00}";
+    let _ = ParagraphLayout::new(
+        &mut cache,
+        warm,
+        &[StyleSpan {
+            range: 0..warm.len(),
+            style: s.clone(),
+        }],
+        &wide(f32::INFINITY),
+    );
+    // Width 60px fits 'a' (50px) but not 'a' + U+4E00 (100px).
+    // Walking "a\u{4e00}\u{4e00}" enters the singles fast path at U+4E00 where break fires on the very first char.
+    let text = "a\u{4e00}\u{4e00}";
+    let layout = ParagraphLayout::new(
+        &mut cache,
+        text,
+        &[StyleSpan {
+            range: 0..text.len(),
+            style: s,
+        }],
+        &wide(60.0),
+    );
+    assert_eq!(texts(&layout, text), ["a", "\u{4e00}", "\u{4e00}"]);
+}
+
+#[test]
+fn hit_test_handles_infinities_and_negative_cluster_widths() {
+    // Fast ASCII HitRow.
+    let ascii = mono("hello world", f32::INFINITY);
+    assert_eq!(ascii.hit_test(f32::NEG_INFINITY, 0.0).offset, 0);
+    assert_eq!(ascii.hit_test(-1e20, 0.0).offset, 0);
+    assert_eq!(ascii.hit_test(f32::INFINITY, 0.0).offset, 11);
+    assert_eq!(ascii.hit_test(1e20, 0.0).offset, 11);
+
+    // Full Row -> HitRow (RTL).
+    let rtl = directed("\u{5d0}\u{5d1}\u{5d2}", f32::INFINITY, None);
+    let _ = rtl.hit_test(f32::NEG_INFINITY, 0.0);
+    let _ = rtl.hit_test(f32::INFINITY, 0.0);
+    let _ = rtl.hit_test(-1e20, 0.0);
+    let _ = rtl.hit_test(1e20, 0.0);
+
+    // Negative letter spacing producing negative cluster widths (non-monotonic right edges).
+    let neg = apart("abcd", &[(4, -2.0)], f32::INFINITY);
+    for x in [
+        f32::NEG_INFINITY,
+        -1e20,
+        -10.0 * ADVANCE,
+        -ADVANCE,
+        0.0,
+        ADVANCE,
+        10.0 * ADVANCE,
+        1e20,
+        f32::INFINITY,
+    ] {
+        let hit = neg.hit_test(x, 0.0);
+        assert!(hit.offset <= 4);
+    }
+}
+
+#[test]
+#[should_panic(expected = "style spans must cover the text")]
+fn new_with_empty_spans_on_non_empty_text_panics() {
+    let _ = ParagraphLayout::new(&mut ShapeCache::new(), "abc", &[], &wide(f32::INFINITY));
+}
+
+#[test]
+#[should_panic(expected = "style spans must partition the text in order")]
+fn new_with_non_contiguous_spans_panics() {
+    let [mono, ..] = faces();
+    let s = style(&[&mono], MONO);
+    let spans = [
+        StyleSpan {
+            range: 0..1,
+            style: s.clone(),
+        },
+        StyleSpan {
+            range: 2..3,
+            style: s,
+        },
+    ];
+    let _ = ParagraphLayout::new(&mut ShapeCache::new(), "abc", &spans, &wide(f32::INFINITY));
+}
+
+#[test]
+#[should_panic(expected = "style spans must cover the text")]
+fn new_with_out_of_bounds_span_panics() {
+    let [mono, ..] = faces();
+    let spans = [StyleSpan {
+        range: 0..2,
+        style: style(&[&mono], MONO),
+    }];
+    let _ = ParagraphLayout::new(&mut ShapeCache::new(), "abc", &spans, &wide(f32::INFINITY));
+}
+
+#[test]
+#[should_panic(expected = "a style span must end on a character boundary")]
+fn new_with_non_char_boundary_span_panics() {
+    let [mono, ..] = faces();
+    let spans = [StyleSpan {
+        range: 0..1,
+        style: style(&[&mono], MONO),
+    }];
+    let _ = ParagraphLayout::new(&mut ShapeCache::new(), "é", &spans, &wide(f32::INFINITY));
+}
+
+#[test]
+#[should_panic(expected = "an edit's range must lie on character boundaries")]
+fn edit_with_non_char_boundary_range_panics() {
+    let mut layout = mono("é", f32::INFINITY);
+    layout.edit(&mut ShapeCache::new(), 0..1, "", &[]);
+}
+
+#[test]
+fn units_bytes_counts_metadata_and_prose_compacts_lays() {
+    let mut u = super::units::Units::default();
+    let empty_bytes = u.bytes();
+    let [mono, ..] = faces();
+    let _ = u.look(&mono, 100, "en", &[]);
+    assert!(u.bytes() > empty_bytes);
+
+    let mut cache = ShapeCache::new();
+    let mut text = "a".to_string();
+    let mut layout = ParagraphLayout::new(
+        &mut cache,
+        &text,
+        &[StyleSpan {
+            range: 0..1,
+            style: style(&[&mono], 10.0),
+        }],
+        &wide(f32::INFINITY),
+    );
+    for i in 1..=270u16 {
+        let size = 10.0 + f32::from(i);
+        let next = "a".to_string();
+        layout.edit(
+            &mut cache,
+            0..text.len(),
+            &next,
+            &[StyleSpan {
+                range: 0..next.len(),
+                style: style(&[&mono], size),
+            }],
+        );
+        text = next;
+    }
+    assert!(
+        layout.lays_len() <= 256,
+        "lays grew to {}",
+        layout.lays_len()
+    );
+}
+
+#[test]
+fn steady_flips_offending_voice_to_whole_after_restart_cap() {
+    let [mono, ..] = faces();
+    let mut machine = super::walk::Machine::new();
+    let look = machine.units.look(&mono, 100, "en", &[]);
+    let lay = super::marks::Lay {
+        instance: Some(mono),
+        look: Some(look),
+        ..super::marks::Lay::default()
+    };
+    let voice = machine.units.voice(&lay, Script::Latin);
+    let mut rounds = 0u32;
+    let res = machine.steady(|m| {
+        if m.units.is_whole(voice) {
+            return Ok(());
+        }
+        rounds += 1;
+        Err(super::walk::Hard::Astray(voice))
+    });
+    assert!(res.is_ok());
+    assert!(machine.units.is_whole(voice));
+    assert_eq!(rounds, 32);
+}
+
+#[test]
+fn empty_within_edit_drops_stale_frame_at_zero() {
+    let [mono, ..] = faces();
+    let flow = ParagraphStyle {
+        line_height: Some(32.0),
+        max_width: f32::INFINITY,
+        ..ParagraphStyle::default()
+    };
+    let mut cache = ShapeCache::new();
+    let mut layout = ParagraphLayout::new(&mut cache, "", &[], &flow);
+    let inserted = "hello";
+    layout.edit(
+        &mut cache,
+        0..0,
+        inserted,
+        &[StyleSpan {
+            range: 0..inserted.len(),
+            style: style(&[&mono], MONO),
+        }],
+    );
+    assert!(!layout.frame_offsets().contains(&inserted.len()));
+    let fresh = ParagraphLayout::new(
+        &mut cache,
+        inserted,
+        &[StyleSpan {
+            range: 0..inserted.len(),
+            style: style(&[&mono], MONO),
+        }],
+        &flow,
+    );
+    assert_eq!(layout.height(), fresh.height());
+    assert_eq!(
+        first(&layout).content_width(),
+        first(&fresh).content_width()
+    );
+}
+
+#[test]
+fn build_rebreak_cache_computes_line_height_after_marking() {
+    let [mono, _, neue, _] = faces();
+    let text = "abc \u{5d0}\u{5d1} def";
+    let mut cache = ShapeCache::new();
+    let flow = ParagraphStyle {
+        max_width: f32::INFINITY,
+        ..ParagraphStyle::default()
+    };
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&mono, &neue], MONO),
+    }];
+    let mut rebroken = ParagraphLayout::new(&mut cache, text, &spans, &flow);
+    rebroken.rebreak(&mut cache, 2.0 * ADVANCE, None, Align::Start);
+    let fresh = ParagraphLayout::new(&mut cache, text, &spans, &wide(2.0 * ADVANCE));
+    assert_eq!(rebroken.height(), fresh.height());
+    assert_eq!(rebroken.line_count(), fresh.line_count());
+}

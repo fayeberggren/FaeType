@@ -2,10 +2,9 @@
 //! division helpers shared across paragraph marking and line placement.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use crate::face::FaceInstance;
-use crate::shape::{Direction, Run, ShapeCache, ShapedRun, is_default_ignorable};
+use crate::shape::{Direction, Run, ShapeCache, is_default_ignorable};
 use crate::tables::base::{Baseline, Baselines};
 use crate::unicode::bidi;
 use crate::unicode::props::{
@@ -275,8 +274,6 @@ pub(super) fn pixels(style: &Style) -> f32 {
 
 /// A text shaped apart from any paragraph.
 pub(super) struct Alone {
-    #[allow(dead_code)]
-    pub run: Arc<ShapedRun>,
     /// Its advance in pixels, on the grid ([`on_grid`]).
     pub advance: f32,
 }
@@ -304,7 +301,6 @@ pub(super) fn shape_alone(
     let scale = size / f32::from(run.units_per_em.max(1));
     let advance: f32 = run.glyphs.iter().map(|g| g.x_advance as f32).sum();
     Alone {
-        run,
         advance: on_grid(advance * scale),
     }
 }

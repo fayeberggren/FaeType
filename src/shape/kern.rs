@@ -192,7 +192,7 @@ fn kern_along(job: &mut Job, line: &Line, subtable: &Subtable, firsts: &[u16]) {
                 };
                 if let Some(last) = last.replace(place).filter(may) {
                     if is_stepped_over(&job.row[last]) {
-                        job.row.bind_unit(last, place.min(job.row.len() - 1));
+                        job.row.bind_unit(last, place);
                     } else {
                         job.row.pair_unit(last, place, [0; 2]);
                     }

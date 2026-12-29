@@ -63,7 +63,7 @@ pub(super) struct Set {
 
 impl Machine {
     /// Puts the glyphs of `line` behind `out`. If `plainly`, runs from left to right in one style have no
-    /// parts.
+    /// parts. O(bytes of the line).
     pub(super) fn put(
         &mut self,
         road: &Road,
@@ -206,6 +206,9 @@ impl Machine {
                                     out.get_disjoint_mut([from_idx.wrapping_sub(1), from_idx])
                             {
                                 last.advance += own;
+                                if back {
+                                    last.off += own;
+                                }
                                 first.advance += next_s;
                                 first.off += if back { 0 } else { next_s };
                             }
@@ -263,6 +266,9 @@ impl Machine {
                             out.get_disjoint_mut([from.wrapping_sub(1), from])
                     {
                         last.advance += own;
+                        if lay.back {
+                            last.off += own;
+                        }
                         first.advance += next;
                         // As much of it is within its cluster.
                         first.off += if lay.back { 0 } else { next };

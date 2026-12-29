@@ -60,7 +60,7 @@ struct Seen {
 }
 
 impl Notes {
-    /// For a run whose units end at the bytes `ends`, the last one with the run.
+    /// For a run whose units end at the bytes `ends`, the last one with the run. O(bytes + units).
     pub fn new(ends: &[u32]) -> Notes {
         let mut notes = Notes {
             units: Vec::with_capacity(ends.last().map_or(0, |&end| end as usize)),
@@ -77,12 +77,12 @@ impl Notes {
         notes
     }
 
-    /// The unit of a `cluster`, or the number behind the last one's.
+    /// The unit of a `cluster`, or the number behind the last one's. O(1).
     pub fn unit(&self, cluster: Option<u32>) -> u32 {
         cluster.map_or(self.edges.len() as u32 + 1, |at| self.units[at as usize])
     }
 
-    /// Begins a try at a glyph of `cluster`.
+    /// Begins a try at a glyph of `cluster`. O(1).
     pub fn begin(&mut self, cluster: u32) {
         let own = self.unit(Some(cluster));
         (self.own, self.settled) = (own, false);
@@ -161,16 +161,16 @@ impl Notes {
     }
 
     /// `sum` is added to the last glyph of `unit`, and `next` to the first one of the next unit, which
-    /// decides that with the `tail` of the unit.
+    /// decides that with the `tail` of the unit. O(1).
     pub fn pair(&mut self, unit: u32, tail: Tail, [sum, next]: [i32; 2]) {
         self.settled = true;
         let edge = &mut self.edges[unit as usize - 1];
         edge.tail = edge.tail.max(tail);
-        edge.sum += sum;
-        edge.next += next;
+        edge.sum = edge.sum.wrapping_add(sum);
+        edge.next = edge.next.wrapping_add(next);
     }
 
-    /// All from the cluster `first`, counted from 1, up to `unit` hangs together.
+    /// All from the cluster `first`, counted from 1, up to `unit` hangs together. O(units joined).
     pub fn join(&mut self, first: u32, unit: u32) {
         let first = first
             .checked_sub(1)
@@ -178,9 +178,24 @@ impl Notes {
         self.join_units(first, unit);
     }
 
+    /// Marks edges between `first` and `last` open. O(last - first).
     fn join_units(&mut self, first: u32, last: u32) {
         for edge in &mut self.edges[first as usize - 1..last as usize - 1] {
             edge.open = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_wraps_on_extreme_adjustments() {
+        let mut notes = Notes::new(&[1, 2]);
+        notes.pair(1, Tail::Cluster, [i32::MAX, i32::MIN]);
+        notes.pair(1, Tail::Cluster, [10, -10]);
+        assert_eq!(notes.edges[0].sum, i32::MAX.wrapping_add(10));
+        assert_eq!(notes.edges[0].next, i32::MIN.wrapping_add(-10));
     }
 }

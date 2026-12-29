@@ -99,6 +99,8 @@ pub struct ParagraphLayout {
     align: Align,
     /// Not negative, or infinite.
     max_width: f32,
+    /// Cached widest line content width for `O(1)` [`Self::width`] when `max_width` is infinite.
+    content_width: f32,
     /// Shared per-face unit cache used to break and draw lines on demand.
     machine: Arc<Mutex<Machine>>,
     /// Lazily built compact atom table for fast repeated [`ParagraphLayout::rebreak`].
@@ -117,6 +119,7 @@ impl Clone for ParagraphLayout {
             mode: self.mode,
             align: self.align,
             max_width: self.max_width,
+            content_width: self.content_width,
             machine: Arc::clone(&self.machine),
             rebreak_cache: self.rebreak_cache.clone(),
             hit_cache: OnceLock::new(),
@@ -239,7 +242,7 @@ pub struct PlacedBox<'a> {
 }
 
 /// Returns the shared layout machine of the first face in `spans` (reusing any resolved first
-/// `Styled` for `Faces::Families`), or a fresh machine if faceless.
+/// `Styled` for `Faces::Families`), or a fresh machine if faceless. O(spans).
 fn machine_for(spans: &[StyleSpan]) -> (Option<Arc<Styled>>, Arc<Mutex<Machine>>) {
     for (idx, span) in spans.iter().enumerate() {
         match &span.style.faces {
@@ -261,6 +264,24 @@ fn machine_for(spans: &[StyleSpan]) -> (Option<Arc<Styled>>, Arc<Mutex<Machine>>
     (None, Arc::new(Mutex::new(Machine::new())))
 }
 
+/// Checks that `spans` partition `text` in order on character boundaries.
+/// Empty `Faces::Chain` is permitted for faceless inline-box spans. O(spans).
+fn check_spans(text: &str, spans: &[StyleSpan]) {
+    let mut at = 0;
+    for span in spans {
+        assert!(
+            span.range.start == at && span.range.start <= span.range.end,
+            "style spans must partition the text in order"
+        );
+        assert!(
+            text.is_char_boundary(span.range.end),
+            "a style span must end on a character boundary"
+        );
+        at = span.range.end;
+    }
+    assert!(at == text.len(), "style spans must cover the text");
+}
+
 impl ParagraphLayout {
     /// Lays out `text` in `spans` according to `style`. O(bytes), and shaping cost for new units.
     pub fn new(
@@ -269,6 +290,11 @@ impl ParagraphLayout {
         spans: &[StyleSpan],
         style: &ParagraphStyle,
     ) -> ParagraphLayout {
+        assert!(
+            text.len() < i32::MAX as usize,
+            "layout text length must be less than i32::MAX"
+        );
+        check_spans(text, spans);
         let (first_styled, machine) = machine_for(spans);
         let flow = Flow {
             level: style
@@ -285,6 +311,7 @@ impl ParagraphLayout {
             mode: style.writing_mode,
             align: style.align,
             max_width: 0.0,
+            content_width: 0.0,
             machine,
             rebreak_cache: None,
             hit_cache: OnceLock::new(),
@@ -320,7 +347,9 @@ impl ParagraphLayout {
     ) -> Range<f32> {
         let machine = Arc::clone(&self.machine);
         let mut m = machine.lock().unwrap_or_else(|e| e.into_inner());
-        self.edit_with(&mut m, cache, range, text, spans)
+        let damaged = self.edit_with(&mut m, cache, range, text, spans);
+        m.units.rest();
+        damaged
     }
 
     fn edit_with(
@@ -344,6 +373,18 @@ impl ParagraphLayout {
             range.start <= range.end && range.end <= len,
             "an edit's range must lie in the text"
         );
+        assert!(
+            self.prose.text.is_char_boundary(range.start)
+                && self.prose.text.is_char_boundary(range.end),
+            "an edit's range must lie on character boundaries"
+        );
+        assert!(
+            (len - range.len())
+                .checked_add(text.len())
+                .is_some_and(|total| total < i32::MAX as usize),
+            "layout text length must be less than i32::MAX"
+        );
+        check_spans(text, spans);
         // The lines of the paragraphs from the one of the character before it to that of the one behind it.
         let before = self.prose.text[..range.start]
             .char_indices()
@@ -415,6 +456,7 @@ impl ParagraphLayout {
         } else {
             self.lines.splice(first..last, fresh);
         }
+        self.update_content_width();
         if self.width() != width {
             return 0.0..self.height();
         }
@@ -489,21 +531,6 @@ impl ParagraphLayout {
         let mut paras = Vec::with_capacity(ranges.len());
         let mut any_fast = false;
         for (start, end) in ranges {
-            let line_height = if start < end {
-                let dummy = Break {
-                    width: 0,
-                    hang: i64::MIN,
-                    start: start as u32,
-                    end: end as u32,
-                    para_start: start as u32,
-                    state: Node::first(&self.prose.text[start..]),
-                    then: Then::Nothing,
-                    bottom: 0.0,
-                };
-                f64::from(height(self.prose.metrics(&dummy)))
-            } else {
-                0.0
-            };
             let built = loop {
                 let before = atoms.len();
                 let road = self.prose.road();
@@ -522,6 +549,21 @@ impl ParagraphLayout {
                         self.prose.mark(machine, cache, start);
                     }
                 }
+            };
+            let line_height = if start < end {
+                let dummy = Break {
+                    width: 0,
+                    hang: i64::MIN,
+                    start: start as u32,
+                    end: end as u32,
+                    para_start: start as u32,
+                    state: Node::first(&self.prose.text[start..]),
+                    then: Then::Nothing,
+                    bottom: 0.0,
+                };
+                f64::from(height(self.prose.metrics(&dummy)))
+            } else {
+                0.0
             };
             match built {
                 Some((range, scale, then, indent, plain_hang)) => paras.push(ParaAtoms {
@@ -574,6 +616,7 @@ impl ParagraphLayout {
                 .get_or_insert_with(|| machine_arc.lock().unwrap_or_else(|e| e.into_inner()));
             self.paragraph(m, cache, para.start as usize);
         }
+        self.update_content_width();
     }
 
     /// Re-breaks one eligible paragraph from its [`Atom`] slice. Returns `false` if a single atom
@@ -678,6 +721,15 @@ impl ParagraphLayout {
         true
     }
 
+    /// Recomputes cached widest line width across all lines. O(lines).
+    fn update_content_width(&mut self) {
+        self.content_width = self
+            .lines
+            .iter()
+            .map(|line| needed(line.width))
+            .fold(0.0, f32::max);
+    }
+
     /// Breaks the whole text into lines. O(bytes).
     fn again(&mut self, machine: &mut Machine, cache: &mut ShapeCache) {
         self.lines.clear();
@@ -685,6 +737,8 @@ impl ParagraphLayout {
         while let Some(at) = start {
             start = self.paragraph(machine, cache, at);
         }
+        self.update_content_width();
+        machine.units.rest();
     }
 
     /// Lays out the paragraph at `start` into `self.lines`, and gives where the next one begins. O(its bytes).
@@ -778,26 +832,24 @@ impl ParagraphLayout {
         self.bottom() as f32
     }
 
-    /// The width that lines are aligned in. O(1), or O(lines) where it is the widest one's.
+    /// The width that lines are aligned in. O(1).
     pub fn width(&self) -> f32 {
         match self.max_width.is_finite() {
             true => self.max_width,
-            false => self
-                .lines
-                .iter()
-                .map(|line| needed(line.width))
-                .fold(0.0, f32::max),
+            false => self.content_width,
         }
     }
 
     /// All lines of the layout, in visual top-to-bottom order. O(1) to start; O(bytes) per line.
     pub fn lines(&self) -> impl Iterator<Item = Line<'_>> {
-        (0..self.lines.len()).map(|nr| self.line_at_index(nr))
+        let width = self.width();
+        (0..self.lines.len()).map(move |nr| self.line_at_index(nr, width))
     }
 
     /// The lines from the one at the height `y` on. O(log lines), and O(bytes) for each.
     pub fn lines_from(&self, y: f32) -> impl Iterator<Item = Line<'_>> {
-        (self.line_at(y)..self.lines.len()).map(|nr| self.line_at_index(nr))
+        let width = self.width();
+        (self.line_at(y)..self.lines.len()).map(move |nr| self.line_at_index(nr, width))
     }
 
     /// The line at the height `y`, or the nearest one, which for no number is the last. O(log lines).
@@ -826,7 +878,7 @@ impl ParagraphLayout {
 
     /// The line `nr`. Plain lines with known hang defer glyph construction until [`Line::runs`]
     /// or another glyph-reading method is called. O(1) when deferred, else O(bytes).
-    fn line_at_index(&self, nr: usize) -> Line<'_> {
+    fn line_at_index(&self, nr: usize, layout_width: f32) -> Line<'_> {
         let (line, prose) = (&self.lines[nr], &self.prose);
         let fill = self.fill(nr);
         let road = prose.road();
@@ -876,7 +928,7 @@ impl ParagraphLayout {
         };
         let px = |its: i64| (its as f64 / UNIT) as f32;
         let (indent, width, hang) = (px(indent_u), px(width_u - indent_u), px(hang_u));
-        let x = aligned(self.align, back, self.width() - indent, width - hang, hang)
+        let x = aligned(self.align, back, layout_width - indent, width - hang, hang)
             + if back { 0.0 } else { indent };
         let edge = if back {
             f64::from(x) + (width_u as f64) / UNIT
@@ -1148,6 +1200,16 @@ impl ParagraphLayout {
         } else {
             [y, self.height() - x]
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lays_len(&self) -> usize {
+        self.prose.lays.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn frame_offsets(&self) -> Vec<usize> {
+        self.prose.frames.iter().map(|&(at, _)| at).collect()
     }
 }
 
@@ -1452,7 +1514,8 @@ impl<'a> Line<'a> {
     }
 
     /// Where the separators begin that end it.
-    pub fn content_end(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn content_end(&self) -> usize {
         let until = match self.body() {
             LineBody::Fast(fast) => fast.until,
             LineBody::Full(row) => row.until,
@@ -1560,39 +1623,6 @@ impl<'a> Line<'a> {
                 style,
             })
         })
-    }
-
-    /// The place between its clusters that is nearest to `x`. O(log clusters).
-    pub fn hit(&self, x: f32) -> Cursor {
-        let row = self.row();
-        let offset = self.range.start + row.hit(units(f64::from(x) - self.edge)) as usize;
-        let up = offset == self.range.end && !self.hard_break;
-        Cursor {
-            offset,
-            affinity: if up {
-                Affinity::Upstream
-            } else {
-                Affinity::Downstream
-            },
-        }
-    }
-
-    /// The carets at the byte `at` of the text. O(clusters).
-    pub fn caret(&self, at: usize) -> Caret {
-        let row = self.row();
-        let rect = |(x, rtl): (i64, bool)| CaretRect {
-            x: (self.edge + x as f64 / UNIT) as f32,
-            top: self.baseline - self.ascent,
-            height: self.ascent + self.descent,
-            rtl,
-        };
-        let (first, other) = row.caret((at - self.range.start) as u32);
-        Caret {
-            primary: rect(first),
-            secondary: other
-                .map(rect)
-                .filter(|other| (other.x - rect(first).x).abs() > 1e-3),
-        }
     }
 }
 
