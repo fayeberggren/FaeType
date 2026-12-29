@@ -2959,3 +2959,248 @@ fn a_filtered_page_larger_than_its_picture_draws() {
         .is_ok()
     );
 }
+
+#[test]
+fn hostile_tile_windows_and_filter_streams_do_not_overflow_or_corrupt() {
+    // 1. A linear gradient whose transformed slope underflows to [0, 0] repeats along
+    // both axes; encoding a horizontal run of its tiles must not copy unrelated pixels
+    // from the row above into later tiles of the run.
+    let line = ColorLine {
+        stops: vec![
+            Stop {
+                offset: 0.0,
+                color: [0.0, 0.0, 1.0, 1.0],
+            },
+            Stop {
+                offset: 1.0,
+                color: [0.0, 1.0, 0.0, 1.0],
+            },
+        ],
+        extend: Extend::Pad,
+        interpolation: Interpolation::SrgbStraight,
+    };
+    let flat_grad = Paint::Linear(Linear::two_point(
+        [0.0, 0.0],
+        [1.0, 1.0],
+        line,
+        [1e200, 0.0, 0.0, 1e200, 0.0, 0.0],
+    ));
+    let ops = [
+        Op::Fill {
+            shape: Some(rectangle(0.0, 0.0, 16.0, 16.0)),
+            paint: flat_grad.clone(),
+        },
+        Op::Fill {
+            shape: Some(rectangle(16.0, 0.0, 32.0, 8.0)),
+            paint: Paint::Solid([1.0, 0.0, 0.0, 1.0]),
+        },
+        Op::Fill {
+            shape: Some(rectangle(16.0, 8.0, 32.0, 16.0)),
+            paint: flat_grad,
+        },
+    ];
+    let pic = run(&ops, 32, 16, Space::Srgb);
+    // Bottom-right tile [1, 1] must hold the gradient's colour, not red from [1, 0].
+    let bottom_left = &pic.pixels[8 * 32 * 4..8 * 32 * 4 + 4];
+    let bottom_right = &pic.pixels[(8 * 32 + 16) * 4..(8 * 32 + 16) * 4 + 4];
+    assert_eq!(bottom_right, bottom_left);
+
+    // 2. Out-of-bounds Drawing::parts placement must clip safely instead of panicking,
+    // and an oversized part must return Error::Size.
+    let shifted = Arc::new(Image::drawn(
+        8,
+        8,
+        vec![Drawing {
+            ops: vec![fill(Paint::Solid([0.2, 0.4, 0.6, 1.0]))],
+            parts: vec![(area(8, 8), [6, 6]), (area(8, 8), [100, 100])],
+        }],
+    ));
+    let _ = run(
+        &[fill(Paint::Image(ImagePaint {
+            image: shifted,
+            transform: IDENTITY,
+            extend: Extend::Pad,
+        }))],
+        8,
+        8,
+        Space::Srgb,
+    );
+    let oversized = Arc::new(Image::drawn(
+        8,
+        8,
+        vec![Drawing {
+            ops: vec![],
+            parts: vec![(area(WIDEST + 1, 1), [0, 0])],
+        }],
+    ));
+    let err = execute(
+        &[fill(Paint::Image(ImagePaint {
+            image: oversized,
+            transform: IDENTITY,
+            extend: Extend::Pad,
+        }))],
+        area(8, 8),
+        Space::Srgb,
+        8.0,
+    );
+    assert_eq!(err, Err(Error::Size));
+
+    // 3. Tiles::put / holds must not overflow i32 when a window spans negative
+    // coordinates to i32::MAX.
+    let mut tiles = Tiles::default();
+    tiles.begin(Bounds::new([-16, -8, i32::MAX, 8]));
+    let new = tiles.flow(-1, 8);
+    assert_eq!(new, -1..1);
+    let mut one = [Block::splat([1.0, 0.0, 0.0, 1.0]); COLUMNS * ROWS];
+    tiles.put([-1, -1], &mut one, 1);
+    assert!(matches!(tiles.tile([-1, -1]), Tile::One(_)));
+
+    // 4. Chained extreme offsets must not collide with an unread sentinel, and blurs
+    // near i32::MIN must not overflow Blurring::next.
+    use filter::{Input, Kind};
+    let all = [i32::MIN, i32::MIN, i32::MAX, i32::MAX];
+    let mut chain = square_filter(
+        16,
+        vec![
+            Kind::Offset {
+                input: Input::Source,
+                offset: [0.0, 16.0],
+            },
+            Kind::Offset {
+                input: Input::Result(0),
+                offset: [0.0, f64::from(i32::MAX)],
+            },
+        ],
+    );
+    chain.region = all;
+    chain.primitives.iter_mut().for_each(|p| p.subregion = all);
+    let mut group = Group::new(Mode::SourceOver);
+    group.filter = Some(Arc::new(chain));
+    let ops = [
+        Op::Push(group),
+        Op::Fill {
+            shape: None,
+            paint: Paint::Solid([0.0, 1.0, 0.0, 1.0]),
+        },
+        Op::Pop,
+    ];
+    let area_min = Raster {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 16,
+    };
+    let pic = execute(&ops, area_min, Space::Srgb, 16.0).unwrap();
+    // Row 0 reads y = -2^31 - 15 (past i32::MIN), while row 15 reads y = i32::MIN.
+    assert_eq!(pic.pixels[..4], [0, 0, 0, 0]);
+    assert_eq!(pic.pixels[15 * 16 * 4..15 * 16 * 4 + 4], [0, 255, 0, 255]);
+
+    // Blur at i32::MIN with huge sigma.
+    let mut min_blur = square_filter(
+        16,
+        vec![Kind::Blur {
+            input: Input::Source,
+            sigma: [1e9, 1e9],
+        }],
+    );
+    min_blur.region = [0, i32::MIN, 16, i32::MIN + 16];
+    min_blur.primitives[0].subregion = min_blur.region;
+    let mut group = Group::new(Mode::SourceOver);
+    group.filter = Some(Arc::new(min_blur));
+    let ops = [
+        Op::Push(group),
+        Op::Fill {
+            shape: None,
+            paint: Paint::Solid([1.0; 4]),
+        },
+        Op::Pop,
+    ];
+    let near_min = Raster {
+        x: 0,
+        y: i32::MIN,
+        width: 16,
+        height: 16,
+    };
+    let _ = execute(&ops, near_min, Space::Srgb, 16.0).unwrap();
+
+    // 5. A very tall filter content scene with nested filters must plan and draw in O(f)
+    // memory without allocating per band of its height or overflowing i32.
+    let mut outer = square_filter(
+        16,
+        vec![Kind::Blur {
+            input: Input::Source,
+            sigma: [1e9, 1e9],
+        }],
+    );
+    outer.region = [0, -100_000_000, 1, 100_000_000];
+    outer.primitives[0].subregion = outer.region;
+    let inner = |y: i32| {
+        let mut f = square_filter(
+            1,
+            vec![Kind::Flood {
+                color: [1.0, 0.0, 0.0, 1.0],
+            }],
+        );
+        f.region = [0, y, 1, y + 1];
+        f.primitives[0].subregion = f.region;
+        let mut g = Group::new(Mode::SourceOver);
+        g.filter = Some(Arc::new(f));
+        [Op::Push(g), Op::Pop]
+    };
+    let mut outer_group = Group::new(Mode::SourceOver);
+    outer_group.filter = Some(Arc::new(outer));
+    let mut tall_ops = vec![Op::Push(outer_group)];
+    tall_ops.extend(inner(-50_000_000));
+    tall_ops.extend(inner(50_000_000));
+    tall_ops.push(Op::Pop);
+    let (_, peak) = peak_while(|| {
+        let _ = execute(&tall_ops, area(1, 1), Space::Srgb, 4096.0);
+    });
+    assert!(peak < 16 << 20, "tall content scene allocated {peak} bytes");
+
+    // 6. Multi-reader DAG combining blurs whose lookahead is a multiple of ROWS (sigma
+    // 1,5 -> past 8; sigma 2,5 -> past 16), non-aligned offsets, and spare tile reuse
+    // matches whole-picture drawing bit-for-bit.
+    let dag = square_filter(
+        96,
+        vec![
+            Kind::Blur {
+                input: Input::Source,
+                sigma: [1.5, 1.5],
+            },
+            Kind::Offset {
+                input: Input::Result(0),
+                offset: [3.0, 3.0],
+            },
+            Kind::Blur {
+                input: Input::Source,
+                sigma: [2.5, 2.5],
+            },
+            Kind::Offset {
+                input: Input::Result(2),
+                offset: [-3.5, -3.5],
+            },
+            Kind::Merge {
+                inputs: vec![Input::Result(3), Input::Result(1), Input::Source],
+            },
+        ],
+    );
+    let mut group = Group::new(Mode::SourceOver);
+    group.filter = Some(Arc::new(dag));
+    let dag_ops = [
+        Op::Push(group),
+        Op::Fill {
+            shape: Some(rectangle(5.0, 7.0, 61.0, 73.0)),
+            paint: Paint::Solid([0.8, 0.2, 0.4, 0.9]),
+        },
+        Op::Fill {
+            shape: Some(rectangle(20.0, 29.0, 83.0, 89.0)),
+            paint: Paint::Solid([0.1, 0.7, 0.5, 0.7]),
+        },
+        Op::Pop,
+    ];
+    assert_eq!(
+        drawn_in(96, &dag_ops, area(96, 96), Space::Srgb),
+        drawn_in(16, &dag_ops, area(96, 96), Space::Srgb),
+    );
+}

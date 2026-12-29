@@ -3222,7 +3222,7 @@ only in the step that made it returns its tiles to a spare list for the next nod
 | A primitive that works on each pixel alone | None |
 | A blur | None. It gives each row to its samples once, and holds up to 32 / d + 30 rows of samples, for the d pixels from one to the next |
 | Something that moves it, and something that does not | As many as it moves by |
-| A blur, and something that reads the image too, such as a shadow and what lies over it | Up to 2 (6,2 σ + 1), those that the blur reaches |
+| A blur, and something that reads the image too, such as a shadow and what lies over it | Up to 6,2 σ + 1, those ahead that the blur reaches |
 
 So a filter takes memory for its width and its reach, not for its height. What it
 reads of its group is drawn in the same way, a band of rows whenever the filter needs
