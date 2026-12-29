@@ -141,7 +141,9 @@ unsafe fn resolve_16(src: *const i16, pixels: usize, dst: *mut u8) -> u16 {
         // and `pixels` writable `u8`s.
         let d = unsafe { _mm256_loadu_si256(src.add(i << 4).cast()) };
         let px;
+        // SAFETY: caller guarantees AVX2 support.
         (px, carry) = unsafe { hillis_steele_16(d, carry, splat_last, one, scale, &mut vmax) };
+        // SAFETY: `i < full` guarantees 16 writable bytes at `dst.add(i << 4)`.
         unsafe { _mm_storeu_si128(dst.add(i << 4).cast(), px) };
     }
     let rem = pixels & 15;
@@ -149,8 +151,10 @@ unsafe fn resolve_16(src: *const i16, pixels: usize, dst: *mut u8) -> u16 {
         let base = full << 4;
         // SAFETY: tail vector lies within zero-padded `clear`, and mask zeros lanes `>= rem`.
         let d = unsafe { _mm256_loadu_si256(src.add(base).cast()) };
+        // SAFETY: `rem` is in `1..=15`, so `16 - rem` leaves 16 readable `i16`s inside `TAIL_MASK`.
         let mask = unsafe { _mm256_loadu_si256(TAIL_MASK.as_ptr().add(16 - rem).cast()) };
         let d = _mm256_and_si256(d, mask);
+        // SAFETY: caller guarantees AVX2 support.
         let (px, _) = unsafe { hillis_steele_16(d, carry, splat_last, one, scale, &mut vmax) };
         let mut tmp = [0u8; 16];
         // SAFETY: `tmp` holds 16 bytes; copy only `rem` bytes inline to avoid `memcpy`/`vzeroupper`.

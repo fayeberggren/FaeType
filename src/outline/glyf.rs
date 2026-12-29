@@ -383,6 +383,7 @@ const STACK_CONTOURS: usize = 16;
 /// unvaried glyphs within [`STACK_POINTS`] and [`STACK_CONTOURS`] decode on
 /// the stack without touching `scratch`.
 /// O(min(w, limit)) for the w work units it would spend.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn outline_trace(
     source: &Source,
     glyph: u16,
@@ -501,8 +502,8 @@ fn try_outline_trace_stack(
     let trace_room = count + 8;
     let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
     let mut raw_points = [MaybeUninit::<Point>::uninit(); STACK_POINTS + simd::GLYF_POINTS];
-    // SAFETY: `simd::glyf_points` writes every element of `0..room_pts`.
     let (end, largest) = {
+        // SAFETY: `0..room_pts` lies inside `raw_points` and is fully written by `simd::glyf_points`.
         let pts = unsafe {
             std::slice::from_raw_parts_mut(raw_points.as_mut_ptr().cast::<Point>(), room_pts)
         };

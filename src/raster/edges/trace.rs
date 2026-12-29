@@ -160,7 +160,8 @@ impl Trace {
         self.quads_with(points, flags, ends, true);
     }
 
-    /// [`Trace::quads`], skipping overlap numbering when `number` is false
+    /// Makes it the closed contours of points, each of which ends before a
+    /// number in `ends`, skipping overlap numbering when `number` is false
     /// because the caller holds a clean-contour certificate for this outline.
     /// O(p + n²) when numbering, else O(p), for p points and n contours.
     pub(crate) fn quads_with(
@@ -181,7 +182,7 @@ impl Trace {
         });
     }
 
-    /// Adds the curves of [`Trace::quads`] eight points at a time, and gives how many
+    /// Adds the curves of [`Trace::quads_with`] eight points at a time, and gives how many
     /// curves they are and how many [`Command`]s [`crate::outline::glyf::outline`]
     /// emits for them. O(p) for p points.
     #[inline(always)]
