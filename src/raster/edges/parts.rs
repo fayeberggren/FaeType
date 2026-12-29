@@ -349,9 +349,10 @@ impl Parts {
         self.numbers.clear();
         self.after.clear();
         empty_for(&mut self.boxes, eights.len());
+        let dst = &mut self.boxes.spare_capacity_mut()[..eights.len()];
         let extent = if let Some(extent) = within {
-            for eight in eights {
-                self.boxes.push(Boxes::of(l, eight));
+            for (slot, eight) in dst.iter_mut().zip(eights) {
+                slot.write(Boxes::of(l, eight));
             }
             extent
         } else {
@@ -359,14 +360,14 @@ impl Parts {
             let [mut left, mut top, mut right, mut bottom] = [least, least, most, most];
             let [mut left1, mut top1, mut right1, mut bottom1] = [least, least, most, most];
             let mut sum = l.all(0.0);
-            for eight in eights {
+            for (slot, eight) in dst.iter_mut().zip(eights) {
                 let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = eight.load(l);
                 (left, top, right, bottom) =
                     (left.min(ax), top.min(ay), right.max(ax), bottom.max(ay));
                 (left1, top1) = (left1.min(bx).min(cx), top1.min(by).min(cy));
                 (right1, bottom1) = (right1.max(bx).max(cx), bottom1.max(by).max(cy));
                 sum = sum + (ax + ay + bx + by) + (cx + cy + ex + ey);
-                self.boxes.push(Boxes([
+                slot.write(Boxes([
                     ax.min(ex).min(bx.min(cx)).array(),
                     ay.min(ey).min(by.min(cy)).array(),
                     ax.max(ex).max(bx.max(cx)).array(),
@@ -390,6 +391,11 @@ impl Parts {
                 (sum * l.all(0.0)).equal(l.all(0.0)).signs() == 255,
             )
         };
+        // SAFETY: `empty_for` reserved at least `eights.len()` elements and the
+        // loop above initialised every slot in `0..eights.len()`.
+        unsafe {
+            self.boxes.set_len(eights.len());
+        }
         let boxes = std::mem::take(&mut self.boxes);
         let curves = Curves {
             eights,

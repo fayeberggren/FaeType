@@ -4,7 +4,7 @@
 
 use super::ONE;
 use super::bands::{Bands, LANES};
-use super::lanes::{self, Floats, Ints, Lanes, VertFloats};
+use super::lanes::{self, FROM_LANE, Floats, Ints, Lanes, ROT_RIGHT, VertFloats};
 use super::mixed::{Kept, Line, Marks};
 use super::pieces::{Piece, Place, Placed};
 use super::step::{Number, Packed, Step};
@@ -24,18 +24,19 @@ pub struct Page<'a> {
 /// The changes past the last pixel that a step may name.
 pub const PAST: usize = 4;
 
-/// Steps that wait for a batch of eight, staged on the stack so no SIMD
-/// registers stay pinned across outer loops.
+/// Steps that wait for a batch of eight, staged in 32-byte aligned 8-lane
+/// arrays so merging uses register rotations/blends with zero overlapping
+/// stack store-to-load stalls.
+#[repr(align(32))]
 struct Waiting {
     /// The numbers of the pieces of those before the first `old`.
     p: [[i32; 8]; 8],
+    /// For each waiting step its row or column, its part number, and (from
+    /// `old` on) its piece's lane in the eight currently being added.
+    lines: [i32; 8],
+    parts: [i32; 8],
+    lanes: [i32; 8],
     old: usize,
-    /// For each its row or column, the number of its part, and, from the `old`th
-    /// on, the lane of its piece in the eight that are being added. Eight are
-    /// written at a time.
-    lines: [i32; 16],
-    parts: [i32; 16],
-    lanes: [i32; 16],
     count: usize,
 }
 
@@ -44,10 +45,10 @@ impl Waiting {
     fn none() -> Self {
         Waiting {
             p: [[0; 8]; 8],
+            lines: [0; 8],
+            parts: [0; 8],
+            lanes: [0; 8],
             old: 0,
-            lines: [0; 16],
-            parts: [0; 16],
-            lanes: [0; 16],
             count: 0,
         }
     }
@@ -57,10 +58,28 @@ impl Waiting {
     #[inline(always)]
     fn first<L: Lanes>(&self, l: L, new: &[L::I; 8], perm: L::Perm) -> [L::I; 8] {
         if self.old == 0 {
-            return lanes::make(|k| l.pick_i(new[k], perm));
+            return [
+                l.pick_i(new[0], perm),
+                l.pick_i(new[1], perm),
+                l.pick_i(new[2], perm),
+                l.pick_i(new[3], perm),
+                l.pick_i(new[4], perm),
+                l.pick_i(new[5], perm),
+                l.pick_i(new[6], perm),
+                l.pick_i(new[7], perm),
+            ];
         }
-        let added = l.load_wholes(&LANES).above(l.wholes(self.old as i32 - 1));
-        lanes::make(|k| l.load_wholes(&self.p[k]).or(l.pick_i(new[k], perm), added))
+        let added = l.load_wholes(&FROM_LANE[self.old]);
+        [
+            l.load_wholes(&self.p[0]).or(l.pick_i(new[0], perm), added),
+            l.load_wholes(&self.p[1]).or(l.pick_i(new[1], perm), added),
+            l.load_wholes(&self.p[2]).or(l.pick_i(new[2], perm), added),
+            l.load_wholes(&self.p[3]).or(l.pick_i(new[3], perm), added),
+            l.load_wholes(&self.p[4]).or(l.pick_i(new[4], perm), added),
+            l.load_wholes(&self.p[5]).or(l.pick_i(new[5], perm), added),
+            l.load_wholes(&self.p[6]).or(l.pick_i(new[6], perm), added),
+            l.load_wholes(&self.p[7]).or(l.pick_i(new[7], perm), added),
+        ]
     }
 }
 
@@ -231,10 +250,19 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             }
         }
         if wait.count > wait.old {
-            let lanes = l.load_wholes(wait.lanes.first_chunk().expect("16 lanes"));
+            let lanes = l.load_wholes(&wait.lanes);
             let perm = l.perm(lanes);
             let first = wait.first(l, p, perm);
-            wait.p = lanes::make(|k| first[k].array());
+            wait.p = [
+                first[0].array(),
+                first[1].array(),
+                first[2].array(),
+                first[3].array(),
+                first[4].array(),
+                first[5].array(),
+                first[6].array(),
+                first[7].array(),
+            ];
             wait.old = wait.count;
         }
     }
@@ -253,30 +281,68 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
     ) {
         let l = self.l;
         let at = wait.count;
-        wait.lines[at..at + 8].copy_from_slice(&lines.array());
-        wait.lanes[at..at + 8].copy_from_slice(&lanes.array());
-        if MARK {
-            let perm = l.perm(lanes);
-            wait.parts[at..at + 8].copy_from_slice(&l.pick_i(placed.part, perm).array());
+        if at == 0 {
+            if count == 8 {
+                let perm = l.perm(lanes);
+                let p = [
+                    l.pick_i(placed.p[0], perm),
+                    l.pick_i(placed.p[1], perm),
+                    l.pick_i(placed.p[2], perm),
+                    l.pick_i(placed.p[3], perm),
+                    l.pick_i(placed.p[4], perm),
+                    l.pick_i(placed.p[5], perm),
+                    l.pick_i(placed.p[6], perm),
+                    l.pick_i(placed.p[7], perm),
+                ];
+                let parts = if MARK {
+                    l.pick_i(placed.part, perm).array()
+                } else {
+                    [0; 8]
+                };
+                self.batch::<FLAT>(&p, lines, page, marks, &parts, 255);
+                return;
+            }
+            wait.lines = lines.array();
+            wait.lanes = lanes.array();
+            if MARK {
+                wait.parts = l.pick_i(placed.part, l.perm(lanes)).array();
+            }
+            wait.count = count;
+            return;
         }
-        wait.count += count;
-        if wait.count >= 8 {
-            let merged_lanes = l.load_wholes(wait.lanes.first_chunk().expect("16 lanes"));
+        let rot = l.perm(l.load_wholes(&ROT_RIGHT[at]));
+        let mask = l.load_wholes(&FROM_LANE[at]);
+        let new_lines = l.pick_i(lines, rot);
+        let new_lanes = l.pick_i(lanes, rot);
+        let merged_lines = l.load_wholes(&wait.lines).or(new_lines, mask);
+        let merged_lanes = l.load_wholes(&wait.lanes).or(new_lanes, mask);
+        let (new_parts, merged_parts) = if MARK {
+            let np = l.pick_i(placed.part, l.perm(new_lanes));
+            let mp = l.load_wholes(&wait.parts).or(np, mask);
+            (np, mp)
+        } else {
+            let z = l.wholes(0);
+            (z, z)
+        };
+        let total = at + count;
+        if total >= 8 {
             let perm = l.perm(merged_lanes);
             let p = wait.first(l, &placed.p, perm);
-            let merged_lines = l.load_wholes(wait.lines.first_chunk().expect("16 lanes"));
-            let parts = if MARK {
-                *wait.parts.first_chunk().expect("16 parts")
-            } else {
-                [0; 8]
-            };
+            let parts = if MARK { merged_parts.array() } else { [0; 8] };
             self.batch::<FLAT>(&p, merged_lines, page, marks, &parts, 255);
-            wait.lines.copy_within(8.., 0);
-            wait.lanes.copy_within(8.., 0);
+            wait.lines = new_lines.array();
+            wait.lanes = new_lanes.array();
             if MARK {
-                wait.parts.copy_within(8.., 0);
+                wait.parts = new_parts.array();
             }
-            (wait.count, wait.old) = (wait.count - 8, 0);
+            (wait.count, wait.old) = (total - 8, 0);
+        } else {
+            wait.lines = merged_lines.array();
+            wait.lanes = merged_lanes.array();
+            if MARK {
+                wait.parts = merged_parts.array();
+            }
+            wait.count = total;
         }
     }
 
@@ -316,13 +382,22 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         if wait.count > 0 {
             // A piece of zeros changes nothing in line 0.
             let some = l.wholes(wait.count as i32).above(l.load_wholes(&LANES));
-            let lines = l.load_wholes(wait.lines.first_chunk().expect("16 lanes")) & some;
+            let lines = l.load_wholes(&wait.lines) & some;
             let parts = if MARK {
-                (l.load_wholes(wait.parts.first_chunk().expect("16 parts")) & some).array()
+                (l.load_wholes(&wait.parts) & some).array()
             } else {
                 [0; 8]
             };
-            let p = lanes::make(|k| l.load_wholes(&wait.p[k]) & some);
+            let p = [
+                l.load_wholes(&wait.p[0]) & some,
+                l.load_wholes(&wait.p[1]) & some,
+                l.load_wholes(&wait.p[2]) & some,
+                l.load_wholes(&wait.p[3]) & some,
+                l.load_wholes(&wait.p[4]) & some,
+                l.load_wholes(&wait.p[5]) & some,
+                l.load_wholes(&wait.p[6]) & some,
+                l.load_wholes(&wait.p[7]) & some,
+            ];
             self.batch::<FLAT>(&p, lines, page, marks, &parts, 255 >> (8 - wait.count));
         }
     }

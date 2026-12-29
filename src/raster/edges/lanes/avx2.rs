@@ -538,10 +538,18 @@ impl Lanes for Avx2 {
             let two = _mm256_blend_epi16::<0b1010_1010>(a.0, _mm256_slli_epi32::<16>(b.0));
             let changes = I(two).array();
             let image = image.as_mut_ptr();
-            for i in bits(some) {
-                let pixels = image.add(places[i] as u32 as usize).cast();
-                let change = _mm_cvtsi32_si128(changes[i]);
-                _mm_storeu_si32(pixels, _mm_add_epi16(change, _mm_loadu_si32(pixels)));
+            if some == 255 {
+                for i in 0..8 {
+                    let pixels = image.add(places[i] as u32 as usize).cast();
+                    let change = _mm_cvtsi32_si128(changes[i]);
+                    _mm_storeu_si32(pixels, _mm_add_epi16(change, _mm_loadu_si32(pixels)));
+                }
+            } else {
+                for i in bits(some) {
+                    let pixels = image.add(places[i] as u32 as usize).cast();
+                    let change = _mm_cvtsi32_si128(changes[i]);
+                    _mm_storeu_si32(pixels, _mm_add_epi16(change, _mm_loadu_si32(pixels)));
+                }
             }
         }
     }

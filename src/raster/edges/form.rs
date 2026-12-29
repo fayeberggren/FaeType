@@ -4,7 +4,7 @@
 //! any later one, so the bits are the same.
 
 use super::at_level;
-use super::lanes::{self, Floats, Ints, Lanes, VertFloats, Vertical};
+use super::lanes::{self, FROM_LANE, Floats, Ints, Lanes, ROT_RIGHT, VertFloats, Vertical};
 use super::mixed::MOST;
 use super::parts::ALL;
 use super::pieces::{FAR, LONG};
@@ -70,13 +70,16 @@ pub struct Kinds {
 }
 
 /// The curves that wait to become pieces: for each its `Cubic`, how often it was
-/// halved, and the bits of its part's number. There are at most eight more than `FULL`, from
-/// which on they leave one by one. Each then goes before what it leaves waiting, one
-/// for each of the 26 times that a curve may be halved. Eight are written at a time.
+/// halved, and the bits of its part's number. Stored as 32-byte aligned 8-lane
+/// chunks in `columns` plus a `< 8` tail in `tail` so pushes and pops never
+/// trigger partial-overlap store-to-load forwarding stalls. Past `FULL` waiting
+/// curves, lanes leave one by one in LIFO order (at most 26 halvings deep).
+#[repr(align(32))]
 #[derive(Debug, Default)]
 pub struct Halves {
-    columns: [[[f32; 8]; FULL / 8 + 6]; 10],
-    pub(super) pack: [[[f32; 8]; 2]; 8],
+    columns: [[[f32; 8]; FULL / 8 + 7]; 10],
+    tail: [[f32; 8]; 10],
+    pub(super) pack: [[f32; 8]; 8],
 }
 const FULL: usize = 48;
 
@@ -145,17 +148,18 @@ impl<L: Lanes> Notes<L> {
     }
 }
 
-/// Fills eights with pieces, or curves, that come some at a time, staged in a
-/// reusable buffer so no SIMD registers stay pinned across outer loops.
+/// Fills eights with pieces, or curves, that come some at a time, staged in an
+/// aligned 8-lane buffer merged by cyclic lane rotation so no partial-overlap
+/// stack stores occur.
 pub(super) struct Pack<'a> {
-    rows: &'a mut [[[f32; 8]; 2]; 8],
+    rows: &'a mut [[f32; 8]; 8],
     pub count: usize,
 }
 
 impl<'a> Pack<'a> {
     /// An empty pack backed by `rows`. O(1).
     #[inline(always)]
-    pub fn new(rows: &'a mut [[[f32; 8]; 2]; 8]) -> Self {
+    pub fn new(rows: &'a mut [[f32; 8]; 8]) -> Self {
         Pack { rows, count: 0 }
     }
 
@@ -165,21 +169,48 @@ impl<'a> Pack<'a> {
     pub fn add<L: Lanes>(&mut self, l: L, pieces: [L::F; 8], some: u32, eights: &mut Vec<Eight>) {
         if some == 255 && self.count == 0 {
             room_for(eights, 1);
-            eights.push(Eight(lanes::map(pieces, |v| v.array())));
+            eights.push(Eight([
+                pieces[0].array(),
+                pieces[1].array(),
+                pieces[2].array(),
+                pieces[3].array(),
+                pieces[4].array(),
+                pieces[5].array(),
+                pieces[6].array(),
+                pieces[7].array(),
+            ]));
             return;
         }
-        let perm = l.perm(l.first(some));
-        for (row, v) in self.rows.iter_mut().zip(pieces) {
-            row.as_flattened_mut()[self.count..][..8].copy_from_slice(&l.pick_f(v, perm).array());
-        }
-        self.count += some.count_ones() as usize;
-        if self.count >= 8 {
-            room_for(eights, 1);
-            eights.push(Eight(lanes::make(|k| self.rows[k][0])));
-            for row in self.rows.iter_mut() {
-                row[0] = row[1];
+        let at = self.count;
+        if at == 0 {
+            let perm = l.perm(l.first(some));
+            for k in 0..8 {
+                self.rows[k] = l.pick_f(pieces[k], perm).array();
             }
-            self.count -= 8;
+            self.count = some.count_ones() as usize;
+            return;
+        }
+        let rot = l.load_wholes(&ROT_RIGHT[at]);
+        let perm = l.perm(l.first(some).pick(rot));
+        let mask = l.same(l.load_wholes(&FROM_LANE[at]));
+        let total = at + some.count_ones() as usize;
+        if total >= 8 {
+            room_for(eights, 1);
+            let mut out = [[0.0f32; 8]; 8];
+            for k in 0..8 {
+                let shifted = l.pick_f(pieces[k], perm);
+                let merged = l.load(&self.rows[k]).or(shifted, mask);
+                out[k] = merged.array();
+                self.rows[k] = shifted.array();
+            }
+            eights.push(Eight(out));
+            self.count = total - 8;
+        } else {
+            for k in 0..8 {
+                let shifted = l.pick_f(pieces[k], perm);
+                self.rows[k] = l.load(&self.rows[k]).or(shifted, mask).array();
+            }
+            self.count = total;
         }
     }
 
@@ -189,9 +220,16 @@ impl<'a> Pack<'a> {
         if self.count > 0 {
             let some = l.same(l.lanes(255 >> (8 - self.count)));
             room_for(eights, 1);
-            eights.push(Eight(lanes::make(|k| {
-                (l.load(&self.rows[k][0]) & some).array()
-            })));
+            eights.push(Eight([
+                (l.load(&self.rows[0]) & some).array(),
+                (l.load(&self.rows[1]) & some).array(),
+                (l.load(&self.rows[2]) & some).array(),
+                (l.load(&self.rows[3]) & some).array(),
+                (l.load(&self.rows[4]) & some).array(),
+                (l.load(&self.rows[5]) & some).array(),
+                (l.load(&self.rows[6]) & some).array(),
+                (l.load(&self.rows[7]) & some).array(),
+            ]));
         }
     }
 
@@ -201,11 +239,19 @@ impl<'a> Pack<'a> {
     pub fn rest_at_start<L: Lanes>(self, l: L, eights: &mut Vec<Eight>) {
         if self.count > 0 {
             let some = l.same(l.lanes(255 >> (8 - self.count)));
-            let starts = [l.all(self.rows[0][0][0]), l.all(self.rows[1][0][0])];
+            let sx = l.all(self.rows[0][0]);
+            let sy = l.all(self.rows[1][0]);
             room_for(eights, 1);
-            eights.push(Eight(lanes::make(|k| {
-                starts[k % 2].or(l.load(&self.rows[k][0]), some).array()
-            })));
+            eights.push(Eight([
+                sx.or(l.load(&self.rows[0]), some).array(),
+                sy.or(l.load(&self.rows[1]), some).array(),
+                sx.or(l.load(&self.rows[2]), some).array(),
+                sy.or(l.load(&self.rows[3]), some).array(),
+                sx.or(l.load(&self.rows[4]), some).array(),
+                sy.or(l.load(&self.rows[5]), some).array(),
+                sx.or(l.load(&self.rows[6]), some).array(),
+                sy.or(l.load(&self.rows[7]), some).array(),
+            ]));
         }
     }
 }
@@ -273,21 +319,32 @@ impl Form {
         if self.numbered && sides[0] * scale * sides[1] * scale > SMALL {
             self.crossing = trace.parts.crossing(l, ways, 2.0 / scale);
         }
-        let within = lanes::make(|i| l.all(self.bounds[i]));
+        let within = [
+            l.all(self.bounds[0]),
+            l.all(self.bounds[1]),
+            l.all(self.bounds[2]),
+            l.all(self.bounds[3]),
+        ];
         let (zero, pixel) = (l.wholes(0), l.all(1.0 / scale));
         let Trace {
-            halves: Halves { columns, pack },
+            halves:
+                Halves {
+                    columns,
+                    tail,
+                    pack,
+                },
             parts,
             ..
         } = trace;
         let mut pack = Pack::new(pack);
-        let mut halves = columns.each_mut().map(|column| column.as_flattened_mut());
+        let max_chunks = columns[0].len();
         let mut curves = eights.len();
-        let mut count = 0;
+        let mut chunks = 0usize;
+        let mut tail_n = 0usize;
         loop {
             // Eight that wait, or the outline's next eight, or what still waits.
             let (curve, times, part, some);
-            if count < 8 && curves > 0 {
+            if chunks == 0 && curves > 0 {
                 curves -= 1;
                 let [ax, ay, bx, by, cx, cy, ex, ey] = points(l, &eights[curves], ways);
                 eights.swap_remove(curves);
@@ -300,25 +357,67 @@ impl Form {
                 };
                 some = 255;
             } else {
-                let n = if count > FULL { 1 } else { count.min(8) };
-                if n == 0 {
+                let total = chunks * 8 + tail_n;
+                if total == 0 {
                     pack.rest(l, eights);
                     return true;
                 }
-                count -= n;
-                let load = |i: usize| l.load(halves[i][count..].first_chunk().expect("8 numbers"));
-                curve = [
-                    load(0),
-                    load(1),
-                    load(2),
-                    load(3),
-                    load(4),
-                    load(5),
-                    load(6),
-                    load(7),
-                ];
-                (times, part) = (load(8), load(9).bits());
-                some = 255 >> (8 - n);
+                if total <= FULL {
+                    if chunks > 0 {
+                        chunks -= 1;
+                        curve = [
+                            l.load(&columns[0][chunks]),
+                            l.load(&columns[1][chunks]),
+                            l.load(&columns[2][chunks]),
+                            l.load(&columns[3][chunks]),
+                            l.load(&columns[4][chunks]),
+                            l.load(&columns[5][chunks]),
+                            l.load(&columns[6][chunks]),
+                            l.load(&columns[7][chunks]),
+                        ];
+                        times = l.load(&columns[8][chunks]);
+                        part = l.load(&columns[9][chunks]).bits();
+                        some = 255;
+                    } else {
+                        curve = [
+                            l.load(&tail[0]),
+                            l.load(&tail[1]),
+                            l.load(&tail[2]),
+                            l.load(&tail[3]),
+                            l.load(&tail[4]),
+                            l.load(&tail[5]),
+                            l.load(&tail[6]),
+                            l.load(&tail[7]),
+                        ];
+                        times = l.load(&tail[8]);
+                        part = l.load(&tail[9]).bits();
+                        some = 255 >> (8 - tail_n);
+                        tail_n = 0;
+                    }
+                } else {
+                    if tail_n == 0 {
+                        chunks -= 1;
+                        for k in 0..10 {
+                            tail[k] = columns[k][chunks];
+                        }
+                        tail_n = 8;
+                    }
+                    tail_n -= 1;
+                    let idx = tail_n;
+                    curve = [
+                        l.all(tail[0][idx]),
+                        l.all(tail[1][idx]),
+                        l.all(tail[2][idx]),
+                        l.all(tail[3][idx]),
+                        l.all(tail[4][idx]),
+                        l.all(tail[5][idx]),
+                        l.all(tail[6][idx]),
+                        l.all(tail[7][idx]),
+                    ];
+                    times = l.all(tail[8][idx]);
+                    part = l.all(tail[9][idx]).bits();
+                    some = 1;
+                }
             }
             if eights.len() - curves >= most {
                 eights.drain(..curves);
@@ -336,7 +435,16 @@ impl Form {
                 if kept == 255 {
                     // Their order doesn't matter.
                     room_for(eights, 1);
-                    eights.push(Eight(lanes::make(|k| pieces[k].array())));
+                    eights.push(Eight([
+                        pieces[0].array(),
+                        pieces[1].array(),
+                        pieces[2].array(),
+                        pieces[3].array(),
+                        pieces[4].array(),
+                        pieces[5].array(),
+                        pieces[6].array(),
+                        pieces[7].array(),
+                    ]));
                 } else {
                     pack.add(l, pieces, kept, eights);
                 }
@@ -347,20 +455,60 @@ impl Form {
             // Compact before halving: 11 picks instead of 18, and lets 4-wide levels
             // skip the upper half whenever at most four curves split.
             let to = l.perm(l.first(split));
-            let c_curve = lanes::make(|i| l.pick_f(curve[i], to));
+            let c_curve = [
+                l.pick_f(curve[0], to),
+                l.pick_f(curve[1], to),
+                l.pick_f(curve[2], to),
+                l.pick_f(curve[3], to),
+                l.pick_f(curve[4], to),
+                l.pick_f(curve[5], to),
+                l.pick_f(curve[6], to),
+                l.pick_f(curve[7], to),
+            ];
             let c_last = l.pick_f(last, to);
             let rest = [l.pick_f(times + l.all(1.0), to), l.pick_f(l.same(part), to)];
             let n_split = split.count_ones() as usize;
-            if count + n_split + 8 > halves[0].len() {
+            if (chunks * 8 + tail_n + 2 * n_split).div_ceil(8) > max_chunks {
                 eights.drain(..curves);
                 return false;
             }
             for half in l.eval_halve(&c_curve, c_last, &within, n_split as u8) {
-                for (i, column) in halves.iter_mut().enumerate() {
-                    let v = if i < 8 { half[i] } else { rest[i - 8] };
-                    column[count..][..8].copy_from_slice(&v.array());
+                let vals = [
+                    half[0], half[1], half[2], half[3], half[4], half[5], half[6], half[7],
+                    rest[0], rest[1],
+                ];
+                if tail_n == 0 {
+                    if n_split == 8 {
+                        for k in 0..10 {
+                            columns[k][chunks] = vals[k].array();
+                        }
+                        chunks += 1;
+                    } else {
+                        for k in 0..10 {
+                            tail[k] = vals[k].array();
+                        }
+                        tail_n = n_split;
+                    }
+                } else {
+                    let rot = l.perm(l.load_wholes(&ROT_RIGHT[tail_n]));
+                    let mask = l.same(l.load_wholes(&FROM_LANE[tail_n]));
+                    let next_n = tail_n + n_split;
+                    if next_n >= 8 {
+                        for k in 0..10 {
+                            let shifted = l.pick_f(vals[k], rot);
+                            columns[k][chunks] = l.load(&tail[k]).or(shifted, mask).array();
+                            tail[k] = shifted.array();
+                        }
+                        chunks += 1;
+                        tail_n = next_n - 8;
+                    } else {
+                        for k in 0..10 {
+                            let shifted = l.pick_f(vals[k], rot);
+                            tail[k] = l.load(&tail[k]).or(shifted, mask).array();
+                        }
+                        tail_n = next_n;
+                    }
                 }
-                count += n_split;
             }
         }
     }

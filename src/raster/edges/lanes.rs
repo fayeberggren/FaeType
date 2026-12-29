@@ -294,6 +294,32 @@ static FIRST: [[u8; 8]; 256] = {
     out
 };
 
+/// Cyclic right-rotation indices for lane merging: lane `j` reads from
+/// `(j + 8 - at) & 7`, moving incoming lanes `0..8-at` to `at..8` and
+/// overflow lanes `8-at..8` to `0..at`.
+pub(super) const ROT_RIGHT: [[i32; 8]; 8] = [
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    [7, 0, 1, 2, 3, 4, 5, 6],
+    [6, 7, 0, 1, 2, 3, 4, 5],
+    [5, 6, 7, 0, 1, 2, 3, 4],
+    [4, 5, 6, 7, 0, 1, 2, 3],
+    [3, 4, 5, 6, 7, 0, 1, 2],
+    [2, 3, 4, 5, 6, 7, 0, 1],
+    [1, 2, 3, 4, 5, 6, 7, 0],
+];
+
+/// Lane blend mask: `-1` (all bits set) for lanes `>= at`, `0` for lanes `< at`.
+pub(super) const FROM_LANE: [[i32; 8]; 8] = [
+    [-1, -1, -1, -1, -1, -1, -1, -1],
+    [0, -1, -1, -1, -1, -1, -1, -1],
+    [0, 0, -1, -1, -1, -1, -1, -1],
+    [0, 0, 0, -1, -1, -1, -1, -1],
+    [0, 0, 0, 0, -1, -1, -1, -1],
+    [0, 0, 0, 0, 0, -1, -1, -1],
+    [0, 0, 0, 0, 0, 0, -1, -1],
+    [0, 0, 0, 0, 0, 0, 0, -1],
+];
+
 /// The pixels that [`Lanes::light`] takes at a time.
 pub const RUN: usize = 32;
 
