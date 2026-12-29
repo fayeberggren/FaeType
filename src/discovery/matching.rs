@@ -733,6 +733,15 @@ struct SmallTags {
     len: u8,
 }
 
+impl PartialEq for SmallTags {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallTags {}
+
 impl SmallTags {
     const EMPTY: SmallTags = SmallTags {
         tags: [Tag([0; 4]); 4],
@@ -798,6 +807,7 @@ fn rank(morx_only: bool, has: impl Fn(Tag) -> bool, tags: Option<&[Tag]>) -> u8 
 }
 
 /// What of a run decides the faces fallback tries for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct RunKind {
     /// The script tags its faces rank by ([`ranking_tags`]).
     tags: SmallTags,
@@ -831,6 +841,19 @@ impl RunKind {
             picks.sort_by_key(|pick| rank(pick.morx_only, |tag| has(pick, tag), Some(tags)));
         }
         picks
+    }
+
+    /// Mixes the fields that distinguish this run kind into `state`. O(tags).
+    #[inline]
+    pub fn hash_into(&self, mix: impl Fn(u64, u64) -> u64, mut state: u64) -> u64 {
+        let head = u64::from(self.emoji)
+            | (u64::from(self.sort() as u8) << 1)
+            | (u64::from(self.tags.len) << 8);
+        state = mix(state, head);
+        for tag in &self.tags.tags[..usize::from(self.tags.len)] {
+            state = mix(state, u64::from(u32::from_be_bytes(tag.0)));
+        }
+        state
     }
 
     /// Appends bytes that no other kind has to `key`, length-prefixed. O(tags).

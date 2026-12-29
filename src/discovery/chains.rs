@@ -90,6 +90,13 @@ fn hash_query(query: &Query) -> u64 {
     state
 }
 
+/// Owned key for a cached [`FontCollection::chain`] result.
+pub(super) struct ChainKey {
+    query: Query,
+    variations: Box<[Setting]>,
+    kind: RunKind,
+}
+
 /// Owned key for a cached [`FontCollection::fallback`] result.
 struct FallbackKey {
     query: Query,
@@ -102,7 +109,7 @@ struct FallbackKey {
 /// Small open-addressed table keyed by a precomputed 64-bit hash with exact
 /// equality verification, cleared when it reaches its entry limit. Avoids
 /// serializing keys or allocating on cache hits.
-struct DirectCache<K, V> {
+pub(super) struct DirectCache<K, V> {
     /// Power-of-two slots; `None` is empty.
     slots: Vec<Option<(u64, K, V)>>,
     len: usize,
@@ -118,6 +125,12 @@ impl<K, V> Default for DirectCache<K, V> {
 }
 
 impl<K, V: Clone> DirectCache<K, V> {
+    /// Number of cached entries. O(1).
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
     /// Looks up an entry matching `hash` and `matches`. O(1) expected.
     #[inline]
     fn get(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<V> {
@@ -255,7 +268,7 @@ impl StackKey {
 pub(super) struct Kept {
     looks: Map<Arc<Look>>,
     matches: DirectCache<Query, Option<Match>>,
-    pub chains: Map<Arc<Chain>>,
+    pub chains: DirectCache<ChainKey, Arc<Chain>>,
     clusters: Map<Option<FaceInstance>>,
     fallbacks: DirectCache<FallbackKey, Option<Match>>,
 }
@@ -465,31 +478,47 @@ impl FontCollection {
         emoji: bool,
     ) -> Arc<Chain> {
         let kind = self.run_kind(script, language, emoji);
-        let key = key_of(query, variations, &kind, "");
-        self.keep(
-            |kept| &mut kept.chains,
-            CHAINS,
-            key,
-            |_| {
-                let look = self.look(query);
-                let late = |pick: &Pick| pick.late(variations);
-                let [mut faces, added, mut defaults] =
-                    std::array::from_fn(|step| kind.ranked(&look, step));
-                faces.extend(added);
-                if !emoji {
-                    faces.append(&mut defaults);
-                }
-                let matched = look.list(MATCHED).next();
-                let any = || {
-                    let mut faces = self.list().records().iter();
-                    let face = faces.find_map(|record| self.face(record))?;
-                    Some(Late::from(FaceInstance::new(face, variations)))
-                };
-                let first = matched.or(faces.first().copied()).map(late).or_else(any);
-                let lates = |picks: Vec<&Pick>| picks.into_iter().map(late).collect();
-                Arc::new(Chain::new(first, lates(faces), lates(defaults)))
-            },
-        )
+        let mut hash = kind.hash_into(mix, hash_query(query));
+        hash = mix(hash, variations.len() as u64);
+        for &(axis, value) in variations {
+            let word = u64::from(u32::from_be_bytes(axis.0)) | (u64::from(value.to_bits()) << 32);
+            hash = mix(hash, word);
+        }
+        let eq = |k: &ChainKey| {
+            k.kind == kind
+                && k.variations.len() == variations.len()
+                && k.variations
+                    .iter()
+                    .zip(variations)
+                    .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits())
+                && query_eq(&k.query, query)
+        };
+        let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = kept().chains.get(hash, eq) {
+            return known;
+        }
+        let look = self.look(query);
+        let late = |pick: &Pick| pick.late(variations);
+        let [mut faces, added, mut defaults] = std::array::from_fn(|step| kind.ranked(&look, step));
+        faces.extend(added);
+        if !emoji {
+            faces.append(&mut defaults);
+        }
+        let matched = look.list(MATCHED).next();
+        let any = || {
+            let mut faces = self.list().records().iter();
+            let face = faces.find_map(|record| self.face(record))?;
+            Some(Late::from(FaceInstance::new(face, variations)))
+        };
+        let first = matched.or(faces.first().copied()).map(late).or_else(any);
+        let lates = |picks: Vec<&Pick>| picks.into_iter().map(late).collect();
+        let resolved = Arc::new(Chain::new(first, lates(faces), lates(defaults)));
+        let key = ChainKey {
+            query: query.clone(),
+            variations: variations.into(),
+            kind,
+        };
+        kept().chains.insert(CHAINS, hash, key, resolved, eq)
     }
 
     /// The face that [`FontCollection::fallback`]'s last step gives
