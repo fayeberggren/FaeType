@@ -2,6 +2,7 @@
 //! that a context calls.
 
 use std::borrow::Borrow;
+use std::ops::Range;
 
 use super::around::Line;
 use super::compare::Rules;
@@ -256,26 +257,38 @@ impl<'a> Forms<'a> {
         }
     }
 
+    /// Whether the run's work is spent.
+    pub fn spent(&self) -> bool {
+        self.work.spent()
+    }
+
     /// Whether a ligature or a context that the entries of the feature `tag` lead to
     /// takes exactly `glyphs`, whatever it then does and whatever the flags are
     /// (`clusters-of-letters.md`, Forms that the font gives a letter). O(log settings +
     /// subtables × log glyphs covered + rules for the first glyph).
+    #[cfg(test)]
     pub fn has(&self, tag: &[u8; 4], glyphs: &[u16]) -> Form {
+        let Some(setting) = self.recipe.setting(tag) else {
+            return Form::None;
+        };
+        self.has_in(setting.entries.clone(), glyphs, Form::Alone)
+    }
+
+    /// As [`Forms::has`], over `entries` directly and stopping once `least` is met.
+    /// O(entries + subtables × log glyphs covered + rules for the first glyph).
+    pub fn has_in(&self, entries: Range<u16>, glyphs: &[u16], least: Form) -> Form {
         let mut form = Form::None;
-        let setting = self.recipe.setting(tag);
-        let (Some(setting), Some(layout), Some((&first, others))) =
-            (setting, self.gsub, glyphs.split_first())
-        else {
+        let (Some(layout), Some((&first, others))) = (self.gsub, glyphs.split_first()) else {
             return form;
         };
-        let entries = usize::from(setting.entries.start)..setting.entries.end.into();
+        let entries = usize::from(entries.start)..entries.end.into();
         for entry in &self.recipe.entries[entries] {
             if !entry.sieve.may_hold(first) {
                 continue;
             }
             let mut before = None;
             for subtable in self.recipe.that_may_begin(entry, first, self.work) {
-                if form == Form::Alone || !self.work.ask(1) {
+                if form >= least || !self.work.ask(1) {
                     return form;
                 }
                 let Some((data, index)) = subtable.begins(layout.data, first, &mut before) else {
@@ -283,7 +296,7 @@ impl<'a> Forms<'a> {
                 };
                 let kind = Some(subtable.kind).filter(|&kind| kind < 8);
                 let rules = kind.and_then(|kind| Rules::of(false, kind, data, index, first));
-                form = form.max(rules.map_or(Form::None, |its| its.form(self.work, others)));
+                form = form.max(rules.map_or(Form::None, |its| its.form(self.work, others, least)));
             }
         }
         form

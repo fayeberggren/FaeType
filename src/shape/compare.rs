@@ -290,18 +290,28 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// Whether a rule has its first glyph and then exactly `others` as its input.
-    /// O(rules + others × log glyphs of the tables asked).
-    pub fn form(&self, work: &Work, others: &[u16]) -> Form {
+    /// Whether a rule has its first glyph and then exactly `others` as its input,
+    /// stopping once `least` is met. O(rules + others × log glyphs of the tables asked).
+    pub fn form(&self, work: &Work, others: &[u16], least: Form) -> Form {
         let by = self.by(Side::Input);
-        let mut names: Vec<_> = others.iter().map(|&glyph| Name::new(glyph)).collect();
+        let mut stack = [Name::new(0); 4];
+        let mut heap = Vec::new();
+        let names = if others.len() <= stack.len() {
+            for (slot, &glyph) in stack.iter_mut().zip(others) {
+                *slot = Name::new(glyph);
+            }
+            &mut stack[..others.len()]
+        } else {
+            heap.extend(others.iter().map(|&glyph| Name::new(glyph)));
+            &mut heap[..]
+        };
         let (mut form, mut at) = (Form::None, 0);
-        while form != Form::Alone && at < self.len() {
+        while form < least && at < self.len() {
             let rule = self.get(at).filter(|rule| rule.more() == names.len());
             at += 1;
             let mut fits = |rule: &Rule| {
                 let places = (rule.input..).step_by(2);
-                (places.zip(&mut names)).all(|(at, name)| {
+                (places.zip(&mut *names)).all(|(at, name)| {
                     word(rule.data, at).is_some_and(|its| name.fits(by, its, work))
                 })
             };

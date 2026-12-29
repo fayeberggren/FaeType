@@ -167,7 +167,14 @@ pub struct Model {
     /// The switches of what stands before the base, and of what stands behind.
     before: u32,
     behind: u32,
+    /// The `GSUB` entries of the features asked for a letter's form: `rphf`, `blwf`,
+    /// `vatu`, `pstf` and `pref`.
+    entries: [Range<u16>; 5],
 }
+
+/// What [`Model::form`] has already found for each glyph in this run, by the last 6 bits
+/// of its number: `(glyph, rank)`, with 0 where nothing is kept yet.
+type Seen = [(u16, u8); 64];
 
 impl Model {
     /// O(log characters of the font + log settings).
@@ -177,6 +184,11 @@ impl Model {
         let new = job.recipe.tag.is_some_and(|tag| tag.0[3] == b'2');
         let [blwf, half] = [b"blwf", b"half"].map(|tag| switches(job, &[tag]));
         let both = new && !matches!(script, Script::Telugu | Script::Kannada);
+        let entries = |tag| {
+            job.recipe
+                .setting(tag)
+                .map_or(0..0, |its| its.entries.clone())
+        };
         Model {
             script,
             new,
@@ -188,34 +200,53 @@ impl Model {
             init: switches(job, &[b"init"]),
             before: if both { half | blwf } else { half },
             behind: blwf | switches(job, &[b"abvf", b"pstf"]),
+            entries: [b"rphf", b"blwf", b"vatu", b"pstf", b"pref"].map(entries),
         }
     }
 
-    /// Whether a lookup of the feature `tag` takes exactly the glyphs of one of
-    /// `rows` (Forms that the font gives a letter). A [`Forms::has`] for each.
-    fn takes(&self, forms: &Forms, tag: &[u8; 4], rows: &[&[u16]]) -> bool {
+    /// Whether a lookup of `entries` takes exactly the glyphs of one of `rows` (Forms
+    /// that the font gives a letter). A [`Forms::has_in`] for each.
+    fn takes(&self, forms: &Forms, entries: &Range<u16>, rows: &[&[u16]]) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
         let least = if self.new && self.script != Script::Malayalam {
             Form::Alone
         } else {
             Form::Among
         };
-        rows.iter().any(|glyphs| forms.has(tag, glyphs) >= least)
+        rows.iter()
+            .any(|glyphs| forms.has_in(entries.clone(), glyphs, least) >= least)
     }
 
     /// The rank behind the base of a letter with this glyph, or that of the base
-    /// for a full letter.
-    fn form(&self, forms: &Forms, glyph: u16) -> u8 {
+    /// for a full letter. O(1) if `seen` holds it, else up to eight [`Forms::has_in`].
+    fn form(&self, forms: &Forms, seen: &mut Seen, glyph: u16) -> u8 {
         let Some(virama) = self.virama else {
             return BASE;
         };
-        let takes = |tag| self.takes(forms, tag, &[&[virama, glyph], &[glyph, virama]]);
-        if takes(b"blwf") || takes(b"vatu") {
+        let slot = &mut seen[usize::from(glyph & 63)];
+        if slot.1 != 0 && slot.0 == glyph {
+            return slot.1;
+        }
+        let takes = |its| {
+            self.takes(
+                forms,
+                &self.entries[its],
+                &[&[virama, glyph], &[glyph, virama]],
+            )
+        };
+        let rank = if takes(1) || takes(2) {
             BELOW
-        } else if takes(b"pstf") || takes(b"pref") {
+        } else if takes(3) || takes(4) {
             POST
         } else {
             BASE
+        };
+        if !forms.spent() {
+            *slot = (glyph, rank);
         }
+        rank
     }
 
     /// Whether it is a plain halant, or one again: a piece of a split ligature
@@ -236,7 +267,7 @@ impl Model {
         let has = |at: usize, kinds: &[u8]| is_plain(&records[at], kinds);
         let takes = |count: usize| {
             let glyphs = [0, 1, 2].map(|at: usize| records[at].glyph);
-            self.takes(forms, b"rphf", &[&glyphs[..count]])
+            self.takes(forms, &self.entries[0], &[&glyphs[..count]])
         };
         let count = match self.script {
             Script::Malayalam => usize::from(has(0, &[REPHA])),
@@ -251,7 +282,13 @@ impl Model {
     /// The base among `records`, from the glyph behind the `reph` on. The letters behind
     /// it get the ranks of their forms. O(records), and a [`Model::form`] for each
     /// letter.
-    fn base(&self, forms: &Forms, records: &mut [Record], reph: usize) -> Option<usize> {
+    fn base(
+        &self,
+        forms: &Forms,
+        seen: &mut Seen,
+        records: &mut [Record],
+        reph: usize,
+    ) -> Option<usize> {
         let first = reph + records[reph..].iter().position(is_letter)?;
         let (mut base, mut below) = (None, false);
         for at in (first..records.len()).rev() {
@@ -260,7 +297,7 @@ impl Model {
                 if at == first || records[at].kind == MEDIAL {
                     break;
                 }
-                let form = self.form(forms, records[at].glyph);
+                let form = self.form(forms, seen, records[at].glyph);
                 if form == BASE || form == POST && below {
                     break;
                 }
@@ -276,7 +313,14 @@ impl Model {
     /// Gives `records` their ranks, with a reph at the start or not and a base at
     /// `base`. Without one all count as before it. O(records), and a [`Model::form`] for
     /// each letter behind the base that has no rank yet.
-    fn rank(&self, forms: &Forms, records: &mut [Record], reph: bool, base: usize) {
+    fn rank(
+        &self,
+        forms: &Forms,
+        seen: &mut Seen,
+        records: &mut [Record],
+        reph: bool,
+        base: usize,
+    ) {
         let most = if base < records.len() {
             SIGNS
         } else {
@@ -297,7 +341,7 @@ impl Model {
                 _ if attached => last,
                 _ if reph && at == 0 => REPH,
                 _ if at == base => BASE,
-                0 if at > base => self.form(forms, record.glyph),
+                0 if at > base => self.form(forms, seen, record.glyph),
                 0 => BEFORE_BASE,
                 own => own.min(most),
             };
@@ -322,7 +366,7 @@ impl Model {
 
     /// The first arrangement of a syllable, and the switches of its glyphs.
     /// O(p log p) for p places, and O(p) times [`Model::form`].
-    fn arrange(&self, job: &mut Job, places: Range<Place>) {
+    fn arrange(&self, job: &mut Job, places: Range<Place>, seen: &mut Seen) {
         let (forms, row) = (Forms::of(job), &mut job.row);
         let start = places.start;
         let mut records = row.slice(places.clone());
@@ -343,7 +387,7 @@ impl Model {
             records = row.slice(places.clone());
         }
         let reph = self.reph(&forms, records);
-        let found = self.base(&forms, records, reph);
+        let found = self.base(&forms, seen, records, reph);
         // The base of a reph alone is its first glyph.
         let base = found.unwrap_or(if reph > 0 { 0 } else { records.len() });
         let reph = if found.is_none() && reph < 3 { 0 } else { reph };
@@ -364,7 +408,7 @@ impl Model {
             row.one_cluster(crossed);
             records = row.slice(places.clone());
         }
-        self.rank(&forms, records, reph > 0, base);
+        self.rank(&forms, seen, records, reph > 0, base);
 
         let mut mixed = Vec::new();
         if !records.is_sorted_by_key(|its| its.rank) {
@@ -412,7 +456,7 @@ impl Model {
         if let Some(pref) = self.pref {
             let pair = (base + 2..records.len()).find(|&at| {
                 let glyphs = [records[at - 1].glyph, records[at].glyph];
-                self.takes(forms, b"pref", &[&glyphs])
+                self.takes(forms, &self.entries[4], &[&glyphs])
             });
             if let Some(at) = pair {
                 records[at - 1].switches |= pref;
@@ -627,7 +671,10 @@ pub(in crate::shape) fn goes_on(character: char) -> bool {
 fn arrange(job: &mut Job) {
     circles(job, syllable::BROKEN, CIRCLE, Some(REPHA));
     let model = job.recipe.indic.get_or_init(|| Model::of(job));
-    syllables(job, &ARRANGED, |job, places| model.arrange(job, places));
+    let mut seen = [(0, 0); 64];
+    syllables(job, &ARRANGED, |job, places| {
+        model.arrange(job, places, &mut seen)
+    });
 }
 
 /// Moves what stands before the base to its final place. O(glyphs).
