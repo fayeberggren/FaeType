@@ -395,7 +395,7 @@ impl<'a> Tiles<'a> {
                     self.used += 1;
                     if slot as usize == self.held.len() {
                         if self.held.is_empty() {
-                            self.held.reserve_exact(self.tiles.len().min(32));
+                            self.held.reserve_exact(self.tiles.len().min(8));
                         } else {
                             self.held.reserve(1);
                         }
@@ -437,8 +437,8 @@ impl<'a> Tiles<'a> {
         if slot == self.used {
             self.used += 1;
             if self.held.is_empty() {
-                // Room for a whole band of a layer, or to grow from.
-                self.held.reserve_exact(self.tiles.len().min(32));
+                // Reserve up to 8 tiles upfront to cover small bands without over-allocating sparse ones.
+                self.held.reserve_exact(self.tiles.len().min(8));
             }
             if slot as usize == self.held.len() {
                 self.held.push([CLEAR; BLOCKS]);

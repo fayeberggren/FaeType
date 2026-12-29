@@ -923,7 +923,7 @@ impl Scratch {
         if trace.bytes_kept() > 16 * 1024 {
             trace = crate::raster::edges::trace::Trace::default();
         }
-        if arena.bytes_kept() > 32 * 1024 {
+        if arena.bytes_kept() > 16 * 1024 {
             arena = crate::raster::edges::trace::TraceArena::default();
         }
         self.figure.put_trace(trace);
@@ -941,7 +941,7 @@ impl Scratch {
     /// [`Scratch::paint`] after a large picture draw. O(1).
     pub(crate) fn trim_drawer(&mut self) {
         self.drawer.trim(16 * 1024);
-        self.paint.trim(32, 32 * 1024);
+        self.paint.trim(8, 16 * 1024);
     }
 }
 

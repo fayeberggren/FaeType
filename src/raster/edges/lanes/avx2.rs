@@ -405,12 +405,77 @@ unsafe fn two_halves<const EVEN_ODD: bool, const KEEP: bool>(
         let b = _mm256_loadu_si256(images[1].as_ptr().cast());
         let all = _mm256_or_si256(a, b);
         let out = outs.as_mut_ptr().cast::<__m256i>();
-        if !KEEP && _mm256_testz_si256(all, all) != 0 {
+        if _mm256_testz_si256(all, all) != 0 {
+            if KEEP {
+                let sum = last[0];
+                _mm256_storeu_si256(images[0].as_mut_ptr().cast(), sum);
+                _mm256_storeu_si256(images[1].as_mut_ptr().cast(), sum);
+            }
             _mm256_storeu_si256(out, last[1]);
             return;
         }
         let [i0, i1] = images;
         pair_loaded::<EVEN_ODD, KEEP, true>(last, a, b, i0, i1, out);
+    }
+}
+
+/// [`pair_loaded`] of 64 pixels: skips 64 unchanged pixels in one check (for
+/// both `KEEP == false` and `KEEP == true`), skips any empty 32-pixel half
+/// within an active block, and resolves active 32-pixel pairs branchlessly
+/// from the already-loaded vectors. O(1).
+///
+/// # Safety
+///
+/// The CPU has AVX2.
+#[inline(always)]
+unsafe fn four_halves<const EVEN_ODD: bool, const KEEP: bool>(
+    last: &mut [__m256i; 3],
+    images: &mut [[i16; HALF]; 4],
+    outs: &mut [[u8; HALF]; 4],
+) {
+    // SAFETY: the caller's; they are four vectors of changes and two of light.
+    unsafe {
+        let a = _mm256_loadu_si256(images[0].as_ptr().cast());
+        let b = _mm256_loadu_si256(images[1].as_ptr().cast());
+        let c = _mm256_loadu_si256(images[2].as_ptr().cast());
+        let d = _mm256_loadu_si256(images[3].as_ptr().cast());
+        let ab = _mm256_or_si256(a, b);
+        let cd = _mm256_or_si256(c, d);
+        let all = _mm256_or_si256(ab, cd);
+        let out = outs.as_mut_ptr().cast::<__m256i>();
+        if _mm256_testz_si256(all, all) != 0 {
+            if KEEP {
+                let sum = last[0];
+                _mm256_storeu_si256(images[0].as_mut_ptr().cast(), sum);
+                _mm256_storeu_si256(images[1].as_mut_ptr().cast(), sum);
+                _mm256_storeu_si256(images[2].as_mut_ptr().cast(), sum);
+                _mm256_storeu_si256(images[3].as_mut_ptr().cast(), sum);
+            }
+            _mm256_storeu_si256(out, last[1]);
+            _mm256_storeu_si256(out.add(1), last[1]);
+            return;
+        }
+        let [i0, i1, i2, i3] = images;
+        if _mm256_testz_si256(ab, ab) != 0 {
+            if KEEP {
+                let sum = last[0];
+                _mm256_storeu_si256(i0.as_mut_ptr().cast(), sum);
+                _mm256_storeu_si256(i1.as_mut_ptr().cast(), sum);
+            }
+            _mm256_storeu_si256(out, last[1]);
+            pair_loaded::<EVEN_ODD, KEEP, true>(last, c, d, i2, i3, out.add(1));
+        } else if _mm256_testz_si256(cd, cd) != 0 {
+            pair_loaded::<EVEN_ODD, KEEP, true>(last, a, b, i0, i1, out);
+            if KEEP {
+                let sum = last[0];
+                _mm256_storeu_si256(i2.as_mut_ptr().cast(), sum);
+                _mm256_storeu_si256(i3.as_mut_ptr().cast(), sum);
+            }
+            _mm256_storeu_si256(out.add(1), last[1]);
+        } else {
+            pair_loaded::<EVEN_ODD, KEEP, false>(last, a, b, i0, i1, out);
+            pair_loaded::<EVEN_ODD, KEEP, true>(last, c, d, i2, i3, out.add(1));
+        }
     }
 }
 
@@ -645,8 +710,14 @@ impl Lanes for Avx2 {
             .as_chunks_mut()
             .0
             .split_at_mut(out.len());
-        let (pairs, some) = whole.as_chunks_mut();
-        let (out_pairs, out) = out.as_chunks_mut();
+        let (fours, rest_w) = whole.as_chunks_mut();
+        let (out_fours, rest_o) = out.as_chunks_mut();
+        for (image, out) in fours.iter_mut().zip(out_fours) {
+            // SAFETY: as above.
+            unsafe { four_halves::<EVEN_ODD, KEEP>(&mut last, image, out) };
+        }
+        let (pairs, some) = rest_w.as_chunks_mut();
+        let (out_pairs, out) = rest_o.as_chunks_mut();
         for (image, out) in pairs.iter_mut().zip(out_pairs) {
             // SAFETY: as above.
             unsafe { two_halves::<EVEN_ODD, KEEP>(&mut last, image, out) };

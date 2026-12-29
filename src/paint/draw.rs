@@ -37,7 +37,7 @@ impl PaintScratch {
         }
         self.spare_held.truncate(1);
         if let Some(held) = self.spare_held.first_mut()
-            && held.capacity() > max_held_tiles
+            && held.capacity() > max_held_tiles.min(4)
         {
             *held = Vec::new();
         }
