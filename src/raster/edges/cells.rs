@@ -49,9 +49,104 @@ pub trait Bits: Number + BitXor<Output = Self> {
     }
 }
 
+/// A single 32-bit number implementing [`Number`] and [`Bits`] for scalar
+/// settling without ambiguity against `Ord::min` / `Ord::max` on `i32`.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct One(pub i32);
+
+impl std::ops::Add for One {
+    type Output = One;
+    #[inline(always)]
+    fn add(self, other: One) -> One {
+        One(self.0.wrapping_add(other.0))
+    }
+}
+impl std::ops::Sub for One {
+    type Output = One;
+    #[inline(always)]
+    fn sub(self, other: One) -> One {
+        One(self.0.wrapping_sub(other.0))
+    }
+}
+impl std::ops::Mul for One {
+    type Output = One;
+    #[inline(always)]
+    fn mul(self, other: One) -> One {
+        One(self.0.wrapping_mul(other.0))
+    }
+}
+impl std::ops::BitAnd for One {
+    type Output = One;
+    #[inline(always)]
+    fn bitand(self, other: One) -> One {
+        One(self.0 & other.0)
+    }
+}
+impl BitXor for One {
+    type Output = One;
+    #[inline(always)]
+    fn bitxor(self, other: One) -> One {
+        One(self.0 ^ other.0)
+    }
+}
+
+impl Number for One {
+    type Test = One;
+
+    #[inline(always)]
+    fn all(self, value: i32) -> One {
+        One(value)
+    }
+    #[inline(always)]
+    fn min(self, other: One) -> One {
+        One(self.0.min(other.0))
+    }
+    #[inline(always)]
+    fn max(self, other: One) -> One {
+        One(self.0.max(other.0))
+    }
+    #[inline(always)]
+    fn up<const N: i32>(self) -> One {
+        One(self.0 << N)
+    }
+    #[inline(always)]
+    fn down<const N: i32>(self) -> One {
+        One(self.0 >> N)
+    }
+    #[inline(always)]
+    fn over(self, other: One) -> One {
+        One(self.0.min(1 << 24) / other.0)
+    }
+    #[inline(always)]
+    fn above(self, other: One) -> One {
+        One(-i32::from(self.0 > other.0))
+    }
+    #[inline(always)]
+    fn or(self, other: One, mask: One) -> One {
+        One(self.0 ^ ((self.0 ^ other.0) & mask.0))
+    }
+}
+
+impl Bits for One {
+    #[inline(always)]
+    fn up_by(self, other: One) -> One {
+        One(self.0.wrapping_shl(other.0 as u32))
+    }
+    #[inline(always)]
+    fn every(self, test: One) -> One {
+        test
+    }
+}
+
 /// How high the `row`th row lies.
 pub const fn height(row: usize) -> i32 {
     FIRST + APART * row as i32
+}
+
+/// The `MOVES` offset for `row`.
+pub const fn row_move(row: usize) -> i32 {
+    MOVES[row % 8]
 }
 
 /// The first row at a height or below it, from 0 to [`ROWS`] for one in the
@@ -91,6 +186,12 @@ pub struct Heights<N> {
 }
 
 impl<N: Bits> Heights<N> {
+    /// Constructs a block of row heights and rounding moves directly. O(1).
+    #[inline(always)]
+    pub fn new(height: N, moves: N) -> Self {
+        Heights { height, moves }
+    }
+
     /// The rows of a number that `load` makes, given each one's lane by lane, from
     /// the `first` on. O(1).
     #[inline(always)]

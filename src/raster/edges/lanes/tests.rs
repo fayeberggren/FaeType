@@ -52,6 +52,8 @@ fn all<L: Lanes>(l: L, [a, b, c]: [[f32; 8]; 3], [i, j, k]: [[i32; 8]; 3]) -> Ve
     let mask = q.less(r);
     out.extend([p + q, p - q, p * q, p / q, p.sqrt()].map(|v| bits_of(v.array())));
     out.extend([p.floor(), p.ceil(), p.near(), p.min(q), p.max(q)].map(|v| bits_of(v.array())));
+    let perm_m = l.perm(m & l.wholes(7));
+    let [dx, dy] = l.deinterleave(&a, &b);
     let bits = [
         p & q,
         p | q,
@@ -59,10 +61,14 @@ fn all<L: Lanes>(l: L, [a, b, c]: [[f32; 8]; 3], [i, j, k]: [[i32; 8]; 3]) -> Ve
         p.without(q),
         p.or(q, mask),
         p.then(q),
+        p.prev(q),
+        dx,
+        dy,
         p.less(q),
         p.at_most(q),
         p.equal(q),
         p.pick(m & l.wholes(7)),
+        l.pick_f(p, perm_m),
         l.same(m),
         l.all(a[0]),
         l.floats(m.down::<7>()),
@@ -90,6 +96,7 @@ fn all<L: Lanes>(l: L, [a, b, c]: [[f32; 8]; 3], [i, j, k]: [[i32; 8]; 3]) -> Ve
         m.up_by(n & l.wholes(31)),
         (m & l.wholes(i32::MAX)).over(small + l.wholes(1)),
         m.pick(n & l.wholes(7)),
+        l.pick_i(m, l.perm(n & l.wholes(7))),
         l.wholes(i[0]),
         l.lanes(i[0] as u8),
         l.first(i[0] as u32),
@@ -179,6 +186,10 @@ fn every_level_makes_the_same_light() {
                 let [a, b, c] = [0, 1, 2].map(|i| l.load_wholes(&changes[i]));
                 l.change(image.as_flattened_mut(), places, [a, b, c]);
                 l.change_some(image.as_flattened_mut(), places, [b, c], some);
+                if width >= 9 {
+                    let base = places.array()[0] as u32 as usize % (width - 8);
+                    l.change_row(image.as_flattened_mut(), base, [a, b]);
+                }
                 all.extend(image.iter().flatten().map(|&v| i32::from(v)));
                 kept.copy_from_slice(&image);
                 let mut again = image.clone();

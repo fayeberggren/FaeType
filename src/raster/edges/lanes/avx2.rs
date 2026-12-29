@@ -88,7 +88,7 @@ operators! { I:
     BitXor bitxor _mm256_xor_si256;
 }
 
-impl Floats for F {
+impl VertFloats for F {
     type I = I;
 
     both! { F:
@@ -98,9 +98,32 @@ impl Floats for F {
         at_most _mm256_cmp_ps::<_CMP_LE_OQ>;
         equal _mm256_cmp_ps::<_CMP_EQ_OQ>;
         without |a, mask| _mm256_andnot_ps(mask, a);
+    }
+    one! { F -> F:
+        near |v| F(_mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v));
+        sqrt |v| F(_mm256_sqrt_ps(v));
+    }
+    one! { F -> u32: signs |v| _mm256_movemask_ps(v) as u32; }
+    one! { F -> I:
+        whole |v| I(_mm256_cvtps_epi32(v));
+        bits |v| I(_mm256_castps_si256(v));
+    }
+    #[inline(always)]
+    fn or(self, other: F, mask: F) -> F {
+        // SAFETY: as in `both`.
+        unsafe { F(_mm256_blendv_ps(self.0, other.0, mask.0)) }
+    }
+}
+
+impl Floats for F {
+    both! { F:
         then |a, next| {
             let halves = _mm256_castps_si256(_mm256_permute2f128_ps::<0x21>(a, next));
             _mm256_castsi256_ps(_mm256_alignr_epi8::<4>(halves, _mm256_castps_si256(a)))
+        };
+        prev |a, before| {
+            let halves = _mm256_castps_si256(_mm256_permute2f128_ps::<0x03>(a, before));
+            _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(_mm256_castps_si256(a), halves))
         };
     }
     #[inline(always)]
@@ -111,20 +134,8 @@ impl Floats for F {
     one! { F -> F:
         floor |v| F(_mm256_floor_ps(v));
         ceil |v| F(_mm256_ceil_ps(v));
-        near |v| F(_mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v));
-        sqrt |v| F(_mm256_sqrt_ps(v));
     }
-    one! { F -> I:
-        whole |v| I(_mm256_cvtps_epi32(v));
-        bits |v| I(_mm256_castps_si256(v));
-    }
-    one! { F -> u32: signs |v| _mm256_movemask_ps(v) as u32; }
     one! { F -> [f32; 8]: array |v| std::mem::transmute::<__m256, [f32; 8]>(v); }
-    #[inline(always)]
-    fn or(self, other: F, mask: F) -> F {
-        // SAFETY: as in `both`.
-        unsafe { F(_mm256_blendv_ps(self.0, other.0, mask.0)) }
-    }
 }
 
 impl Number for I {
@@ -344,9 +355,29 @@ unsafe fn four_halves<const EVEN_ODD: bool, const KEEP: bool>(
     }
 }
 
-impl Lanes for Avx2 {
+impl Vertical for Avx2 {
     type F = F;
     type I = I;
+
+    #[inline(always)]
+    fn all(self, value: f32) -> F {
+        // SAFETY: `self` proves that the CPU has the level.
+        unsafe { F(_mm256_set1_ps(value)) }
+    }
+    #[inline(always)]
+    fn wholes(self, value: i32) -> I {
+        // SAFETY: as above.
+        unsafe { I(_mm256_set1_epi32(value)) }
+    }
+    #[inline(always)]
+    fn floats(self, values: I) -> F {
+        // SAFETY: as above.
+        unsafe { F(_mm256_cvtepi32_ps(values.0)) }
+    }
+}
+
+impl Lanes for Avx2 {
+    type Perm = I;
 
     #[inline(always)]
     fn apart<R>(self, f: impl FnOnce() -> R) -> R {
@@ -359,14 +390,30 @@ impl Lanes for Avx2 {
         unsafe { call(f) }
     }
     #[inline(always)]
-    fn all(self, value: f32) -> F {
-        // SAFETY: as above, here and below.
-        unsafe { F(_mm256_set1_ps(value)) }
+    fn perm(self, lanes: I) -> I {
+        lanes
     }
     #[inline(always)]
-    fn wholes(self, value: i32) -> I {
-        // SAFETY: as above.
-        unsafe { I(_mm256_set1_epi32(value)) }
+    fn pick_f(self, v: F, perm: I) -> F {
+        v.pick(perm)
+    }
+    #[inline(always)]
+    fn pick_i(self, v: I, perm: I) -> I {
+        v.pick(perm)
+    }
+    #[inline(always)]
+    fn deinterleave(self, lo: &[f32; 8], hi: &[f32; 8]) -> [F; 2] {
+        // SAFETY: as above, of two eight-float chunks.
+        unsafe {
+            let (a, b) = (_mm256_loadu_ps(lo.as_ptr()), _mm256_loadu_ps(hi.as_ptr()));
+            let x = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0b11_01_10_00>(
+                _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(a, b)),
+            ));
+            let y = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0b11_01_10_00>(
+                _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(a, b)),
+            ));
+            [F(x), F(y)]
+        }
     }
     #[inline(always)]
     fn load(self, values: &[f32; 8]) -> F {
@@ -423,39 +470,34 @@ impl Lanes for Avx2 {
     fn near(self, rows: &[u8], n: usize, mut found: impl FnMut(usize, usize, u32)) {
         let long = rows.len() / 4;
         assert!(long >= n + n / 2 + 32);
+        let base = rows.as_ptr();
         for from in (0..n).step_by(32) {
             let some = u32::MAX >> 32_usize.saturating_sub(n - from);
             // SAFETY: as above; `from` is below n and `far` at most n / 2, so 32
             // bytes from both together on are in a row.
-            let near = |own: &[__m256i; 4], far: usize| unsafe {
-                let sum = |row: usize| {
-                    let row = rows.as_ptr().add(row * long + from + far);
-                    _mm256_loadu_si256(row.cast())
-                };
-                let sum = |row: usize| _mm256_adds_epu8(own[(row + 2) % 4], sum(row));
-                let all = _mm256_max_epu8(
-                    _mm256_max_epu8(sum(0), sum(1)),
-                    _mm256_max_epu8(sum(2), sum(3)),
-                );
-                let apart = _mm256_cmpeq_epi8(all, _mm256_set1_epi8(-1));
-                !(_mm256_movemask_epi8(apart) as u32) & some
-            };
-            // SAFETY: as above.
-            let own = [0, 1, 2, 3].map(|row| unsafe {
-                _mm256_loadu_si256(rows.as_ptr().add(row * long + from).cast())
-            });
-            for far in 2..=n / 2 {
-                let near = near(&own, far);
-                if near != 0 {
-                    found(from, far, near);
+            unsafe {
+                let own0 = _mm256_loadu_si256(base.add(from).cast());
+                let own1 = _mm256_loadu_si256(base.add(long + from).cast());
+                let own2 = _mm256_loadu_si256(base.add(2 * long + from).cast());
+                let own3 = _mm256_loadu_si256(base.add(3 * long + from).cast());
+                let ff = _mm256_set1_epi8(-1);
+                for far in 2..=n / 2 {
+                    let at = from + far;
+                    let s0 = _mm256_adds_epu8(own2, _mm256_loadu_si256(base.add(at).cast()));
+                    let s1 = _mm256_adds_epu8(own3, _mm256_loadu_si256(base.add(long + at).cast()));
+                    let s2 =
+                        _mm256_adds_epu8(own0, _mm256_loadu_si256(base.add(2 * long + at).cast()));
+                    let s3 =
+                        _mm256_adds_epu8(own1, _mm256_loadu_si256(base.add(3 * long + at).cast()));
+                    let all = _mm256_max_epu8(_mm256_max_epu8(s0, s1), _mm256_max_epu8(s2, s3));
+                    let apart = _mm256_cmpeq_epi8(all, ff);
+                    let near = !(_mm256_movemask_epi8(apart) as u32) & some;
+                    if near != 0 {
+                        found(from, far, near);
+                    }
                 }
             }
         }
-    }
-    #[inline(always)]
-    fn floats(self, values: I) -> F {
-        // SAFETY: as above.
-        unsafe { F(_mm256_cvtepi32_ps(values.0)) }
     }
     #[inline(always)]
     fn same(self, values: I) -> F {

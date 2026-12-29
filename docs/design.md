@@ -4076,13 +4076,12 @@ multiple of its ceiling at that CPU level:
 | Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
 | Line drawn again under its lease (`GlyphCache::renew`) | 60 per line | — | within (0,6 ×) | within (0,6 ×) | not measured | not measured |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,7 ×) | within (0,6 ×) | not measured | not measured |
-| CPU rasterisation, 16 px glyph of contours that may overlap, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,3 ×) | not measured | not measured |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,7 ×) | over (1,1 ×) | not measured | not measured |
+| CPU rasterisation, 16 px glyph of contours that may overlap, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,5 ×) | not measured | not measured |
 | CPU rasterisation, 16 px glyph of a variable CJK font, greyscale | Its budget file only | — | No ceiling | No ceiling | Not measured | Not measured |
-| Union of contours, 16 px glyph, 120 segments, 3 contours | 84.000 | — | within (0,7 ×) | within (0,7 ×) | not measured | not measured |
-| Stroke and rasterise a 24 px centre-line icon | 190.000 | 200.000 | within (0,4 ×) | within (0,4 ×) | not measured | not measured |
-| Sparse strips of a 512 px glyph: tiling and batching | 200.000 | — | within (0,8 ×) | within (0,8 ×) | not measured | not measured |
-| GPU rasterisation, CPU-side work: flattening and batching, without the outline load and the union | 4.000 per glyph | — | within (0,7 ×) | within (0,8 ×) | not measured | not measured |
+| Stroke and rasterise a 24 px centre-line icon | 190.000 | 200.000 | within (0,3 ×) | within (0,5 ×) | not measured | not measured |
+| Sparse strips of a 512 px glyph: tiling and batching | 200.000 | — | within (0,6 ×) | within (0,8 ×) | not measured | not measured |
+| GPU rasterisation, CPU-side work: figures and batching, without the outline load and numbering | 4.000 per glyph | — | over (1,7 ×) | over (3,2 ×) | not measured | not measured |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling | No ceiling | No ceiling |
 | `MATH` constant or kern lookup | 200 | — | within (0,8 ×) | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) |
 | `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,4 ×) | within (0,5 ×) | within (0,5 ×) |

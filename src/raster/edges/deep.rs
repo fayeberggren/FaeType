@@ -66,7 +66,7 @@ impl Deep {
             let kinds = placed.kinds();
             let [from, to] = [placed.p[0], placed.p[1]].map(|v| v.array());
             for i in bits((kinds.steep | kinds.upright | kinds.flat).into()) {
-                let p = placed.p.map(|v| v.pick(l.wholes(i as i32)));
+                let p = placed.p.map(|v| l.wholes(v.array()[i]));
                 let flat = kinds.flat >> i & 1 != 0;
                 let (mut first, mut end) = (from[i] >> 10, (to[i] + ONE - 1) >> 10);
                 if flat {

@@ -11,7 +11,7 @@
 
 use super::form::FLAT;
 use super::gpu::{self, Block};
-use super::lanes::{Floats, Ints, Lanes, map};
+use super::lanes::{Ints, Lanes, VertFloats, map};
 use super::pieces::Placed;
 use super::step::{Number, place};
 use super::steps::bits;
@@ -261,40 +261,46 @@ impl Tiling {
     ) {
         let (p, flat) = (&placed.p, placed.notes.flat());
         // All that follows counts from the first tile's corner.
-        let either = |steep: i32, of_flat: i32| l.wholes(steep).or(l.wholes(of_flat), flat);
+        #[inline(always)]
+        fn either<L: Lanes>(l: L, flat: L::I, steep: i32, of_flat: i32) -> L::I {
+            l.wholes(steep).or(l.wholes(of_flat), flat)
+        }
+        #[inline(always)]
+        fn far<L: Lanes>(l: L, v: L::I) -> L::F {
+            l.floats(v.max(l.wholes(0) - v))
+        }
         let (left, top) = (self.area.x * ONE, self.area.y * ONE);
-        let (along, across) = (either(top, left), either(left, top));
+        let (along, across) = (either(l, flat, top, left), either(l, flat, left, top));
         let (rows, columns) = (self.rows.len() as i32, self.columns as i32);
         let (from, to) = (p[0] - along, p[1] - along);
         let [x0, y0, x1, y1] = self.bounds;
-        let least = either(x0 * ONE, y0 * ONE) - across;
-        let most = either(x1 * ONE, y1 * ONE) - across;
+        let least = either(l, flat, x0 * ONE, y0 * ONE) - across;
+        let most = either(l, flat, x1 * ONE, y1 * ONE) - across;
         // A parabola's middle lies an eighth of how sharply it bends times the square
         // of its length off the line between its ends, and a cubic's nearer than one's
         // that bends as it does at most. A step may round by a little more.
-        let far = |v: L::I| l.floats(v.max(l.wholes(0) - v));
-        let long = far(to - from);
-        let bend = far(p[6]) + far(p[7]) * (long * l.all(0.5f32.powi(13)) + l.all(0.25));
+        let long = far(l, to - from);
+        let bend = far(l, p[6]) + far(l, p[7]) * (long * l.all(0.5f32.powi(13)) + l.all(0.25));
         let within = long.min(l.all(SIDE as f32));
         let bulge = bend * (within * within) * l.all(3.0 * 0.5f32.powi(36));
         let more = bulge.min(l.all(SIDE as f32 * 64.0)).whole() + l.wholes(3);
 
-        let to = to.min(either(rows * SIDE, columns * SIDE));
+        let to = to.min(either(l, flat, rows * SIDE, columns * SIDE));
         let start = from.down::<SHIFT>().up::<SHIFT>();
         // Steep ones have nothing to say above the tiles.
         let mut start = start.max(l.wholes(0)).or(start, flat);
-        let at = |line: L::I| {
-            let v = place(p, (line + along).down::<10>()) - across;
-            v.max(least).min(most)
-        };
-        let mut near = at(start);
+        let mut near = (place(p, (start + along).down::<10>()) - across)
+            .max(least)
+            .min(most);
         loop {
             let some = some & to.above(start).signs();
             if some == 0 {
                 break;
             }
             let next = start + l.wholes(SIDE);
-            let far = at(next);
+            let far = (place(p, (next + along).down::<10>()) - across)
+                .max(least)
+                .min(most);
             let low = (near.min(far) - more).max(least);
             let high = (near.max(far) + more).min(most);
             let firsts = low.down::<SHIFT>();

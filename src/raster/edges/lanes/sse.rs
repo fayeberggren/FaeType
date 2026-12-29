@@ -20,6 +20,9 @@ pub use std::arch::x86_64::{
     _mm_xor_si128 as xor,
 };
 
+/// Precomputed byte shuffle masks for picking four lanes from two vectors.
+pub type Perm = [I; 2];
+
 /// Functions of a level, each safe where the CPU has it.
 macro_rules! level {
     ($($(#[$doc:meta])* fn $name:ident$(<const $n:ident: i32>)?($($arg:ident: $type:ty),*) -> $out:ty $body:block)*) => { $(
@@ -57,13 +60,33 @@ level! {
     fn signs(v: I) -> u32 { _mm_movemask_ps(_mm_castsi128_ps(v)) as u32 }
     /// The lanes of the first but its first, and then the first of the second.
     fn then(a: I, b: I) -> I { _mm_alignr_epi8::<4>(b, a) }
-    /// In each lane that of eight which `lanes` names.
-    fn pick(of: [I; 2], lanes: I) -> I {
+    /// The last lane of the first, and then the lanes of the second but its last.
+    fn prev(a: I, b: I) -> I { _mm_alignr_epi8::<12>(b, a) }
+    /// Deinterleaves two `[x0, y0, x1, y1]` vectors into `[x, y]`.
+    fn deinterleave(a: F, b: F) -> [F; 2] {
+        [_mm_shuffle_ps::<0x88>(a, b), _mm_shuffle_ps::<0xDD>(a, b)]
+    }
+    /// Zero-extends eight bytes into two vectors of four `i32`.
+    fn first(from: *const u8) -> [I; 2] {
+        let raw = _mm_loadl_epi64(from.cast());
+        [_mm_cvtepu8_epi32(raw), _mm_cvtepu8_epi32(_mm_srli_si128::<4>(raw))]
+    }
+    /// Precomputes byte shuffle masks for picking four lanes from eight.
+    fn perm(lanes: I) -> Perm {
         let bytes = _mm_mullo_epi32(lanes, _mm_set1_epi32(0x0404_0404));
         let bytes = _mm_add_epi32(bytes, _mm_set1_epi32(0x0302_0100));
-        // A byte's place whose highest bit is set gives 0.
-        let first = _mm_shuffle_epi8(of[0], _mm_adds_epu8(bytes, _mm_set1_epi8(0x70)));
-        _mm_or_si128(first, _mm_shuffle_epi8(of[1], _mm_sub_epi8(bytes, _mm_set1_epi8(16))))
+        [
+            _mm_adds_epu8(bytes, _mm_set1_epi8(0x70)),
+            _mm_sub_epi8(bytes, _mm_set1_epi8(16)),
+        ]
+    }
+    /// Picks four lanes from eight using precomputed shuffle masks.
+    fn pick_with(of: [I; 2], perm: Perm) -> I {
+        _mm_or_si128(_mm_shuffle_epi8(of[0], perm[0]), _mm_shuffle_epi8(of[1], perm[1]))
+    }
+    /// In each lane that of eight which `lanes` names.
+    fn pick(of: [I; 2], lanes: I) -> I {
+        pick_with(of, perm(lanes))
     }
     /// Four rows as columns.
     fn turned(rows: [F; 4]) -> [F; 4] {
@@ -79,6 +102,15 @@ level! {
     }
     /// The lower half of each lane of the first, and that of the second above it.
     fn both(a: I, b: I) -> I { _mm_blend_epi16::<0b1010_1010>(a, _mm_slli_epi32::<16>(b)) }
+    /// Adds two 16-bit numbers packed in `both` to those at `to`.
+    fn add_two(to: *mut i16, both: i32) -> () {
+        let sum = _mm_add_epi16(_mm_loadu_si32(to.cast()), _mm_cvtsi32_si128(both));
+        _mm_storeu_si32(to.cast(), sum);
+    }
+    /// Shifts eight 16-bit lanes up by one lane, zero-filling lane 0.
+    fn shl16_1(v: I) -> I { _mm_slli_si128::<2>(v) }
+    /// Extracts the last 16-bit lane.
+    fn extract_last16(v: I) -> i16 { _mm_extract_epi16::<7>(v) as i16 }
     /// Adds four 16-bit numbers to those at `to`.
     fn add_four(to: *mut i16, changes: *const i16) -> () {
         let sum = _mm_add_epi16(_mm_loadl_epi64(to.cast()), _mm_loadl_epi64(changes.cast()));

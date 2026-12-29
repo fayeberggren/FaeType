@@ -175,7 +175,7 @@ impl Bands {
         // The first go behind those there, and what the eight lacks room for is
         // the next one's first.
         let (lanes, lane) = (l.load_wholes(&LANES), l.wholes(lane as i32));
-        let to = l.first(some.into()).pick((lanes - lane) & l.wholes(7));
+        let to = l.perm(l.first(some.into()).pick((lanes - lane) & l.wholes(7)));
         let there = lane.above(lanes);
         let Placed {
             p,
@@ -188,7 +188,7 @@ impl Bands {
         let columns = [a, b, c, d, e, f, g, h, part, &notes.0, low, high];
         if let [own, next @ ..] = &mut self.opens[at..self.open.div_ceil(8)] {
             for (k, v) in columns.into_iter().enumerate() {
-                let v = v.pick(to);
+                let v = l.pick_i(*v, to);
                 own[k] = v.or(l.load_wholes(&own[k]), there).array();
                 if let Some(next) = next.first_mut() {
                     next[k] = v.array();

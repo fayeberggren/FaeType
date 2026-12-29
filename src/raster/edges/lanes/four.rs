@@ -15,6 +15,17 @@ use level as v;
 /// The pixels of a vector of light, and of two of changes.
 const HALF: usize = RUN / 2;
 
+/// Every bit of as many as are asked for, and none of the others.
+static OWN: [i16; 2 * HALF] = {
+    let mut own = [0; 2 * HALF];
+    let mut i = 0;
+    while i < HALF {
+        own[i] = -1;
+        i += 1;
+    }
+    own
+};
+
 /// The level of four lanes that the architecture has: SSE4.2 or NEON.
 #[derive(Clone, Copy)]
 pub struct Four(());
@@ -28,6 +39,191 @@ pub struct F([v::F; 2]);
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct I([v::I; 2]);
+
+/// Four `f32` in a single hardware vector, for spill-free vertical kernels.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct HalfF(v::F);
+
+/// Four `i32` in a single hardware vector, for spill-free vertical kernels.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct HalfI(v::I);
+
+/// Single-vector 4-lane context for [`Vertical`].
+#[derive(Clone, Copy)]
+struct FourHalf;
+
+macro_rules! half_ops {
+    ($type:ident: $($operator:ident $name:ident $f:ident;)*) => { $(
+        impl $operator for $type {
+            type Output = $type;
+            #[inline(always)]
+            fn $name(self, other: Self) -> Self {
+                // SAFETY: only constructed inside a `Four` kernel.
+                $type(unsafe { v::$f(self.0, other.0) })
+            }
+        }
+    )* };
+}
+half_ops! { HalfF:
+    Add add add_f;
+    Sub sub sub_f;
+    Mul mul mul_f;
+    Div div div;
+    BitAnd bitand and_f;
+    BitOr bitor or_f;
+    BitXor bitxor xor_f;
+}
+half_ops! { HalfI:
+    Add add add;
+    Sub sub sub;
+    Mul mul mul;
+    BitAnd bitand and;
+    BitOr bitor or;
+}
+
+impl Number for HalfI {
+    type Test = HalfI;
+
+    #[inline(always)]
+    fn all(self, value: i32) -> HalfI {
+        // SAFETY: only constructed inside a `Four` kernel.
+        HalfI(unsafe { v::all(value) })
+    }
+    #[inline(always)]
+    fn min(self, other: HalfI) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::min(self.0, other.0) })
+    }
+    #[inline(always)]
+    fn max(self, other: HalfI) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::max(self.0, other.0) })
+    }
+    #[inline(always)]
+    fn up<const N: i32>(self) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::up::<N>(self.0) })
+    }
+    #[inline(always)]
+    fn down<const N: i32>(self) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::down::<N>(self.0) })
+    }
+    #[inline(always)]
+    fn over(self, other: HalfI) -> HalfI {
+        // SAFETY: as above.
+        unsafe {
+            let a = v::min(self.0, v::all(1 << 24));
+            HalfI(v::cut(v::div(v::floats(a), v::floats(other.0))))
+        }
+    }
+    #[inline(always)]
+    fn above(self, other: HalfI) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::above(self.0, other.0) })
+    }
+    #[inline(always)]
+    fn or(self, other: HalfI, mask: HalfI) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::choose(self.0, other.0, mask.0) })
+    }
+}
+
+impl VertInts for HalfI {}
+
+impl VertFloats for HalfF {
+    type I = HalfI;
+
+    #[inline(always)]
+    fn min(self, other: HalfF) -> HalfF {
+        // SAFETY: only constructed inside a `Four` kernel.
+        HalfF(unsafe { v::min_f(self.0, other.0) })
+    }
+    #[inline(always)]
+    fn max(self, other: HalfF) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe { v::max_f(self.0, other.0) })
+    }
+    #[inline(always)]
+    fn near(self) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe { v::near(self.0) })
+    }
+    #[inline(always)]
+    fn sqrt(self) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe { v::sqrt(self.0) })
+    }
+    #[inline(always)]
+    fn less(self, other: HalfF) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe { v::less(self.0, other.0) })
+    }
+    #[inline(always)]
+    fn at_most(self, other: HalfF) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe { v::at_most(self.0, other.0) })
+    }
+    #[inline(always)]
+    fn equal(self, other: HalfF) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe { v::equal_f(self.0, other.0) })
+    }
+    #[inline(always)]
+    fn or(self, other: HalfF, mask: HalfF) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe {
+            v::same(v::choose(
+                v::bits_of(self.0),
+                v::bits_of(other.0),
+                v::bits_of(mask.0),
+            ))
+        })
+    }
+    #[inline(always)]
+    fn without(self, mask: HalfF) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe { v::without_f(self.0, mask.0) })
+    }
+    #[inline(always)]
+    fn signs(self) -> u32 {
+        // SAFETY: as above.
+        unsafe { v::signs(v::bits_of(self.0)) }
+    }
+    #[inline(always)]
+    fn whole(self) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::whole(self.0) })
+    }
+    #[inline(always)]
+    fn bits(self) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::bits_of(self.0) })
+    }
+}
+
+impl Vertical for FourHalf {
+    type F = HalfF;
+    type I = HalfI;
+
+    #[inline(always)]
+    fn all(self, value: f32) -> HalfF {
+        // SAFETY: only constructed inside a `Four` kernel.
+        HalfF(unsafe { v::all_f(value) })
+    }
+    #[inline(always)]
+    fn wholes(self, value: i32) -> HalfI {
+        // SAFETY: as above.
+        HalfI(unsafe { v::all(value) })
+    }
+    #[inline(always)]
+    fn floats(self, values: HalfI) -> HalfF {
+        // SAFETY: as above.
+        HalfF(unsafe { v::floats(values.0) })
+    }
+}
 
 impl Four {
     /// # Safety
@@ -90,7 +286,7 @@ operators! { I:
     BitXor bitxor xor;
 }
 
-impl Floats for F {
+impl VertFloats for F {
     type I = I;
 
     both! { F:
@@ -101,12 +297,20 @@ impl Floats for F {
         equal equal_f;
         without without_f;
     }
-    one! { F: floor floor; ceil ceil; near near; sqrt sqrt; }
+    one! { F: near near; sqrt sqrt; }
     one! { I: whole whole; bits bits_of; }
     #[inline(always)]
     fn or(self, other: F, mask: F) -> F {
         F(two!(v::same, self.bits().or(other.bits(), mask.bits())))
     }
+    #[inline(always)]
+    fn signs(self) -> u32 {
+        self.bits().signs()
+    }
+}
+
+impl Floats for F {
+    one! { F: floor floor; ceil ceil; }
     #[inline(always)]
     fn then(self, next: F) -> F {
         let ([a, b], [c, _]) = (self.bits().0, next.bits().0);
@@ -115,12 +319,15 @@ impl Floats for F {
         F(two!(v::same, next))
     }
     #[inline(always)]
-    fn pick(self, lanes: I) -> F {
-        F(two!(v::same, self.bits().pick(lanes)))
+    fn prev(self, before: F) -> F {
+        let ([a, b], [_, prev]) = (self.bits().0, before.bits().0);
+        // SAFETY: as in `two`.
+        let out = I(unsafe { [v::prev(prev, a), v::prev(a, b)] });
+        F(two!(v::same, out))
     }
     #[inline(always)]
-    fn signs(self) -> u32 {
-        self.bits().signs()
+    fn pick(self, lanes: I) -> F {
+        F(two!(v::same, self.bits().pick(lanes)))
     }
     #[inline(always)]
     fn array(self) -> [f32; 8] {
@@ -263,9 +470,28 @@ unsafe fn half<const EVEN_ODD: bool, const KEEP: bool>(
     }
 }
 
-impl Lanes for Four {
+impl Vertical for Four {
     type F = F;
     type I = I;
+
+    #[inline(always)]
+    fn all(self, value: f32) -> F {
+        // SAFETY: `self` proves that the CPU has the level.
+        F([unsafe { v::all_f(value) }; 2])
+    }
+    #[inline(always)]
+    fn wholes(self, value: i32) -> I {
+        // SAFETY: as above.
+        I([unsafe { v::all(value) }; 2])
+    }
+    #[inline(always)]
+    fn floats(self, values: I) -> F {
+        F(two!(v::floats, values))
+    }
+}
+
+impl Lanes for Four {
+    type Perm = [v::Perm; 2];
 
     #[inline(always)]
     fn apart<R>(self, f: impl FnOnce() -> R) -> R {
@@ -279,14 +505,32 @@ impl Lanes for Four {
         unsafe { call(f) }
     }
     #[inline(always)]
-    fn all(self, value: f32) -> F {
-        // SAFETY: as above, here and below.
-        F([unsafe { v::all_f(value) }; 2])
+    fn first(self, some: u32) -> I {
+        // SAFETY: as above; a row of the table is 8 bytes.
+        I(unsafe { v::first(FIRST[some as usize % 256].as_ptr()) })
     }
     #[inline(always)]
-    fn wholes(self, value: i32) -> I {
+    fn perm(self, lanes: I) -> [v::Perm; 2] {
+        two!(v::perm, lanes)
+    }
+    #[inline(always)]
+    fn pick_f(self, v: F, perm: [v::Perm; 2]) -> F {
+        self.same(self.pick_i(v.bits(), perm))
+    }
+    #[inline(always)]
+    fn pick_i(self, v: I, perm: [v::Perm; 2]) -> I {
         // SAFETY: as above.
-        I([unsafe { v::all(value) }; 2])
+        I(unsafe { [v::pick_with(v.0, perm[0]), v::pick_with(v.0, perm[1])] })
+    }
+    #[inline(always)]
+    fn deinterleave(self, lo: &[f32; 8], hi: &[f32; 8]) -> [F; 2] {
+        let (a, b) = (self.load(lo), self.load(hi));
+        // SAFETY: as above.
+        unsafe {
+            let [x0, y0] = v::deinterleave(a.0[0], a.0[1]);
+            let [x1, y1] = v::deinterleave(b.0[0], b.0[1]);
+            [F([x0, x1]), F([y0, y1])]
+        }
     }
     #[inline(always)]
     fn load(self, values: &[f32; 8]) -> F {
@@ -336,28 +580,29 @@ impl Lanes for Four {
     fn near(self, rows: &[u8], n: usize, mut found: impl FnMut(usize, usize, u32)) {
         let long = rows.len() / 4;
         assert!(long >= n + n / 2 + 32);
-        // SAFETY: as above, of 16 bytes in a row wherever this is called.
-        let load =
-            |row: usize, i: usize| unsafe { v::load(rows.as_ptr().add(row * long + i).cast()) };
+        let base = rows.as_ptr();
         for from in (0..n).step_by(16) {
             let some = u32::MAX >> 32_usize.saturating_sub(n - from);
-            let own = [load(0, from), load(1, from), load(2, from), load(3, from)];
-            for far in 2..=n / 2 {
-                // SAFETY: as above; `from` is below n and `far` at most n / 2, so 16 bytes
-                // from both together on are in a row.
-                let near = unsafe {
-                    let sum = |row: usize| v::add8(own[(row + 2) % 4], load(row, from + far));
-                    v::below_255(v::max8(v::max8(sum(0), sum(1)), v::max8(sum(2), sum(3))))
-                } & some;
-                if near != 0 {
-                    found(from, far, near);
+            // SAFETY: as above; `from` is below n and `far` at most n / 2, so 16 bytes
+            // from both together on are in a row.
+            unsafe {
+                let own0 = v::load(base.add(from).cast());
+                let own1 = v::load(base.add(long + from).cast());
+                let own2 = v::load(base.add(2 * long + from).cast());
+                let own3 = v::load(base.add(3 * long + from).cast());
+                for far in 2..=n / 2 {
+                    let at = from + far;
+                    let s0 = v::add8(own2, v::load(base.add(at).cast()));
+                    let s1 = v::add8(own3, v::load(base.add(long + at).cast()));
+                    let s2 = v::add8(own0, v::load(base.add(2 * long + at).cast()));
+                    let s3 = v::add8(own1, v::load(base.add(3 * long + at).cast()));
+                    let near = v::below_255(v::max8(v::max8(s0, s1), v::max8(s2, s3))) & some;
+                    if near != 0 {
+                        found(from, far, near);
+                    }
                 }
             }
         }
-    }
-    #[inline(always)]
-    fn floats(self, values: I) -> F {
-        F(two!(v::floats, values))
     }
     #[inline(always)]
     fn same(self, values: I) -> F {
@@ -388,11 +633,195 @@ impl Lanes for Four {
         for i in bits(some) {
             // SAFETY: as above, of two changes, the halves of a number.
             unsafe {
-                let pixels = image.as_mut_ptr().add(places[i] as u32 as usize);
-                let [a, b]: [i16; 2] = std::mem::transmute(changes[i]);
-                *pixels = (*pixels).wrapping_add(a);
-                *pixels.add(1) = (*pixels.add(1)).wrapping_add(b);
+                v::add_two(
+                    image.as_mut_ptr().add(places[i] as u32 as usize),
+                    changes[i],
+                );
             }
+        }
+    }
+    #[inline(always)]
+    fn change_row(self, image: &mut [i16], base: usize, [a, b]: [I; 2]) {
+        assert!(base + 9 <= image.len());
+        // SAFETY: as above, and `base + 9 <= image.len()`.
+        unsafe {
+            let a16 = v::pack32(a.0[0], a.0[1]);
+            let b16 = v::pack32(b.0[0], b.0[1]);
+            let delta = v::add16(a16, v::shl16_1(b16));
+            let ptr = image.as_mut_ptr().add(base).cast::<i32>();
+            v::store(ptr, v::add16(v::load(ptr), delta));
+            let tail = v::extract_last16(b16);
+            *image.get_unchecked_mut(base + 8) = image.get_unchecked(base + 8).wrapping_add(tail);
+        }
+    }
+    #[inline(always)]
+    fn eval_step(self, p: &[I; 8], line: I, bounds: [I; 2], some: u8) -> Step<I> {
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.2"))]
+        #[inline(never)]
+        unsafe fn half<const H: usize>(p: &[I; 8], line: HalfI, bounds: [HalfI; 2]) -> Step<HalfI> {
+            let ph = make(|k| HalfI(p[k].0[H]));
+            step(&ph, line, bounds)
+        }
+        // SAFETY: `self` proves that the CPU has the level.
+        unsafe {
+            let lo = half::<0>(
+                p,
+                HalfI(line.0[0]),
+                [HalfI(bounds[0].0[0]), HalfI(bounds[1].0[0])],
+            );
+            let hi = if some & 0xf0 != 0 {
+                half::<1>(
+                    p,
+                    HalfI(line.0[1]),
+                    [HalfI(bounds[0].0[1]), HalfI(bounds[1].0[1])],
+                )
+            } else {
+                Step::empty(HalfI(bounds[0].0[1]))
+            };
+            Step::join(lo, hi, |a, b| I([a.0, b.0]))
+        }
+    }
+    #[inline(always)]
+    fn eval_from_ends(self, ends: [I; 2], across: [I; 3], sag: I, sign: I) -> Step<I> {
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.2"))]
+        #[inline(never)]
+        unsafe fn half(
+            ends: [HalfI; 2],
+            across: [HalfI; 3],
+            sag: HalfI,
+            sign: HalfI,
+        ) -> Step<HalfI> {
+            let (zero, one) = (HalfI(v::all(0)), HalfI(v::all(1)));
+            Step::from_ends(
+                ends,
+                across,
+                sag,
+                sign,
+                #[inline(always)]
+                |low, high, next, bend| {
+                    // SAFETY: only constructed inside a `Four` kernel.
+                    if unsafe { v::signs((high[0].max(high[1]) - next).above(zero).0) } == 0 {
+                        return zero;
+                    }
+                    let over0 = (high[0] - next).max(zero);
+                    let wide0 = (high[0] - low[0]).max(one);
+                    let sum0 = (over0 + (low[0] - next).max(zero) - bend).max(zero);
+                    let over1 = (high[1] - next).max(zero);
+                    let wide1 = (high[1] - low[1]).max(one);
+                    let sum1 = (over1 + (low[1] - next).max(zero) - bend).max(zero);
+                    (over0.min(wide0) * sum0).over(wide0) + (over1.min(wide1) * sum1).over(wide1)
+                },
+            )
+        }
+        // SAFETY: `self` proves that the CPU has the level.
+        unsafe {
+            let lo = half(
+                [HalfI(ends[0].0[0]), HalfI(ends[1].0[0])],
+                [
+                    HalfI(across[0].0[0]),
+                    HalfI(across[1].0[0]),
+                    HalfI(across[2].0[0]),
+                ],
+                HalfI(sag.0[0]),
+                HalfI(sign.0[0]),
+            );
+            let hi = half(
+                [HalfI(ends[0].0[1]), HalfI(ends[1].0[1])],
+                [
+                    HalfI(across[0].0[1]),
+                    HalfI(across[1].0[1]),
+                    HalfI(across[2].0[1]),
+                ],
+                HalfI(sag.0[1]),
+                HalfI(sign.0[1]),
+            );
+            Step::join(lo, hi, |a, b| I([a.0, b.0]))
+        }
+    }
+    #[inline(always)]
+    fn eval_numbers(self, along: [I; 2], across: [I; 2], slopes: [F; 2], some: u8) -> [I; 4] {
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.2"))]
+        #[inline(never)]
+        unsafe fn half(along: [HalfI; 2], across: [HalfI; 2], slopes: [HalfF; 2]) -> [HalfI; 4] {
+            numbers(FourHalf, along, across, slopes)
+        }
+        // SAFETY: `self` proves that the CPU has the level.
+        unsafe {
+            let lo = half(
+                [HalfI(along[0].0[0]), HalfI(along[1].0[0])],
+                [HalfI(across[0].0[0]), HalfI(across[1].0[0])],
+                [HalfF(slopes[0].0[0]), HalfF(slopes[1].0[0])],
+            );
+            let hi = if some & 0xf0 != 0 {
+                half(
+                    [HalfI(along[0].0[1]), HalfI(along[1].0[1])],
+                    [HalfI(across[0].0[1]), HalfI(across[1].0[1])],
+                    [HalfF(slopes[0].0[1]), HalfF(slopes[1].0[1])],
+                )
+            } else {
+                lo
+            };
+            [
+                I([lo[0].0, hi[0].0]),
+                I([lo[1].0, hi[1].0]),
+                I([lo[2].0, hi[2].0]),
+                I([lo[3].0, hi[3].0]),
+            ]
+        }
+    }
+    #[inline(always)]
+    fn eval_piece(self, curve: &[F; 8], last: F, some: u8) -> ([F; 6], I, F) {
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.2"))]
+        #[inline(never)]
+        unsafe fn half<const H: usize>(curve: &[F; 8], last: HalfF) -> ([HalfF; 6], HalfI, HalfF) {
+            let c = make(|k| HalfF(curve[k].0[H]));
+            piece(FourHalf, c, last)
+        }
+        // SAFETY: `self` proves that the CPU has the level.
+        unsafe {
+            let (p0, n0, d0) = half::<0>(curve, HalfF(last.0[0]));
+            let (p1, n1, d1) = if some & 0xf0 != 0 {
+                half::<1>(curve, HalfF(last.0[1]))
+            } else {
+                (p0, n0, d0)
+            };
+            (
+                make(|k| F([p0[k].0, p1[k].0])),
+                I([n0.0, n1.0]),
+                F([d0.0, d1.0]),
+            )
+        }
+    }
+    #[inline(always)]
+    fn eval_halve(self, curve: &[F; 8], chords: F, within: &[F; 4], count: u8) -> [[F; 8]; 2] {
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.2"))]
+        #[inline(never)]
+        unsafe fn half<const H: usize>(
+            curve: &[F; 8],
+            chords: HalfF,
+            within: &[F; 4],
+        ) -> [[HalfF; 8]; 2] {
+            let c = make(|k| HalfF(curve[k].0[H]));
+            let w = make(|k| HalfF(within[k].0[H]));
+            halve(FourHalf, c, chords, &w)
+        }
+        // SAFETY: `self` proves that the CPU has the level.
+        unsafe {
+            let [a0, b0] = half::<0>(curve, HalfF(chords.0[0]), within);
+            let [a1, b1] = if count > 4 {
+                half::<1>(curve, HalfF(chords.0[1]), within)
+            } else {
+                [a0, b0]
+            };
+            [
+                make(|k| F([a0[k].0, a1[k].0])),
+                make(|k| F([b0[k].0, b1[k].0])),
+            ]
         }
     }
     #[inline(always)]
@@ -411,12 +840,35 @@ impl Lanes for Four {
             unsafe { half::<EVEN_ODD, KEEP>(&mut last, image, out) };
         }
         if let ([image, ..], false) = (more, rest.is_empty()) {
-            // What is past the last pixel is no sum.
-            image[rest.len()..].fill(0);
             let mut out = [0; HALF];
-            // SAFETY: as above.
-            unsafe { half::<EVEN_ODD, KEEP>(&mut last, image, &mut out) };
-            rest.copy_from_slice(&out[..rest.len()]);
+            // What is past the last pixel is no sum.
+            let pixels = &OWN[HALF - rest.len()..][..HALF];
+            // SAFETY: as above; all are 32 bytes of any value.
+            unsafe {
+                let img = image.as_mut_ptr().cast::<i32>();
+                let pix = pixels.as_ptr().cast::<i32>();
+                v::store(img, v::and(v::load(img), v::load(pix)));
+                v::store(img.add(4), v::and(v::load(img.add(4)), v::load(pix.add(4))));
+                half::<EVEN_ODD, KEEP>(&mut last, image, &mut out);
+                let n = rest.len();
+                let (dst, src) = (rest.as_mut_ptr(), out.as_ptr());
+                let mut i = 0;
+                if n >= 8 {
+                    dst.cast::<u64>()
+                        .write_unaligned(src.cast::<u64>().read_unaligned());
+                    i = 8;
+                }
+                if n - i >= 4 {
+                    dst.add(i)
+                        .cast::<u32>()
+                        .write_unaligned(src.add(i).cast::<u32>().read_unaligned());
+                    i += 4;
+                }
+                while i < n {
+                    *dst.add(i) = *src.add(i);
+                    i += 1;
+                }
+            }
         }
         if EVEN_ODD {
             return 0;

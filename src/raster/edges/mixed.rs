@@ -2,10 +2,12 @@
 //! tells: each is settled by itself, from the steps that touch it.
 
 use super::ONE;
-use super::cells::{self, DEEP, FEW, Heights, PLANES, ROWS, Rows, SURE, half, rounded, shade};
+use super::cells::{
+    self, DEEP, FEW, Heights, One, PLANES, ROWS, Rows, SURE, half, height as cell_height, rounded,
+    row_move, shade,
+};
 use super::lanes::{Ints, Lanes, make, map};
 use super::step::{Number, Packed};
-use super::steps::bits;
 use super::trace::{empty_for, room_for};
 
 /// The rows that are settled at a time.
@@ -92,28 +94,23 @@ pub struct Line {
     pub turned: bool,
 }
 
-/// What a pixel to settle is touched with, in 24 bits: a line, as twice its place in
+/// What a pixel to settle is touched with: a line, as twice its place in
 /// `lines` and one more, or a step, as 64 times the place of its eight in `kept`, 8
 /// times its lane, and twice how many pixels that one is after the step's first; and
-/// the place of the pixel's touch before it in 24 more.
+/// the place of the pixel's touch before it.
 #[derive(Clone, Copy, Debug)]
-struct Touch([u16; 3]);
+struct Touch([u32; 2]);
 
 impl Touch {
     #[inline(always)]
     fn new(of: u32, before: u32) -> Self {
-        Touch([
-            of as u16,
-            (of >> 16 | before << 8) as u16,
-            (before >> 8) as u16,
-        ])
+        Touch([of, before])
     }
 
     /// What it is, and the one before it.
     #[inline(always)]
     fn get(self) -> [u32; 2] {
-        let [a, b, c] = self.0.map(u32::from);
-        [a | (b & 0xff) << 16, b >> 8 | c << 8]
+        self.0
     }
 }
 
@@ -227,48 +224,64 @@ impl Marks {
         for (i, mixed) in self.mixed.iter().enumerate() {
             self.seen[usize::from(mixed.pixel)] = i as u16 | SETTLED;
         }
-        for i in 0..self.kept.len() {
-            let Kept { touched, flat, .. } = self.kept[i];
-            let next = if flat { self.width as u16 } else { 1 };
-            for (n, touched) in touched.into_iter().enumerate() {
-                for lane in bits(touched.into()) {
-                    let first = self.kept[i].places[lane];
-                    self.add(
-                        first.wrapping_add(n as u16 * next),
-                        (i << 6 | lane << 3 | n << 1) as u32,
-                    );
+        let width = self.width as u16;
+        let seen = &self.seen;
+        let mixed = &mut self.mixed;
+        let touches = &mut self.touches;
+        let full = &mut self.full;
+        room_for(touches, mixed.len() * 4);
+        let mut add = |pixel: u16, of: u32| {
+            let entry = seen[usize::from(pixel)];
+            if entry < SETTLED {
+                return;
+            }
+            // One with that bit may be a pixel's parts, too.
+            let Some(m) = mixed
+                .get_mut(usize::from(entry & !SETTLED))
+                .filter(|m| m.pixel == pixel)
+            else {
+                return;
+            };
+            let count = touches.len() as u32;
+            *full |= count == NONE;
+            if count < NONE {
+                m.count = m.count.saturating_add(1);
+                let before = std::mem::replace(&mut m.last, count);
+                room_for(touches, 1);
+                touches.push(Touch::new(of, before));
+            }
+        };
+        for (i, kept) in self.kept.iter().enumerate() {
+            let next = if kept.flat { width } else { 1 };
+            let base = i << 6;
+            for n in 0..3 {
+                let mut mask = kept.touched[n];
+                if mask == 0 {
+                    continue;
+                }
+                let step = n as u16 * next;
+                let n_bits = n << 1;
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let pixel = kept.places[lane].wrapping_add(step);
+                    add(pixel, (base | lane << 3 | n_bits) as u32);
                 }
             }
         }
-        for i in 0..self.lines.len() {
-            for pixel in self.pixels_of(self.lines[i]) {
-                self.add(pixel as u16, (i << 1 | 1) as u32);
+        let stride = self.width as usize;
+        for (i, line) in self.lines.iter().enumerate() {
+            let step = if line.level { 1 } else { stride };
+            let count = ((line.to + ONE - 1) >> 10) as usize;
+            let of = (i << 1 | 1) as u32;
+            let mut pixel = line.place as usize;
+            for _ in 0..count {
+                add(pixel as u16, of);
+                pixel += step;
             }
         }
-        if self.full {
-            self.mixed.clear();
-        }
-    }
-
-    /// Lists that something touches a pixel, if that is to be settled. O(1).
-    #[inline(always)]
-    fn add(&mut self, pixel: u16, of: u32) {
-        let seen = self.seen[usize::from(pixel)];
-        if seen < SETTLED {
-            return;
-        }
-        // One with that bit may be a pixel's parts, too.
-        let mixed = self.mixed.get_mut(usize::from(seen % SETTLED));
-        let Some(mixed) = mixed.filter(|mixed| mixed.pixel == pixel) else {
-            return;
-        };
-        let count = self.touches.len() as u32;
-        self.full |= count == NONE;
-        if count < NONE {
-            mixed.count = mixed.count.saturating_add(1);
-            let before = std::mem::replace(&mut mixed.last, count);
-            room_for(&mut self.touches, 1);
-            self.touches.push(Touch::new(of, before));
+        if *full {
+            mixed.clear();
         }
     }
 
@@ -282,37 +295,35 @@ impl Marks {
             let line = &self.lines[of / 2];
             let n = pixel - line.place;
             let n = if line.level { n } else { n / self.width };
-            let [from, to] = [line.from, line.to].map(|v| {
-                let along = (v - n as i32 * ONE).clamp(0, ONE);
-                if line.level {
-                    [along, line.across]
-                } else {
-                    [line.across, along]
-                }
-            });
+            let shift = n as i32 * ONE;
+            let a = (line.from - shift).clamp(0, ONE);
+            let b = (line.to - shift).clamp(0, ONE);
+            let (from, to) = if line.level {
+                ([a, line.across], [b, line.across])
+            } else {
+                ([line.across, a], [line.across, b])
+            };
             return ([from, to, to], line.turned, 0);
         }
         let kept = &self.kept[of >> 6];
         let (lane, n) = (of >> 3 & 7, (of >> 1 & 3) as i32);
-        let Packed { across, along } = kept.steps;
         let step = Packed {
-            across: across[lane],
-            along: along[lane],
+            across: kept.steps.across[lane],
+            along: kept.steps.along[lane],
         };
-        let (points, bulge) = step.points();
-        let moved = points.map(|[along, across]| {
-            let across = across - n * ONE;
-            if kept.flat {
-                [along, across]
-            } else {
-                [across, along]
-            }
-        });
+        let ([[al0, ac0], [al1, ac1], [al2, ac2]], bulge) = step.points();
+        let shift = n * ONE;
+        let (ac0, ac1, ac2) = (ac0 - shift, ac1 - shift, ac2 - shift);
+        let moved = if kept.flat {
+            [[al0, ac0], [al1, ac1], [al2, ac2]]
+        } else {
+            [[ac0, al0], [ac1, al1], [ac2, al2]]
+        };
         (moved, kept.turned >> lane & 1 != 0, bulge)
     }
 
     /// What that adds to the pixel's sum. O(1).
-    fn own<L: Lanes>(&self, l: L, of: u32, pixel: u32) -> i32 {
+    fn own(&self, of: u32, pixel: u32) -> i32 {
         let ([from, .., to], turned, _) = self.points(of, pixel);
         let of = of as usize;
         let own = if of & 1 != 0 {
@@ -321,16 +332,19 @@ impl Marks {
             (share * (to[1] - from[1]) + ONE / 2) >> 10
         } else {
             let kept = &self.kept[of >> 6];
-            let Packed { across, along } = kept.steps;
-            let [across, along] = map([across, along], |v| l.load_wholes(&v));
-            let step = Packed { across, along }.step();
+            let lane = of >> 3 & 7;
+            let step = Packed {
+                across: One(kept.steps.across[lane]),
+                along: One(kept.steps.along[lane]),
+            }
+            .step();
             let own = if kept.flat {
-                map(step.flat_rows(), |[begun, _]| begun)
+                map(step.flat_rows(), |[begun, _]| begun.0)
             } else {
                 let [first, second, third] = step.steep();
-                [first, first + second, first + second + third]
+                [first.0, (first + second).0, (first + second + third).0]
             };
-            own[of >> 1 & 3].array()[of >> 3 & 7]
+            own[of >> 1 & 3]
         };
         if turned { -own } else { own }
     }
@@ -338,13 +352,14 @@ impl Marks {
     /// The windings on the left side of a pixel with such a `sum`, in 1/1.024: what its
     /// touches don't add to that, once what comes in from there or goes there is taken
     /// off. O(t) for its t touches.
-    fn least<L: Lanes>(&self, l: L, mixed: &Mixed, sum: i32) -> i32 {
+    #[cold]
+    fn least(&self, mixed: &Mixed, sum: i32) -> i32 {
         let (mut least, mut last) = (sum, mixed.last);
         while let Some(touch) = self.touches.get(last as usize) {
             let of;
             [of, last] = touch.get();
             let ([from, .., to], turned, _) = self.points(of, mixed.pixel.into());
-            least = least.wrapping_sub(self.own(l, of, mixed.pixel.into()));
+            least = least.wrapping_sub(self.own(of, mixed.pixel.into()));
             for ([x, y], less) in [(from, turned), (to, !turned)] {
                 if x <= 0 {
                     let y = y.clamp(0, ONE);
@@ -356,17 +371,24 @@ impl Marks {
     }
 
     /// Where its pixels lie in a view that holds its own. O(1).
+    #[inline(always)]
     fn places(&self, view: [i32; 4]) -> impl Fn(u16) -> usize + Copy + use<> {
         let width = (view[2] - view[0]) as usize;
-        let [left, top] = [0, 1].map(|i| (self.view[i] - view[i]) as usize);
-        let own = self.width;
-        let same = left == 0 && top == 0 && own as usize == width;
-        move |pixel| {
+        let left = (self.view[0] - view[0]) as usize;
+        let top = (self.view[1] - view[1]) as usize;
+        let own = self.width as usize;
+        let base = top * width + left;
+        let stride_diff = width - own;
+        // Ceiling of 2³² / own; exact quotient for all u16 dividends and own <= 65536.
+        let recip = ((1u64 << 32) + own as u64 - 1) / own.max(1) as u64;
+        let same = base == 0 && stride_diff == 0;
+        move |pixel: u16| {
+            let p = usize::from(pixel);
             if same {
-                return usize::from(pixel);
+                return p;
             }
-            let [row, column] = [u32::from(pixel) / own, u32::from(pixel) % own];
-            (top + row as usize) * width + left + column as usize
+            let row = ((p as u64 * recip) >> 32) as usize;
+            base + p + row * stride_diff
         }
     }
 
@@ -467,22 +489,16 @@ impl Marks {
         // near at most; its two halves are taken for straight, a sixth of the way that its
         // middle lies from between its ends; and all is rounded.
         let mut off = 0;
-        let at: [_; BLOCKS] = make(|block| Heights::from(block * LANES, |v| l.load_wholes(&v)));
         let mut rows = [Rows::<L::I, BITS>::none(l.wholes(0)); BLOCKS];
         let mut ends = [ONE; ROWS + 1];
-        let all = |test: bool| l.wholes(-i32::from(test));
+        let mut has_end = false;
+        let row_at = |y: i32| (y.clamp(0, ONE) + (ONE / ROWS as i32) / 2 - 1) >> 6;
         while let Some(touch) = self.touches.get(last as usize) {
             let of;
             [of, last] = touch.get();
             let (points, turned, bulge) = self.points(of, pixel.into());
-            // A few may as well pass the whole pixel.
-            let wide = if BITS == LESS {
-                ONE
-            } else {
-                (points[2][0] - points[0][0]).abs()
-            };
+            let wide = (points[2][0] - points[0][0]).abs();
             off += 2 * wide + 5 * bulge + 3 * 32;
-            let row_at = |y: i32| (y.clamp(0, ONE) + (ONE / ROWS as i32) / 2 - 1) >> 6;
             let first = [
                 row_at(points[0][1]),
                 row_at(points[1][1]),
@@ -492,89 +508,137 @@ impl Marks {
                 let [x, y] = points[i];
                 // One that ends beside the pixel does nothing at that height.
                 if (0..=ONE).contains(&x) && (0..ONE).contains(&y) {
-                    let end = &mut ends[first[i] as usize];
-                    *end = y.min(*end);
+                    let slot = first[i] as usize;
+                    if slot > 0 {
+                        let end = &mut ends[slot];
+                        if y < *end {
+                            *end = y;
+                            has_end = true;
+                        }
+                    }
                 }
-                if x <= 0 {
-                    for (rows, at) in rows.iter_mut().zip(&at) {
-                        rows.beside(at, l.wholes(y), all(comes == turned));
+                if x <= 0 && first[i] > 0 {
+                    let yv = l.wholes(y);
+                    let less = l.wholes(-i32::from(comes == turned));
+                    let at0 = Heights::new(
+                        l.load_wholes(&HEIGHT_BLOCKS[0]),
+                        l.load_wholes(&MOVE_BLOCKS[0]),
+                    );
+                    rows[0].beside(&at0, yv, less);
+                    if first[i] > LANES as i32 {
+                        let at1 = Heights::new(
+                            l.load_wholes(&HEIGHT_BLOCKS[1]),
+                            l.load_wholes(&MOVE_BLOCKS[1]),
+                        );
+                        rows[1].beside(&at1, yv, less);
                     }
                 }
             }
             for i in 0..2 {
-                if first[i] == first[i + 1] {
+                let (f0, f1) = (first[i], first[i + 1]);
+                if f0 == f1 {
                     continue;
                 }
                 let [[x, y], [end, to]] = [points[i], points[i + 1]];
                 let slope = l.wholes(((end - x) << 12) / (to - y));
-                let less = all((y > to) != turned);
-                let [x, y, to] = map([x, y, to], |v| l.wholes(v));
-                for (rows, at) in rows.iter_mut().zip(&at) {
-                    let passed = at.passed(y, to);
-                    if passed.signs() != 0 {
-                        rows.pass(at, passed, [x, y], slope, less);
-                    }
+                let less = l.wholes(-i32::from((y > to) != turned));
+                let (xv, yv, tov) = (l.wholes(x), l.wholes(y), l.wholes(to));
+                let (lo, hi) = (f0.min(f1), f0.max(f1));
+                if lo < LANES as i32 {
+                    let at0 = Heights::new(
+                        l.load_wholes(&HEIGHT_BLOCKS[0]),
+                        l.load_wholes(&MOVE_BLOCKS[0]),
+                    );
+                    let passed = at0.passed(yv, tov);
+                    rows[0].pass(&at0, passed, [xv, yv], slope, less);
+                }
+                if hi > LANES as i32 {
+                    let at1 = Heights::new(
+                        l.load_wholes(&HEIGHT_BLOCKS[1]),
+                        l.load_wholes(&MOVE_BLOCKS[1]),
+                    );
+                    let passed = at1.passed(yv, tov);
+                    rows[1].pass(&at1, passed, [xv, yv], slope, less);
                 }
             }
         }
-        let shares = shares(l, &ends);
-        let told = rows
-            .iter()
-            .zip(shares)
-            .fold([l.wholes(0); 2], |told, (rows, share)| {
-                let more = rows.known(share);
-                [told[0] + more[0], told[1] + more[1]]
-            });
-        let told = (if BITS <= PLANES {
-            l.wholes(0)
+        let uniform = !has_end && BITS <= PLANES;
+        let mut custom_shares = [l.wholes(ONE / ROWS as i32); BLOCKS];
+        let told = if uniform {
+            let right = rows[0].right + rows[1].right + (rows[0].left + rows[1].left).up::<10>();
+            rounded(One(sum_lanes(right).wrapping_shl(6))).0
         } else {
-            total(l, told[0])
-        }) + rounded(total(l, told[1]));
+            if has_end {
+                custom_shares = shares(l, &ends);
+            }
+            let mut told = [l.wholes(0); 2];
+            for i in 0..BLOCKS {
+                let more = rows[i].known(custom_shares[i]);
+                told[0] = told[0] + more[0];
+                told[1] = told[1] + more[1];
+            }
+            (if BITS <= PLANES {
+                0
+            } else {
+                sum_lanes(told[0])
+            })
+            .wrapping_add(rounded(One(sum_lanes(told[1]))).0)
+        };
         // The sum tells the rest: as many whole windings as are nearest to it, if the
         // rows can't be so far off that the next nearest number is the one.
-        let left = l.wholes(sum) - told;
-        let left = if whole { left } else { low(left) };
-        let mut least = rounded(left);
-        let beside = (left - least.up::<10>()).array()[0].abs();
+        let left = sum.wrapping_sub(told);
+        let left = if whole { left } else { low(One(left)).0 };
+        let mut least = rounded(One(left)).0;
+        let beside = (left - (least << 10)).abs();
         let exact = || {
-            let exact = l.apart(
-                #[inline(always)]
-                || self.least(l, mixed, sum),
-            );
-            rounded(l.wholes(if whole { exact } else { exact as i16 as i32 }))
+            let exact = self.least(mixed, sum);
+            rounded(One(if whole { exact } else { exact as i16 as i32 })).0
         };
         if off >= 32 * (ONE - beside) {
             least = exact();
         }
         // 16 bits tell the windings of 64.
-        debug_assert_eq!((least - exact()).array()[0] % 64, 0);
-        let told = told + least.up::<10>();
-        let (mut sum, mut many) = (l.wholes(sum), false);
+        debug_assert_eq!((least - exact()) % 64, 0);
+        let told = told.wrapping_add(least << 10);
+        let (mut sum, mut many) = (sum, false);
         if BITS > PLANES {
             // The steps tell of windings that 16 bits don't.
-            sum = told + low(sum - told);
+            sum = told.wrapping_add(low(One(sum.wrapping_sub(told))).0);
             let zero = l.wholes(0);
-            let net = rows
-                .iter()
-                .fold(zero, |most, rows| most.max(rows.net).max(zero - rows.net));
-            let net = l.wholes(net.array().into_iter().fold(0, i32::max));
-            many = cells::many(net, sum, EVEN_ODD).signs() != 0;
-        }
-        let mut empty = 0;
-        for (rows, share) in rows.iter().zip(shares) {
-            let cells = rows.empty(least, EVEN_ODD).array();
-            for (cells, share) in cells.into_iter().zip(share.array()) {
-                empty += cells.count_ones() as i32 * share;
+            let mut net = zero;
+            for r in &rows {
+                net = net.max(r.net).max(zero - r.net);
             }
+            let net = net.array().into_iter().fold(0, i32::max);
+            many = cells::many(One(net), One(sum), EVEN_ODD).0 != 0;
         }
-        let empty = cells::share(l.wholes(empty));
+        let least_v = l.wholes(least);
+        let empty = if !has_end {
+            let mut ones = 0u32;
+            for r in &rows {
+                for cells in r.empty(least_v, EVEN_ODD).array() {
+                    ones += cells.count_ones();
+                }
+            }
+            (ones as i32) << 6
+        } else {
+            let mut empty = 0;
+            for (r, share) in rows.iter().zip(custom_shares) {
+                let cells = r.empty(least_v, EVEN_ODD).array();
+                for (cells, share) in cells.into_iter().zip(share.array()) {
+                    empty += cells.count_ones() as i32 * share;
+                }
+            }
+            empty
+        };
+        let empty = cells::share(One(empty)).0;
         // Of many touches the sum is off by as many times what it is by one.
         let light = if count > FEW as u16 {
-            l.wholes(ONE) - empty
+            ONE - empty
         } else {
-            cells::light(sum, told, least, empty, EVEN_ODD)
+            cells::light(One(sum), One(told), One(least), One(empty), EVEN_ODD).0
         };
-        (light.array()[0], many)
+        (light, many)
     }
 }
 
@@ -584,11 +648,40 @@ fn low<N: Number>(v: N) -> N {
     v.up::<16>().down::<16>()
 }
 
-/// The sum of its lanes in each. O(1).
+/// The wrapping sum of its lanes. O(1).
 #[inline(always)]
-fn total<L: Lanes>(l: L, v: L::I) -> L::I {
-    l.wholes(v.array().into_iter().fold(0, i32::wrapping_add))
+fn sum_lanes<I: Ints>(v: I) -> i32 {
+    v.array().into_iter().fold(0, i32::wrapping_add)
 }
+
+/// Row heights and rounding moves for each block of [`LANES`] rows.
+const HEIGHT_BLOCKS: [[i32; LANES]; BLOCKS] = {
+    let mut out = [[0; LANES]; BLOCKS];
+    let mut b = 0;
+    while b < BLOCKS {
+        let mut i = 0;
+        while i < LANES {
+            out[b][i] = cell_height(b * LANES + i);
+            i += 1;
+        }
+        b += 1;
+    }
+    out
+};
+
+const MOVE_BLOCKS: [[i32; LANES]; BLOCKS] = {
+    let mut out = [[0; LANES]; BLOCKS];
+    let mut b = 0;
+    while b < BLOCKS {
+        let mut i = 0;
+        while i < LANES {
+            out[b][i] = row_move(b * LANES + i);
+            i += 1;
+        }
+        b += 1;
+    }
+    out
+};
 
 /// Halfway from each row to the next.
 const HALVES: [[i32; LANES]; BLOCKS] = {
@@ -615,6 +708,7 @@ fn shares<L: Lanes>(l: L, ends: &[i32; ROWS + 1]) -> [L::I; BLOCKS] {
         *sides = l.load_wholes(halves).or(ends, one.above(ends)).array();
     }
     sides[ROWS] = ONE;
-    let [from, to] = [&sides[..ROWS], &sides[1..]].map(|sides| sides.as_chunks().0);
+    let from = sides[..ROWS].as_chunks().0;
+    let to = sides[1..].as_chunks().0;
     make(|block| l.load_wholes(&to[block]) - l.load_wholes(&from[block]))
 }

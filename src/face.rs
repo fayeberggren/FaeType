@@ -1687,6 +1687,42 @@ impl FaceInstance {
         scratch.work = work.spent;
         drawn
     }
+
+    /// Whether this face carries custom per-subfont CFF matrices (bare CFF
+    /// without `head`). O(1).
+    pub(crate) fn has_matrices(&self) -> bool {
+        !self.0.face.matrices.is_empty()
+    }
+
+    /// Traces `glyph`'s unfitted outline in font units directly into `trace`,
+    /// spending at most `limit` decoder work units. O(min(w, limit)) for w
+    /// outline work units.
+    pub(crate) fn trace_within(
+        &self,
+        glyph: u16,
+        scratch: &mut Scratch,
+        trace: &mut crate::raster::edges::trace::Trace,
+        limit: u64,
+    ) -> Result<()> {
+        let face = &self.0.face;
+        scratch.work = 0;
+        if glyph >= face.glyph_count {
+            return Err(Error::Malformed("glyph past maxp's count"));
+        }
+        let mut work = Work::new(limit);
+        let drawn = face.outlines.trace(
+            &face.data,
+            self.at(),
+            |d| face.vmtx_in(d),
+            |d| face.gvar_in(d),
+            glyph,
+            &mut scratch.outline,
+            &mut work,
+            trace,
+        );
+        scratch.work = work.spent;
+        drawn
+    }
 }
 
 impl PartialEq for FaceInstance {

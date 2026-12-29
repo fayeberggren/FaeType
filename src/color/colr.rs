@@ -55,6 +55,8 @@ use crate::paint::{
     self, Affine, Color, ColorLine, Extend, Group, Images, Interpolation, Linear, Mode, Op, Paint,
     Radial, Shape, Space, Stop, Sweep, Traced, Tracer, Within, multiply,
 };
+use crate::raster::edges::cut::fits_direct;
+use crate::raster::edges::trace::{SavedTrace, TraceArena};
 use crate::raster::{FillRule, Raster};
 use crate::tables::Tag;
 use crate::tables::colr::{self, ColorIndex, Colr, FOREGROUND};
@@ -358,7 +360,9 @@ fn compile(
         path: [0; MAX_DEPTH],
         path_len: 0,
         outlines: Outlines::Small(Vec::new()),
+        arena: TraceArena::default(),
         commands,
+        coord_limit: (u32::from(face.units_per_em()) * 16).max(65_535) as f32,
         tracer: Tracer::with_trace(trace),
         work: 0,
         limit: MAX_DECODE_WORK.min(paint::max_work(style.size)),
@@ -396,17 +400,26 @@ fn compile(
 /// What a command of an outline counts as decoding work.
 pub(super) const CURVE: u64 = 4;
 
+/// A cached glyph entry: either a directly traced & numbered outline in
+/// `TraceArena`, or raw `Command` range when coordinates exceeded the outline
+/// limit or the face has custom CFF matrices.
+#[derive(Clone)]
+enum CachedOutline {
+    Traced(SavedTrace),
+    Commands(Range<usize>),
+}
+
 /// Loaded glyph outlines, kept inline in a small list up to 32 distinct glyphs
 /// and promoted to a hash map for larger paint graphs.
 enum Outlines {
-    Small(Vec<(u16, Option<Range<usize>>)>),
-    Map(HashMap<u16, Option<Range<usize>>>),
+    Small(Vec<(u16, Option<CachedOutline>)>),
+    Map(HashMap<u16, Option<CachedOutline>>),
 }
 
 impl Outlines {
-    /// Looks up a loaded glyph's command range. O(1) (at most 32 inline entries,
-    /// hash map above).
-    fn get(&self, glyph: u16) -> Option<Option<Range<usize>>> {
+    /// Looks up a loaded glyph's cached outline. O(1) (at most 32 inline
+    /// entries, hash map above).
+    fn get(&self, glyph: u16) -> Option<Option<CachedOutline>> {
         match self {
             Outlines::Small(entries) => entries
                 .iter()
@@ -416,20 +429,20 @@ impl Outlines {
         }
     }
 
-    /// Records a loaded glyph's command range. O(1) amortised.
-    fn insert(&mut self, glyph: u16, range: Option<Range<usize>>) {
+    /// Records a loaded glyph's cached outline. O(1) amortised.
+    fn insert(&mut self, glyph: u16, outline: Option<CachedOutline>) {
         match self {
-            Outlines::Small(entries) if entries.len() < 32 => entries.push((glyph, range)),
+            Outlines::Small(entries) if entries.len() < 32 => entries.push((glyph, outline)),
             Outlines::Small(entries) => {
                 let mut map = HashMap::with_capacity(entries.len() * 2);
                 for (g, r) in entries.drain(..) {
                     map.insert(g, r);
                 }
-                map.insert(glyph, range);
+                map.insert(glyph, outline);
                 *self = Outlines::Map(map);
             }
             Outlines::Map(map) => {
-                map.insert(glyph, range);
+                map.insert(glyph, outline);
             }
         }
     }
@@ -454,10 +467,11 @@ struct Compiler<'a, 's> {
     /// The paint tables from the root to the current one.
     path: [usize; MAX_DEPTH],
     path_len: usize,
-    /// Each glyph's outline loaded so far, `None` for one that fails, and
-    /// the commands of them all.
+    /// Each glyph's outline loaded so far, `None` for one that fails.
     outlines: Outlines,
+    arena: TraceArena,
     commands: Vec<Command>,
+    coord_limit: f32,
     tracer: Tracer,
     /// The decoding work spent: outline loads, transforms, and variation deltas.
     work: u64,
@@ -823,37 +837,117 @@ impl Compiler<'_, '_> {
     /// the shape may not pass what is left of [`MAX_COMPILED`]. O(c + p) for c
     /// commands and the p pieces they make, plus the first load.
     fn shape(&mut self, glyph: u16, transform: &Affine) -> Result<Option<(Shape, Extent)>, Error> {
-        let commands = match self.outlines.get(glyph) {
-            Some(commands) => commands,
+        let mut live_in_tracer = false;
+        let cached = match self.outlines.get(glyph) {
+            Some(cached) => cached,
             None => {
-                let start = self.commands.len();
                 // The load stops once its work passes what is left, which then
                 // abandons the glyph, or the most one load may spend.
                 let left = self.limit.saturating_sub(self.work).min(outline::MAX_WORK);
-                let loaded = self
-                    .instance
-                    .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
-                    .ok();
-                // The decoder's work, whether the load succeeded or failed.
-                self.spend(self.scratch.work())?;
-                let commands = start..self.commands.len();
-                self.charge(size_of::<Command>() * commands.len())?;
-                let stored = loaded.map(|_| commands);
-                self.outlines.insert(glyph, stored.clone());
-                stored
+                if !self.instance.has_matrices() {
+                    let loaded = self
+                        .instance
+                        .trace_within(glyph, self.scratch, self.tracer.trace_mut(), left)
+                        .ok();
+                    self.spend(self.scratch.work())?;
+                    if loaded.is_some() {
+                        let saved = self.arena.save(self.tracer.trace_mut());
+                        let within_limit = saved.eights.is_empty()
+                            || saved.bounds_within(self.coord_limit).is_some();
+                        if within_limit {
+                            self.charge(size_of::<Command>() * saved.commands)?;
+                            let entry = Some(CachedOutline::Traced(saved));
+                            self.outlines.insert(glyph, entry.clone());
+                            live_in_tracer = true;
+                            entry
+                        } else {
+                            // Out-of-limit coordinates need Pen clamping via outline_within.
+                            let start = self.commands.len();
+                            let _ = self.instance.outline_within(
+                                glyph,
+                                IDENTITY,
+                                self.scratch,
+                                &mut self.commands,
+                                left,
+                            );
+                            let commands = start..self.commands.len();
+                            self.charge(size_of::<Command>() * commands.len())?;
+                            let entry = Some(CachedOutline::Commands(commands));
+                            self.outlines.insert(glyph, entry.clone());
+                            entry
+                        }
+                    } else {
+                        self.outlines.insert(glyph, None);
+                        None
+                    }
+                } else {
+                    let start = self.commands.len();
+                    let loaded = self
+                        .instance
+                        .outline_within(glyph, IDENTITY, self.scratch, &mut self.commands, left)
+                        .ok();
+                    self.spend(self.scratch.work())?;
+                    let commands = start..self.commands.len();
+                    self.charge(size_of::<Command>() * commands.len())?;
+                    let entry = loaded.map(|_| CachedOutline::Commands(commands));
+                    self.outlines.insert(glyph, entry.clone());
+                    entry
+                }
             }
         };
-        let Some(commands) = commands else {
+        let Some(cached) = cached else {
             return Ok(None);
         };
-        // Each visit makes pieces of them anew.
-        self.spend(commands.len() as u64 * CURVE)?;
-        let (outline, within) = (&self.commands[commands], self.within());
-        let traced = self
-            .tracer
-            .fill(outline, transform, FillRule::NonZero, within)
-            .1;
-        self.traced(traced).map(Some)
+        match cached {
+            CachedOutline::Traced(saved) => {
+                self.spend(saved.commands as u64 * CURVE)?;
+                if saved.eights.is_empty() {
+                    return Ok(Some((Shape::default(), Extent::Empty)));
+                }
+                let within = self.within();
+                if let Some(bounds) = saved.bounds_within(self.coord_limit)
+                    && fits_direct(bounds, transform, Tracer::area(within))
+                {
+                    if !live_in_tracer {
+                        self.arena.load(&saved, self.tracer.trace_mut());
+                    }
+                    let traced = self
+                        .tracer
+                        .fill_traced(transform, FillRule::NonZero, within);
+                    return self.traced(traced).map(Some);
+                }
+                // Extreme or non-finite transform: fall back to 64-bit far-curve cutting.
+                let start = self.commands.len();
+                let loaded = self
+                    .instance
+                    .outline_within(
+                        glyph,
+                        IDENTITY,
+                        self.scratch,
+                        &mut self.commands,
+                        outline::MAX_WORK,
+                    )
+                    .ok();
+                let range = start..self.commands.len();
+                if loaded.is_none() {
+                    return Ok(None);
+                }
+                let traced = self
+                    .tracer
+                    .fill(&self.commands[range], transform, FillRule::NonZero, within)
+                    .1;
+                self.traced(traced).map(Some)
+            }
+            CachedOutline::Commands(range) => {
+                self.spend(range.len() as u64 * CURVE)?;
+                let (outline, within) = (&self.commands[range], self.within());
+                let traced = self
+                    .tracer
+                    .fill(outline, transform, FillRule::NonZero, within)
+                    .1;
+                self.traced(traced).map(Some)
+            }
+        }
     }
 
     /// The clip box `[x_min, y_min, x_max, y_max]` in font units under

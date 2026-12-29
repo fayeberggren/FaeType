@@ -2,7 +2,7 @@
 //! two may do so only where theirs are more than one apart. Nothing here
 //! depends on size.
 
-use super::lanes::{Floats, Ints, Lanes};
+use super::lanes::{self, Floats, Ints, Lanes, VertFloats};
 use super::mixed::MOST;
 use super::step::Number;
 use super::steps::bits;
@@ -41,7 +41,7 @@ pub struct Parts {
     /// one would do for all.
     pub numbers: Vec<u16>,
     /// The boxes of the curves, in eights.
-    boxes: Vec<Boxes>,
+    pub(super) boxes: Vec<Boxes>,
     /// Four rows of bytes, a byte of each for each curve and then those of the first
     /// ones again: where the curves' boxes begin on a grid of 255 lines each way, how
     /// far from the least x and y of all their left and their top lie, and from the
@@ -58,7 +58,7 @@ pub struct Parts {
 
 /// The boxes of eight curves: least x and y, and greatest x and y of each.
 #[derive(Clone, Copy, Debug)]
-struct Boxes([[f32; 8]; 4]);
+pub(super) struct Boxes([[f32; 8]; 4]);
 
 /// A figure's curves in eights, their boxes, and which are a contour's.
 #[derive(Clone, Copy)]
@@ -89,8 +89,8 @@ impl Boxes {
     /// `next` for the last. O(1).
     #[inline(always)]
     fn turning<L: Lanes>(&self, l: L, next: &Boxes) -> u32 {
-        let [left, top, right, bottom] = self.0.each_ref().map(|v| l.load(v));
-        let [x0, y0, x1, y1] = [0, 1, 2, 3].map(|i| l.load(&self.0[i]).then(l.load(&next.0[i])));
+        let [left, top, right, bottom] = lanes::make(|i| l.load(&self.0[i]));
+        let [x0, y0, x1, y1] = lanes::make(|i| l.load(&self.0[i]).then(l.load(&next.0[i])));
         let apart = right.at_most(x0) | x1.at_most(left) | bottom.at_most(y0) | y1.at_most(top);
         !apart.signs() & 0xff
     }
@@ -104,7 +104,9 @@ impl<'a> Curves<'a> {
 
     #[inline(always)]
     fn box_of(&self, i: usize) -> [f32; 4] {
-        self.boxes[i / 8].0.each_ref().map(|side| side[i % 8])
+        let b = &self.boxes[i / 8].0;
+        let k = i % 8;
+        [b[0][k], b[1][k], b[2][k], b[3][k]]
     }
 
     /// How often a contour passes the line from a point to the right: downwards
@@ -116,11 +118,13 @@ impl<'a> Curves<'a> {
         for b in contour.start / 8..contour.end.div_ceil(8) {
             let some = 0xff << contour.start.saturating_sub(8 * b);
             let some = some & 0xff >> (8 * b + 8).saturating_sub(contour.end);
-            let [left, top, right, bottom] = self.boxes[b].0.each_ref().map(|v| l.load(v));
-            let [from, to] = [1, 7].map(|i| y.less(l.load(&self.eights[b].0[i])).signs() as i32);
+            let [left, top, right, bottom] = lanes::make(|i| l.load(&self.boxes[b].0[i]));
+            let from = y.less(l.load(&self.eights[b].0[1])).signs() as i32;
+            let to = y.less(l.load(&self.eights[b].0[7])).signs() as i32;
             let beyond = x.less(left).signs() as i32 & some;
-            let [down, up] = [to & !from & beyond, from & !to & beyond].map(i32::count_ones);
-            sum += down as i32 - up as i32;
+            let down = (to & !from & beyond).count_ones() as i32;
+            let up = (from & !to & beyond).count_ones() as i32;
+            sum += down - up;
             let around = left.at_most(x) & x.at_most(right) & top.at_most(y) & y.at_most(bottom);
             for i in bits(around.signs() & some as u32) {
                 sum += passes([px, py], &self.cubic(8 * b + i), ROUNDS);
@@ -144,8 +148,8 @@ fn areas<L: Lanes>(l: L, eight: &Eight) -> [f32; 8] {
 /// on a [grid](Parts::grid). O(n).
 #[inline(always)]
 fn put<L: Lanes>(l: L, grid: &mut Vec<u8>, boxes: &[Boxes], n: usize, [x0, y0, x1, y1]: [f32; 4]) {
-    let from = [x0, y0].map(|v| l.all(v));
-    let by = [x1 - x0, y1 - y0].map(|size| l.all(254.0 / size));
+    let from = [l.all(x0), l.all(y0)];
+    let by = [l.all(254.0 / (x1 - x0)), l.all(254.0 / (y1 - y0))];
     let long = n + n / 2 + 32;
     if grid.len() < 4 * long {
         empty_for(grid, 4 * long);
@@ -154,12 +158,14 @@ fn put<L: Lanes>(l: L, grid: &mut Vec<u8>, boxes: &[Boxes], n: usize, [x0, y0, x
     let (upper, lower) = grid[..4 * long].split_at_mut(2 * long);
     let ((a, b), (c, d)) = (upper.split_at_mut(long), lower.split_at_mut(long));
     let mut rows = [a, b, c, d];
+    let zero = l.all(0.0);
+    let max_f = l.all(254.0);
+    let last = l.wholes(254);
     for (at, eight) in boxes.iter().enumerate() {
-        let [left, top, right, bottom] = std::array::from_fn(|side| {
+        let [left, top, right, bottom] = lanes::make(|side| {
             let line = (l.load(&eight.0[side]) - from[side % 2]) * by[side % 2];
-            line.max(l.all(0.0)).min(l.all(254.0)).whole()
+            line.max(zero).min(max_f).whole()
         });
-        let last = l.wholes(254);
         let bytes = l.narrow([left, top, last - right, last - bottom]);
         for (row, bytes) in rows.iter_mut().zip(bytes) {
             row[8 * at..][..8].copy_from_slice(&bytes);
@@ -197,8 +203,7 @@ impl Parts {
     /// The numbers of the `at`th eight curves, 0 where there are none. O(1).
     #[inline(always)]
     pub fn of(&self, at: usize) -> [i32; 8] {
-        let number = |i| self.numbers.get(8 * at + i).map_or(0, |&v| i32::from(v));
-        std::array::from_fn(number)
+        lanes::make(|i| self.numbers.get(8 * at + i).map_or(0, |&v| i32::from(v)))
     }
 
     /// Heap bytes currently held by its reusable buffers. O(1).
@@ -446,7 +451,9 @@ impl Parts {
         let Curves {
             boxes, contours, ..
         } = curves;
-        put(l, &mut self.grid, boxes, n, within);
+        if n >= 4 {
+            put(l, &mut self.grid, boxes, n, within);
+        }
         let of: &[u8] = if contours.len() > 1 {
             if self.contour.len() < n + 8 {
                 empty_for(&mut self.contour, n + 8);
@@ -476,9 +483,12 @@ impl Parts {
                 let (px, py) = (bx - ax, by - ay);
                 let (rx, ry) = (cx - bx, cy - by);
                 let (qx, qy) = (ex - cx, ey - cy);
-                let turns = |p: L::F, r: L::F, q: L::F| {
-                    p.min(r).min(q).less(zero) & zero.less(p.max(r).max(q))
-                };
+                let tx = px.min(rx).min(qx).less(zero) & zero.less(px.max(rx).max(qx));
+                let ty = py.min(ry).min(qy).less(zero) & zero.less(py.max(ry).max(qy));
+                let both_turns = tx & ty;
+                if both_turns.signs() == 0 {
+                    continue;
+                }
                 // Only a non-convex cubic (inflection or loop) that reverses in both
                 // axes can create three winding levels inside one pixel; quadratics
                 // and convex arcs have constant curvature sign and stay at two levels.
@@ -486,7 +496,7 @@ impl Parts {
                 let d1 = px * qy - py * qx;
                 let d2 = rx * qy - ry * qx;
                 let non_convex = d0.min(d1).min(d2).less(zero) & zero.less(d0.max(d1).max(d2));
-                let both = (turns(px, rx, qx) & turns(py, ry, qy) & non_convex).signs();
+                let both = (both_turns & non_convex).signs();
                 if both != 0 {
                     for lane in bits(both) {
                         let i = 8 * b + lane;
@@ -502,7 +512,7 @@ impl Parts {
             let turning = eight.turning(l, boxes.get(b + 1).unwrap_or(eight));
             for i in bits(turning).map(|i| 8 * b + i) {
                 if i + 1 < n && found.contour_of(i) == found.contour_of(i + 1) {
-                    found.joined(curves, found.contour_of(i), [i, i + 1]);
+                    found.joined_overlapping(curves, found.contour_of(i), [i, i + 1]);
                 }
             }
         }
@@ -515,18 +525,21 @@ impl Parts {
                 found.pair(curves, contour.end - 1, contour.end % n);
             }
         }
-        l.near(
-            &self.grid[..4 * (n + n / 2 + 32)],
-            n,
-            |from, far, mut near| {
-                looked += near.count_ones();
-                while near != 0 {
-                    let i = from + near.trailing_zeros() as usize;
-                    near &= near - 1;
-                    found.pair(curves, i, if i + far < n { i + far } else { i + far - n });
-                }
-            },
-        );
+        if n >= 4 {
+            l.near(
+                &self.grid[..4 * (n + n / 2 + 32)],
+                n,
+                #[inline(always)]
+                |from, far, mut near| {
+                    looked += near.count_ones();
+                    while near != 0 {
+                        let i = from + near.trailing_zeros() as usize;
+                        near &= near - 1;
+                        found.pair(curves, i, if i + far < n { i + far } else { i + far - n });
+                    }
+                },
+            );
+        }
         self.work = 3 * (most - found.work) as u32 + looked / 2;
     }
 
@@ -583,12 +596,19 @@ impl Found<'_> {
     /// share more than that place. O(1).
     #[inline(always)]
     fn joined(&mut self, curves: Curves, contour: usize, [i, j]: [usize; 2]) {
-        let own = &curves.contours[contour];
-        let [p, q] = [i, j].map(|i| curves.box_of(i));
+        let (p, q) = (curves.box_of(i), curves.box_of(j));
         if p[2] <= q[0] || q[2] <= p[0] || p[3] <= q[1] || q[3] <= p[1] {
             return;
         }
-        let [a, b] = [i, j].map(|i| curves.cubic(i));
+        self.joined_overlapping(curves, contour, [i, j]);
+    }
+
+    /// [`Found::joined`] when the curves' boxes are already known to share more
+    /// than a side. O(1).
+    #[inline(always)]
+    fn joined_overlapping(&mut self, curves: Curves, contour: usize, [i, j]: [usize; 2]) {
+        let own = &curves.contours[contour];
+        let (a, b) = (curves.cubic(i), curves.cubic(j));
         if meet_top(&a, &b, [true, own.len() == 2], &mut self.work) {
             self.meet(own.end, [contour; 2], [i.min(j), i.max(j)]);
         }
@@ -599,7 +619,7 @@ impl Found<'_> {
     #[inline(always)]
     fn pair(&mut self, curves: Curves, i: usize, j: usize) {
         let [i, j] = [i.min(j), i.max(j)];
-        let [p, q] = [i, j].map(|i| self.contour_of(i));
+        let (p, q) = (self.contour_of(i), self.contour_of(j));
         let known = if p == q {
             // Only the last one that a curve may meet counts.
             let after = self.after.get(j).map_or(0, |&after| after as usize);
@@ -611,7 +631,7 @@ impl Found<'_> {
         if known || apart(&curves.box_of(i), &curves.box_of(j)) {
             return;
         }
-        let [a, b] = [i, j].map(|i| curves.cubic(i));
+        let (a, b) = (curves.cubic(i), curves.cubic(j));
         if meet_top(&a, &b, [false; 2], &mut self.work) {
             self.meet(curves.contours[q].end, [p, q], [i, j]);
         }
@@ -637,73 +657,80 @@ impl Parts {
     /// it gives in `groups`: contours of one don't meet, and each lies in none of
     /// the others or in one that runs the other way, so that all windings by a
     /// group alone are 0 or one other. O(c² n) for c contours of n curves.
-    #[inline(never)]
+    #[inline(always)]
     fn group<L: Lanes>(l: L, curves: Curves, meets: &[u64], groups: &mut [u32]) {
-        l.apart(
-            #[inline(always)]
-            || {
-                let contours = curves.contours;
-                let mut sizes = [0.0f32; CONTOURS];
-                let mut cboxes = [NOWHERE; CONTOURS];
-                let mut order = [0; CONTOURS];
-                let mut own = [0.0; 8];
-                for ((contour, size), cbox) in contours.iter().zip(&mut sizes).zip(&mut cboxes) {
-                    for i in contour.clone() {
-                        if i % 8 == 0 {
-                            own = areas(l, &curves.eights[i / 8]);
+        let contours = curves.contours;
+        let mut sizes = [0.0f32; CONTOURS];
+        let mut cboxes = [NOWHERE; CONTOURS];
+        let mut order = [0; CONTOURS];
+        let mut own = [0.0; 8];
+        for ((contour, size), cbox) in contours.iter().zip(&mut sizes).zip(&mut cboxes) {
+            for i in contour.clone() {
+                if i % 8 == 0 {
+                    own = areas(l, &curves.eights[i / 8]);
+                }
+                *size += own[i % 8];
+                let b = curves.box_of(i);
+                cbox[0] = cbox[0].min(b[0]);
+                cbox[1] = cbox[1].min(b[1]);
+                cbox[2] = cbox[2].max(b[2]);
+                cbox[3] = cbox[3].max(b[3]);
+            }
+        }
+        let some = |i: usize| meets[i] >> i & 1 == 0;
+        let mut count = 0;
+        for i in (0..contours.len()).filter(|&i| some(i)) {
+            order[count] = i;
+            count += 1;
+        }
+        // The greater ones first: what a contour lies in comes before it.
+        let order = &mut order[..count];
+        if count == 2 {
+            if sizes[order[1]].abs() > sizes[order[0]].abs() {
+                order.swap(0, 1);
+            }
+        } else if count > 2 {
+            order.sort_unstable_by(|&a, &b| {
+                sizes[b].abs().total_cmp(&sizes[a].abs()).then(a.cmp(&b))
+            });
+        }
+        let mut group_mask = [0u64; CONTOURS];
+        if let Some(&first) = order.first() {
+            group_mask[0] = 1u64 << first;
+        }
+        for at in 1..order.len() {
+            let i = order[at];
+            let start = curves.cubic(contours[i].start)[0];
+            let mut chosen = 0u32;
+            loop {
+                let g = chosen as usize;
+                if meets[i] & group_mask[g] == 0 {
+                    let (mut first, mut within) = (None, None);
+                    for &j in &order[..at] {
+                        if groups[j] != chosen {
+                            continue;
                         }
-                        *size += own[i % 8];
-                        let b = curves.box_of(i);
-                        cbox[0] = cbox[0].min(b[0]);
-                        cbox[1] = cbox[1].min(b[1]);
-                        cbox[2] = cbox[2].max(b[2]);
-                        cbox[3] = cbox[3].max(b[3]);
+                        first = first.or(Some(j));
+                        let cb = cboxes[j];
+                        if start[0] >= cb[0]
+                            && start[0] <= cb[2]
+                            && start[1] >= cb[1]
+                            && start[1] <= cb[3]
+                            && curves.passes(l, start, &contours[j]) != 0
+                        {
+                            within = Some(j);
+                        }
+                    }
+                    let same = |j: usize| (sizes[i] < 0.0) == (sizes[j] < 0.0);
+                    if within.map_or(first.is_none_or(same), |j| !same(j)) {
+                        break;
                     }
                 }
-                let some = |i: usize| meets[i] >> i & 1 == 0;
-                let mut count = 0;
-                for i in (0..contours.len()).filter(|&i| some(i)) {
-                    order[count] = i;
-                    count += 1;
-                }
-                // The greater ones first: what a contour lies in comes before it.
-                let order = &mut order[..count];
-                if count == 2 {
-                    if sizes[order[1]].abs() > sizes[order[0]].abs() {
-                        order.swap(0, 1);
-                    }
-                } else if count > 2 {
-                    order.sort_unstable_by(|&a, &b| {
-                        sizes[b].abs().total_cmp(&sizes[a].abs()).then(a.cmp(&b))
-                    });
-                }
-                for at in 1..order.len() {
-                    let i = order[at];
-                    let start = curves.cubic(contours[i].start)[0];
-                    let fits = |group: u32| {
-                        let (mut first, mut within) = (None, None);
-                        for &j in order[..at].iter().filter(|&&j| groups[j] == group) {
-                            if meets[i] >> j & 1 != 0 {
-                                return false;
-                            }
-                            first = first.or(Some(j));
-                            let cb = cboxes[j];
-                            if start[0] >= cb[0]
-                                && start[0] <= cb[2]
-                                && start[1] >= cb[1]
-                                && start[1] <= cb[3]
-                                && curves.passes(l, start, &contours[j]) != 0
-                            {
-                                within = Some(j);
-                            }
-                        }
-                        let same = |j: usize| (sizes[i] < 0.0) == (sizes[j] < 0.0);
-                        within.map_or(first.is_none_or(same), |j| !same(j))
-                    };
-                    groups[i] = (0..).find(|&group| fits(group)).unwrap_or(0);
-                }
-            },
-        );
+                chosen += 1;
+            }
+            groups[i] = chosen;
+            group_mask[chosen as usize] |= 1u64 << i;
+        }
     }
 }
 
@@ -727,17 +754,6 @@ fn minus([ax, ay]: Point, [bx, by]: Point) -> Point {
     [ax - bx, ay - by]
 }
 
-/// The least and the greatest height of a cubic's control points over the line
-/// through `at` that is upright on `up`.
-fn heights(cubic: &Cubic, at: Point, up: Point) -> [f32; 2] {
-    let height = |p: Point| {
-        let [x, y] = minus(p, at);
-        x * up[0] + y * up[1]
-    };
-    let [a, b, c, e] = cubic.map(height);
-    [a.min(b).min(c.min(e)), a.max(b).max(c.max(e))]
-}
-
 /// Inline top-level check of [`meet`]: avoids an out-of-line call (and SIMD
 /// state transition) when the separating-line or `goes_on` fast test already
 /// settles the pair. O(1).
@@ -748,9 +764,12 @@ fn meet_top(a: &Cubic, b: &Cubic, joined: [bool; 2], work: &mut usize) -> bool {
         return true;
     }
     let side = match joined {
-        [false, false] => side(a, b).both(|| side(b, a)),
-        [true, false] if goes_on(a, b) => Side::Beside,
-        [false, true] if goes_on(b, a) => Side::Beside,
+        [false, false] => side(a, b).both(
+            #[inline(always)]
+            || side(b, a),
+        ),
+        [true, false] if goes_on_overlapping(a, b) => Side::Beside,
+        [false, true] if goes_on_overlapping(b, a) => Side::Beside,
         _ => Side::Unclear,
     };
     match side {
@@ -782,7 +801,10 @@ fn meet(a: &Cubic, b: &Cubic, joined: [bool; 2], rounds: u32, work: &mut usize) 
         return true;
     }
     let side = match joined {
-        [false, false] => side(a, b).both(|| side(b, a)),
+        [false, false] => side(a, b).both(
+            #[inline(always)]
+            || side(b, a),
+        ),
         [true, false] if goes_on(a, b) => Side::Beside,
         [false, true] if goes_on(b, a) => Side::Beside,
         _ => Side::Unclear,
@@ -808,6 +830,7 @@ enum Side {
 
 impl Side {
     /// What two cubics are to each other, by this and the `other` way round.
+    #[inline(always)]
     fn both(self, other: impl FnOnce() -> Side) -> Side {
         match self {
             Side::Beside => self,
@@ -829,7 +852,7 @@ fn side(a: &Cubic, b: &Cubic) -> Side {
     };
     let own = [height(a[1]), height(a[2])];
     let [low, high] = [own[0].min(own[1]).min(0.0), own[0].max(own[1]).max(0.0)];
-    let [b0, b1, b2, b3] = b.map(height);
+    let [b0, b1, b2, b3] = [height(b[0]), height(b[1]), height(b[2]), height(b[3])];
     let (from, to) = (b0.min(b3), b0.max(b3));
     let (least, most) = (from.min(b1.min(b2)), to.max(b1.max(b2)));
     // More than what the products' rounding may make of nothing.
@@ -851,16 +874,31 @@ fn goes_on(a: &Cubic, b: &Cubic) -> bool {
     if p[2] <= q[0] || q[2] <= p[0] || p[3] <= q[1] || q[3] <= p[1] {
         return true;
     }
-    // The ways that a comes and b goes.
+    goes_on_overlapping(a, b)
+}
+
+/// Whether b, which starts where a ends, and a (whose boxes are already known
+/// to share more than a side) have no other point in common, but maybe on a line.
+/// O(1).
+#[inline(always)]
+fn goes_on_overlapping(a: &Cubic, b: &Cubic) -> bool {
+    // The ways that a comes and b goes; a[3] == b[0] == at has height 0.
     let at = b[0];
     let parts_along = |up: Point| {
-        let ([a0, a1], [b0, b1]) = (heights(a, at, up), heights(b, at, up));
-        a1 <= 0.0 && b0 >= 0.0 || b1 <= 0.0 && a0 >= 0.0
+        let h = |p: Point| {
+            let [x, y] = minus(p, at);
+            x * up[0] + y * up[1]
+        };
+        let [a0, a1, a2] = [h(a[0]), h(a[1]), h(a[2])];
+        let [b1, b2, b3] = [h(b[1]), h(b[2]), h(b[3])];
+        let (amin, amax) = (a0.min(a1).min(a2).min(0.0), a0.max(a1).max(a2).max(0.0));
+        let (bmin, bmax) = (b1.min(b2).min(b3).min(0.0), b1.max(b2).max(b3).max(0.0));
+        amax <= 0.0 && bmin >= 0.0 || bmax <= 0.0 && amin >= 0.0
     };
     // Any nonzero vector defines a scale-invariant separating line through `at`;
     // the incoming step settles smooth joins without a square root or division.
-    let fast = minus(at, a[2]);
-    if fast != [0.0; 2] && parts_along(fast) {
+    let fast_a = minus(at, a[2]);
+    if fast_a != [0.0; 2] && parts_along(fast_a) {
         return true;
     }
     let way = |steps: [Point; 3]| {

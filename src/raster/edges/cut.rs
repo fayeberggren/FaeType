@@ -167,6 +167,27 @@ fn command_bounds(commands: &[Command]) -> Option<[f64; 4]> {
     }
 }
 
+/// Whether a figure with finite control-point bounds `from` transformed by `to`
+/// stays within [`EXACT`] and inside `area`, so it can be formed directly
+/// without 64-bit far-curve cutting. O(1).
+#[inline(always)]
+pub(crate) fn fits_direct(from: [f64; 4], to: &[f64; 6], area: [f64; 4]) -> bool {
+    let around = Around { area };
+    let span = |axis: usize| {
+        let (w0, w1, m) = (to[axis], to[2 + axis], to[4 + axis]);
+        let (a0, b0) = (from[0] * w0, from[2] * w0);
+        let (a1, b1) = (from[1] * w1, from[3] * w1);
+        [
+            m + a0.min(b0) + a1.min(b1),
+            m + a0.max(b0) + a1.max(b1),
+            m.abs() + a0.abs().max(b0.abs()) + a1.abs().max(b1.abs()),
+        ]
+    };
+    let (x, y) = (span(0), span(1));
+    let spans = [[x[0], x[1]], [y[0], y[1]]];
+    x[2] <= EXACT && y[2] <= EXACT && around.holds(spans)
+}
+
 /// Between what x and what y something lies.
 type Spans = [[f64; 2]; 2];
 

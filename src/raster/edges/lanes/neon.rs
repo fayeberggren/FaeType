@@ -14,6 +14,9 @@ pub use std::arch::aarch64::{
     vzip2q_s32 as zip_high,
 };
 
+/// Precomputed byte shuffle indices for picking four lanes from two vectors.
+pub type Perm = I;
+
 /// Functions of a level, each safe where the CPU has it.
 macro_rules! level {
     ($($(#[$doc:meta])* fn $name:ident$(<const $n:ident: i32>)?($($arg:ident: $type:ty),*) -> $out:ty $body:block)*) => { $(
@@ -83,12 +86,31 @@ level! {
     }
     /// The lanes of the first but its first, and then the first of the second.
     fn then(a: I, b: I) -> I { vextq_s32::<1>(a, b) }
+    /// The last lane of the first, and then the lanes of the second but its last.
+    fn prev(a: I, b: I) -> I { vextq_s32::<3>(a, b) }
+    /// Deinterleaves two `[x0, y0, x1, y1]` vectors into `[x, y]`.
+    fn deinterleave(a: F, b: F) -> [F; 2] { [vuzp1q_f32(a, b), vuzp2q_f32(a, b)] }
+    /// Zero-extends eight bytes into two vectors of four `i32`.
+    fn first(from: *const u8) -> [I; 2] {
+        let u16s = vmovl_u8(vld1_u8(from));
+        [
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(u16s))),
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(u16s))),
+        ]
+    }
+    /// Precomputes byte shuffle indices for picking four lanes from eight.
+    fn perm(lanes: I) -> Perm {
+        let bytes = vmulq_n_s32(lanes, 0x0404_0404);
+        vaddq_s32(bytes, vdupq_n_s32(0x0302_0100))
+    }
+    /// Picks four lanes from eight using precomputed shuffle indices.
+    fn pick_with(of: [I; 2], perm: Perm) -> I {
+        let of = uint8x16x2_t(vreinterpretq_u8_s32(of[0]), vreinterpretq_u8_s32(of[1]));
+        vreinterpretq_s32_u8(vqtbl2q_u8(of, vreinterpretq_u8_s32(perm)))
+    }
     /// In each lane that of eight which `lanes` names.
     fn pick(of: [I; 2], lanes: I) -> I {
-        let bytes = vmulq_n_s32(lanes, 0x0404_0404);
-        let bytes = vaddq_s32(bytes, vdupq_n_s32(0x0302_0100));
-        let of = uint8x16x2_t(vreinterpretq_u8_s32(of[0]), vreinterpretq_u8_s32(of[1]));
-        vreinterpretq_s32_u8(vqtbl2q_u8(of, vreinterpretq_u8_s32(bytes)))
+        pick_with(of, perm(lanes))
     }
     /// Four rows as columns.
     fn turned(rows: [F; 4]) -> [F; 4] {
@@ -108,6 +130,18 @@ level! {
     }
     fn all16(value: i16) -> I { vreinterpretq_s32_s16(vdupq_n_s16(value)) }
     fn abs16(v: I) -> I { vreinterpretq_s32_s16(vabsq_s16(vreinterpretq_s16_s32(v))) }
+    /// Adds two 16-bit numbers packed in `both` to those at `to`.
+    fn add_two(to: *mut i16, both: i32) -> () {
+        let [a, b]: [i16; 2] = std::mem::transmute(both);
+        *to = (*to).wrapping_add(a);
+        *to.add(1) = (*to.add(1)).wrapping_add(b);
+    }
+    /// Shifts eight 16-bit lanes up by one lane, zero-filling lane 0.
+    fn shl16_1(v: I) -> I {
+        vreinterpretq_s32_s16(vextq_s16::<7>(vdupq_n_s16(0), vreinterpretq_s16_s32(v)))
+    }
+    /// Extracts the last 16-bit lane.
+    fn extract_last16(v: I) -> i16 { vgetq_lane_s16::<7>(vreinterpretq_s16_s32(v)) }
     /// Adds four 16-bit numbers to those at `to`.
     fn add_four(to: *mut i16, changes: *const i16) -> () {
         vst1_s16(to, vadd_s16(vld1_s16(to), vld1_s16(changes)));

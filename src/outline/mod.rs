@@ -263,7 +263,7 @@ impl<'a> Pen<'a> {
 
 /// Destination for decoded outline commands (`glyf`, `CFF `, `CFF2`): a [`Pen`]
 /// (or `glyf`'s pre-reserved command slots) recording [`Command`]s, or that of a
-/// [`Trace`](super::raster::edges::trace::Trace), which draws them.
+/// [`Trace`], which draws them.
 pub(crate) trait Sink {
     /// Midpoint of `(ax, ay)` and `(bx, by)` in font units; identity-kept
     /// command slots add `+ 0.0` to match [`Mapping::map`]'s canonical zero.

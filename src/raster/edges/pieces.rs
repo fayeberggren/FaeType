@@ -2,7 +2,7 @@
 
 use super::ONE;
 use super::form::{Form, Kinds, Notes, scale_of};
-use super::lanes::{self, Floats, Ints, Lanes};
+use super::lanes::{self, Ints, Lanes, VertFloats, Vertical};
 use super::step::Number;
 use crate::outline::Transform;
 
@@ -106,7 +106,8 @@ impl<L: Lanes> Placed<L> {
     /// heights are needed. O(1).
     #[inline(always)]
     pub fn within(&self, l: L, rows: [i32; 2]) -> u8 {
-        let ([low, high], [top, bottom]) = (self.heights, rows.map(|row| l.wholes(row * ONE)));
+        let [low, high] = self.heights;
+        let (top, bottom) = (l.wholes(rows[0] * ONE), l.wholes(rows[1] * ONE));
         self.some & (bottom.above(low) & high.above(top)).signs() as u8
     }
 
@@ -127,7 +128,7 @@ fn across<L: Lanes>(l: L, short: L::I, flat: L::I, mut placed: Placed<L>) -> Pla
     let turned = (c1 & one) ^ (a.above(b) & one);
     let line = [a.min(b), a.max(b), along, along, along, turned, zero, zero];
     placed.some &= !(a.equal(b) & short).signs() as u8;
-    placed.p = std::array::from_fn(|k| placed.p[k].or(line[k], short));
+    placed.p = lanes::make(|k| placed.p[k].or(line[k], short));
     let notes = Notes::<L>::line(l, flat ^ l.wholes(-1), turned);
     placed.notes = Notes(placed.notes.0.or(notes.0, short));
     placed
@@ -141,7 +142,7 @@ impl<'a, L: Lanes> Place<'a, L> {
             l,
             form,
             scale: l.all(scale * ONE as f32),
-            at: at.map(|v| l.wholes(v)),
+            at: [l.wholes(at[0]), l.wholes(at[1])],
         }
     }
 
@@ -173,16 +174,17 @@ impl<'a, L: Lanes> Place<'a, L> {
         } = ends;
         let long = to - from;
         let some = notes.some();
-        if some.signs() == 0 {
+        let mask = some.signs() as u8;
+        if mask == 0 {
             return None;
         }
-        let [c0, c1, c2, c3] = numbers(l, [from, long], [a, b], slopes);
+        let [c0, c1, c2, c3] = l.eval_numbers([from, long], [a, b], slopes, mask);
         let c1 = c1.without(one) | notes.turned(l);
         let placed = Placed {
             p: [from, to, a, b, c0, c1, c2, c3],
             part: l.load(&self.form.eights()[at].0[7]).bits(),
             notes,
-            some: some.signs() as u8,
+            some: mask,
             heights: if heights {
                 self.heights(&ends)
             } else {
@@ -204,7 +206,10 @@ impl<'a, L: Lanes> Place<'a, L> {
         let notes = Notes::of(l, eight);
         let flat = notes.flat();
         let (along, across) = (y.or(x, flat), x.or(y, flat));
-        let [from, to, a, b] = [0, 1, 2, 3].map(|k| l.load(&eight.0[k]));
+        let from = l.load(&eight.0[0]);
+        let to = l.load(&eight.0[1]);
+        let a = l.load(&eight.0[2]);
+        let b = l.load(&eight.0[3]);
         (
             notes,
             flat,
@@ -224,7 +229,12 @@ impl<'a, L: Lanes> Place<'a, L> {
         let notes = Notes::of(l, eight);
         let flat = notes.flat();
         let (along, across) = (y.or(x, flat), x.or(y, flat));
-        let [from, to, a, b, starts, ends, ..] = eight.0.each_ref().map(|v| l.load(v));
+        let from = l.load(&eight.0[0]);
+        let to = l.load(&eight.0[1]);
+        let a = l.load(&eight.0[2]);
+        let b = l.load(&eight.0[3]);
+        let starts = l.load(&eight.0[4]);
+        let ends = l.load(&eight.0[5]);
         let ends = Ends {
             flat,
             from: self.put(from, along),
@@ -256,14 +266,15 @@ impl<'a, L: Lanes> Place<'a, L> {
         // its ends plus a quarter of the difference of its slopes). A tiny one's
         // slopes may be any numbers.
         let far = l.all((1 << 29) as f32);
-        let hold = |v: L::F| v.min(far).max(l.all(-0.0) - far).whole();
-        let [first, last] = lanes::map(
-            slopes,
-            #[inline(always)]
-            |v| hold(v * l.all(1.0 / 3.0)),
-        );
+        let neg_far = l.all(-0.0) - far;
+        let first = (slopes[0] * l.all(1.0 / 3.0)).min(far).max(neg_far).whole();
+        let last = (slopes[1] * l.all(1.0 / 3.0)).min(far).max(neg_far).whole();
         let (p, q) = (a + first, b - last);
-        let mid = (a + b).down::<1>() + hold((slopes[0] - slopes[1]) * l.all(0.25));
+        let mid = (a + b).down::<1>()
+            + ((slopes[0] - slopes[1]) * l.all(0.25))
+                .min(far)
+                .max(neg_far)
+                .whole();
         let margin = l.wholes(4);
         [
             from.or(a.min(b).min(p.min(q)).min(mid) - margin, flat),
@@ -289,14 +300,14 @@ impl<'a, L: Lanes> Place<'a, L> {
 /// at `from`, are `long`, go from `a` to `b`, and have the slopes `starts` and
 /// `ends` there, times their length. O(1).
 #[inline(always)]
-fn numbers<L: Lanes>(
-    l: L,
-    [from, long]: [L::I; 2],
-    [a, b]: [L::I; 2],
-    [starts, ends]: [L::F; 2],
-) -> [L::I; 4] {
+pub(super) fn numbers<V: Vertical>(
+    l: V,
+    [from, long]: [V::I; 2],
+    [a, b]: [V::I; 2],
+    [starts, ends]: [V::F; 2],
+) -> [V::I; 4] {
     // Along the main axis in pixels, across it in 1/1.024.
-    let pixels = |v: L::I| l.floats(v) * l.all(1.0 / ONE as f32);
+    let pixels = |v: V::I| l.floats(v) * l.all(1.0 / ONE as f32);
     let whole = l.wholes(ONE);
     let start = pixels(whole - (from & l.wholes(ONE - 1)));
     let long = pixels(long);
@@ -331,8 +342,13 @@ fn numbers<L: Lanes>(
     // Only those of a piece that passes no border can be greater, where nothing
     // asks for them.
     let most = l.all(2_147_483_520.0);
-    let hold = |v: L::F| v.min(most).max(l.all(-0.0) - most).whole();
-    [c0, hold(i1), hold(i2), hold(i3)]
+    let neg_most = l.all(-0.0) - most;
+    [
+        c0,
+        i1.min(most).max(neg_most).whole(),
+        i2.min(most).max(neg_most).whole(),
+        i3.min(most).max(neg_most).whole(),
+    ]
 }
 
 #[cfg(test)]

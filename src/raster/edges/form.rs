@@ -4,12 +4,11 @@
 //! any later one, so the bits are the same.
 
 use super::at_level;
-use super::lanes::{self, Floats, Ints, Lanes};
+use super::lanes::{self, Floats, Ints, Lanes, VertFloats, Vertical};
 use super::mixed::MOST;
 use super::parts::ALL;
 use super::pieces::{FAR, LONG};
 use super::step::Number;
-use super::steps::{SHIFT_LEFT, SHIFT_RIGHT};
 use super::trace::{Eight, Trace, room_for};
 use crate::outline::Transform;
 use crate::simd::Kernel;
@@ -72,6 +71,7 @@ pub struct Kinds {
 #[derive(Debug, Default)]
 pub struct Halves {
     columns: [[[f32; 8]; FULL / 8 + 6]; 10],
+    pub(super) pack: [[[f32; 8]; 2]; 8],
 }
 const FULL: usize = 48;
 
@@ -120,7 +120,8 @@ impl<L: Lanes> Notes<L> {
     /// The kinds of those pieces that `some` has a bit for. O(1).
     #[inline(always)]
     pub fn kinds(self, some: u8) -> Kinds {
-        let [flat, straight] = [self.0.up::<30>(), self.0.up::<29>()].map(|v| v.signs() as u8);
+        let flat = self.0.up::<30>().signs() as u8;
+        let straight = self.0.up::<29>().signs() as u8;
         Kinds {
             steep: some & !flat & !straight,
             upright: some & !flat & straight,
@@ -138,90 +139,66 @@ impl<L: Lanes> Notes<L> {
     }
 }
 
-/// Fills eights with pieces, or curves, that come some at a time, held in
-/// aligned lanes until eight are ready.
-pub(super) struct Pack<L: Lanes> {
-    rows: [L::F; 8],
+/// Fills eights with pieces, or curves, that come some at a time, staged in a
+/// reusable buffer so no SIMD registers stay pinned across outer loops.
+pub(super) struct Pack<'a> {
+    rows: &'a mut [[[f32; 8]; 2]; 8],
     pub count: usize,
 }
 
-impl<L: Lanes> Pack<L> {
-    /// An empty pack. O(1).
+impl<'a> Pack<'a> {
+    /// An empty pack backed by `rows`. O(1).
     #[inline(always)]
-    pub fn none(l: L) -> Self {
-        Pack {
-            rows: [l.all(0.0); 8],
-            count: 0,
-        }
+    pub fn new(rows: &'a mut [[[f32; 8]; 2]; 8]) -> Self {
+        Pack { rows, count: 0 }
     }
 
     /// Adds those pieces of eight that `some` has a bit for to what waits, and once
     /// eight wait those to `eights`. O(1).
     #[inline(always)]
-    pub fn add(&mut self, l: L, pieces: [L::F; 8], some: u32, eights: &mut Vec<Eight>) {
-        let to = l.first(some);
-        let n = some.count_ones() as usize;
-        let at = self.count;
-        let total = at + n;
-        if at == 0 {
-            if total >= 8 {
-                room_for(eights, 1);
-                eights.push(Eight(pieces.map(|v| v.pick(to).array())));
-                self.count = 0;
-            } else {
-                self.rows = pieces.map(|v| v.pick(to));
-                self.count = total;
-            }
+    pub fn add<L: Lanes>(&mut self, l: L, pieces: [L::F; 8], some: u32, eights: &mut Vec<Eight>) {
+        if some == 255 && self.count == 0 {
+            room_for(eights, 1);
+            eights.push(Eight(lanes::map(pieces, |v| v.array())));
             return;
         }
-        let right = to.pick(l.load_wholes(&SHIFT_RIGHT[at]));
-        let mask = l.same(l.lanes((0xffu16 << at) as u8));
-        if total < 8 {
-            for (row, v) in self.rows.iter_mut().zip(pieces) {
-                *row = row.or(v.pick(right), mask);
-            }
-            self.count = total;
-            return;
+        let perm = l.perm(l.first(some));
+        for (row, v) in self.rows.iter_mut().zip(pieces) {
+            row.as_flattened_mut()[self.count..][..8].copy_from_slice(&l.pick_f(v, perm).array());
         }
-        let rem = total - 8;
-        let mut full = [[0.0f32; 8]; 8];
-        if rem == 0 {
-            for ((out, row), v) in full.iter_mut().zip(&self.rows).zip(pieces) {
-                *out = row.or(v.pick(right), mask).array();
+        self.count += some.count_ones() as usize;
+        if self.count >= 8 {
+            room_for(eights, 1);
+            eights.push(Eight(lanes::make(|k| self.rows[k][0])));
+            for row in self.rows.iter_mut() {
+                row[0] = row[1];
             }
-        } else {
-            let left = to.pick(l.load_wholes(&SHIFT_LEFT[8 - at]));
-            for ((out, row), v) in full.iter_mut().zip(&mut self.rows).zip(pieces) {
-                *out = row.or(v.pick(right), mask).array();
-                *row = v.pick(left);
-            }
+            self.count -= 8;
         }
-        room_for(eights, 1);
-        eights.push(Eight(full));
-        self.count = rem;
     }
 
     /// Adds what still waits, and pieces of nothing. O(1).
     #[inline(always)]
-    fn rest(self, l: L, eights: &mut Vec<Eight>) {
+    fn rest<L: Lanes>(self, l: L, eights: &mut Vec<Eight>) {
         if self.count > 0 {
             let some = l.same(l.lanes(255 >> (8 - self.count)));
             room_for(eights, 1);
-            eights.push(Eight(self.rows.map(|row| (row & some).array())));
+            eights.push(Eight(lanes::make(|k| {
+                (l.load(&self.rows[k][0]) & some).array()
+            })));
         }
     }
 
     /// Adds what still waits, padding remaining lanes with zero-length curves at
     /// the first curve's starting point. O(1).
     #[inline(always)]
-    pub fn rest_at_start(self, l: L, eights: &mut Vec<Eight>) {
+    pub fn rest_at_start<L: Lanes>(self, l: L, eights: &mut Vec<Eight>) {
         if self.count > 0 {
             let some = l.same(l.lanes(255 >> (8 - self.count)));
-            let zero = l.wholes(0);
-            let starts = [self.rows[0].pick(zero), self.rows[1].pick(zero)];
+            let starts = [l.all(self.rows[0][0][0]), l.all(self.rows[1][0][0])];
             room_for(eights, 1);
-            eights.push(Eight(std::array::from_fn(|k| {
-                starts[k % 2].or(self.rows[k], some).array()
+            eights.push(Eight(lanes::make(|k| {
+                starts[k % 2].or(l.load(&self.rows[k][0]), some).array()
             })));
         }
     }
@@ -282,14 +259,14 @@ impl Form {
         if self.numbered && sides[0] * scale * sides[1] * scale > SMALL {
             self.crossing = trace.parts.crossing(l, ways, 2.0 / scale);
         }
-        let within = self.bounds.map(|v| l.all(v));
+        let within = lanes::make(|i| l.all(self.bounds[i]));
         let (zero, pixel) = (l.wholes(0), l.all(1.0 / scale));
         let Trace {
-            halves: Halves { columns },
+            halves: Halves { columns, pack },
             parts,
             ..
         } = trace;
-        let mut pack = Pack::none(l);
+        let mut pack = Pack::new(pack);
         let mut halves = columns.each_mut().map(|column| column.as_flattened_mut());
         let mut curves = eights.len();
         let mut count = 0;
@@ -335,7 +312,8 @@ impl Form {
             }
 
             let last = l.all(ROUNDS).at_most(times);
-            let ([from, to, a, b, starts, ends], notes, need) = piece(l, curve, last);
+            let ([from, to, a, b, starts, ends], notes, need) =
+                l.eval_piece(&curve, last, some as u8);
             let split = pixel.less(need).signs() & some;
             // Those of no length change nothing.
             let kept = some & !split & !from.equal(to).signs();
@@ -344,7 +322,7 @@ impl Form {
                 if kept == 255 {
                     // Their order doesn't matter.
                     room_for(eights, 1);
-                    eights.push(Eight(pieces.map(|v| v.array())));
+                    eights.push(Eight(lanes::make(|k| pieces[k].array())));
                 } else {
                     pack.add(l, pieces, kept, eights);
                 }
@@ -352,16 +330,19 @@ impl Form {
             if split == 0 {
                 continue;
             }
-            // Those that aren't good enough wait as their halves.
-            let to = l.first(split);
-            let rest = [times + l.all(1.0), l.same(part)];
-            let rest = lanes::map(rest, |v| v.pick(to));
-            for half in halve(l, curve, last, &within) {
+            // Compact before halving: 11 picks instead of 18, and lets 4-wide levels
+            // skip the upper half whenever at most four curves split.
+            let to = l.perm(l.first(split));
+            let c_curve = lanes::make(|i| l.pick_f(curve[i], to));
+            let c_last = l.pick_f(last, to);
+            let rest = [l.pick_f(times + l.all(1.0), to), l.pick_f(l.same(part), to)];
+            let n_split = split.count_ones() as usize;
+            for half in l.eval_halve(&c_curve, c_last, &within, n_split as u8) {
                 for (i, column) in halves.iter_mut().enumerate() {
-                    let v = if i < 8 { half[i].pick(to) } else { rest[i - 8] };
+                    let v = if i < 8 { half[i] } else { rest[i - 8] };
                     column[count..][..8].copy_from_slice(&v.array());
                 }
-                count += split.count_ones() as usize;
+                count += n_split;
             }
         }
     }
@@ -371,19 +352,47 @@ impl Form {
 /// by `ways`. O(1).
 #[inline(always)]
 fn points<L: Lanes>(l: L, eight: &Eight, ways: [f32; 4]) -> [L::F; 8] {
+    let points = eight.load(l);
+    if ways[1] == 0.0 && ways[2] == 0.0 {
+        if ways[0] == 1.0 && ways[3] == 1.0 {
+            let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = points;
+            return [ax, ay, bx, by, cx, cy, ex, ey];
+        }
+        if ways[0] == 1.0 && ways[3] == -1.0 {
+            let sign = l.all(-0.0);
+            let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = points;
+            return [ax, ay ^ sign, bx, by ^ sign, cx, cy ^ sign, ex, ey ^ sign];
+        }
+        let (xx, yy) = (l.all(ways[0]), l.all(ways[3]));
+        let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = points;
+        return [
+            ax * xx,
+            ay * yy,
+            bx * xx,
+            by * yy,
+            cx * xx,
+            cy * yy,
+            ex * xx,
+            ey * yy,
+        ];
+    }
     let [xx, xy, yx, yy] = [
         l.all(ways[0]),
         l.all(ways[1]),
         l.all(ways[2]),
         l.all(ways[3]),
     ];
-    let points = eight.load(l);
-    let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = if ways[1] == 0.0 && ways[2] == 0.0 {
-        lanes::map(points, |[x, y]| [x * xx, y * yy])
-    } else {
-        lanes::map(points, |[x, y]| [x * xx + y * yx, y * yy + x * xy])
-    };
-    [ax, ay, bx, by, cx, cy, ex, ey]
+    let [[ax, ay], [bx, by], [cx, cy], [ex, ey]] = points;
+    [
+        ax * xx + ay * yx,
+        ay * yy + ax * xy,
+        bx * xx + by * yx,
+        by * yy + bx * xy,
+        cx * xx + cy * yx,
+        cy * yy + cx * xy,
+        ex * xx + ey * yx,
+        ey * yy + ex * xy,
+    ]
 }
 
 /// How far curves reach.
@@ -481,7 +490,7 @@ fn bounds<L: Lanes>(l: L, eights: &[Eight], ways: [f32; 4], extent: Extent) -> [
         return extent.ends;
     }
     // Some may turn between their ends.
-    let [mut left, mut top, mut right, mut bottom] = extent.ends.map(|v| l.all(v));
+    let [mut left, mut top, mut right, mut bottom] = lanes::make(|i| l.all(extent.ends[i]));
     for eight in eights {
         let [ax, ay, bx, by, cx, cy, ex, ey] = points(l, eight, ways);
         if (bx.min(cx).less(left) | right.less(bx.max(cx))).signs() != 0 {
@@ -508,12 +517,16 @@ fn turns<L: Lanes>(l: L, [a, b, c, e]: [L::F; 4]) -> [L::F; 2] {
     let half = p - r;
     let root = (r * r - p * q).max(zero).sqrt();
     let sum = half + (root | (half & sign));
-    let at = |t: L::F| {
+    #[inline(always)]
+    fn at<F: Floats>(a: F, p: F, r: F, q: F, zero: F, one: F, t: F) -> F {
         let t = t.max(zero).min(one);
         let (pr, rq) = (p + (r - p) * t, r + (q - r) * t);
         a + (p + pr + (pr + (rq - pr) * t)) * t
-    };
-    [at(sum / (half - r + q)), at(p / sum)]
+    }
+    [
+        at(a, p, r, q, zero, one, sum / (half - r + q)),
+        at(a, p, r, q, zero, one, p / sum),
+    ]
 }
 
 /// The pieces of eight curves, as the first six rows of a [`Form`]'s; the lowest bits
@@ -523,18 +536,18 @@ fn turns<L: Lanes>(l: L, [a, b, c, e]: [L::F; 4]) -> [L::F; 2] {
 /// piece; and where the piece is long. Those where `last` holds become their chords.
 /// O(1).
 #[inline(always)]
-fn piece<L: Lanes>(
-    l: L,
-    [ax, ay, ex, ey, px, py, qx, qy]: Cubic<L::F>,
-    last: L::F,
-) -> ([L::F; 6], L::I, L::F) {
+pub(super) fn piece<V: Vertical>(
+    l: V,
+    [ax, ay, ex, ey, px, py, qx, qy]: Cubic<V::F>,
+    last: V::F,
+) -> ([V::F; 6], V::I, V::F) {
     let (zero, one, sign) = (l.all(0.0), l.all(1.0), l.all(-0.0));
-    let abs = |v: L::F| v.without(sign);
+    let abs = |v: V::F| v.without(sign);
     let (dx, dy) = (ex - ax, ey - ay);
     let flat = abs(dy).less(abs(dx));
     // Along the main axis, and across it.
-    let along = |x: L::F, y: L::F| y.or(x, flat);
-    let across = |x: L::F, y: L::F| x.or(y, flat);
+    let along = |x: V::F, y: V::F| y.or(x, flat);
+    let across = |x: V::F, y: V::F| x.or(y, flat);
     let (m, o) = (along(dx, dy), across(dx, dy));
     let (pm, po) = (along(px, py), across(px, py));
     let (qm, qo) = (along(qx, qy), across(qx, qy));
@@ -557,7 +570,7 @@ fn piece<L: Lanes>(
     let turns = (least + blur).less(zero);
     let ahead = pm.min(rm).min(qm);
     // Its slope at both ends times its length; the chord's where a step is 0.
-    let slope = |o1: L::F, m1: L::F| (o1 / m1 * long).or(o, m1.equal(zero) | last);
+    let slope = |o1: V::F, m1: V::F| (o1 / m1 * long).or(o, m1.equal(zero) | last);
     let (s0, s1) = (slope(po, pm), slope(qo, qm));
     // The turned ones' change sides and sign.
     let (starts, ends) = (s0.or(s1, turned) ^ back, s1.or(s0, turned) ^ back);
@@ -567,7 +580,7 @@ fn piece<L: Lanes>(
     // How far the curve lies from the piece a quarter in from either end. In
     // its middle that would be 16/9 of it, but a sharp turn can hide there.
     let part = |n: f32| l.all(n / 64.0);
-    let off = |along: L::F, across: L::F| abs(((c3 * along + c2) * along + s0) * along - across);
+    let off = |along: V::F, across: V::F| abs(((c3 * along + c2) * along + s0) * along - across);
     let far = off(
         part(10.0) + (pm * part(27.0) - qm * part(9.0)) * inverse,
         o * part(10.0) + (po * part(27.0) - qo * part(9.0)),
@@ -584,11 +597,12 @@ fn piece<L: Lanes>(
     let straight = wide.equal(zero);
     let length = (long * l.all(1.0 / LONG)).without(straight);
     let need = short.max(near).min(tiny).without(last).max(length);
-    let [turned, flat, straight] = [(turned, TURNED), (flat, FLAT), (straight, STRAIGHT)]
-        .map(|(some, note)| some.bits() & l.wholes(note));
+    let turned_n = turned.bits() & l.wholes(TURNED);
+    let flat_n = flat.bits() & l.wholes(FLAT);
+    let straight_n = straight.bits() & l.wholes(STRAIGHT);
     (
         [from, to, a, b, starts, ends],
-        l.wholes(SOME) | turned | flat | straight,
+        l.wholes(SOME) | turned_n | flat_n | straight_n,
         need,
     )
 }
@@ -597,17 +611,17 @@ fn piece<L: Lanes>(
 /// middle; and where `chords` holds, its chord in the middle. All parts lie
 /// `within` the least x and y and greatest x and y of the figure. O(1).
 #[inline(always)]
-fn halve<L: Lanes>(
-    l: L,
-    [ax, ay, ex, ey, mut px, mut py, mut qx, mut qy]: Cubic<L::F>,
-    chords: L::F,
-    [left, top, right, bottom]: &[L::F; 4],
-) -> [Cubic<L::F>; 2] {
+pub(super) fn halve<V: Vertical>(
+    l: V,
+    [ax, ay, ex, ey, mut px, mut py, mut qx, mut qy]: Cubic<V::F>,
+    chords: V::F,
+    [left, top, right, bottom]: &[V::F; 4],
+) -> [Cubic<V::F>; 2] {
     let (zero, one, sign) = (l.all(0.0), l.all(1.0), l.all(-0.0));
-    let abs = |v: L::F| v.without(sign);
+    let abs = |v: V::F| v.without(sign);
     let mut t = l.all(0.5);
     if chords.signs() != 0 {
-        let step = |p: L::F, a: L::F, e: L::F| p.or((e - a) * l.all(1.0 / 3.0), chords);
+        let step = |p: V::F, a: V::F, e: V::F| p.or((e - a) * l.all(1.0 / 3.0), chords);
         (px, py) = (step(px, ax, ex), step(py, ay, ey));
         (qx, qy) = (step(qx, ax, ex), step(qy, ay, ey));
     }

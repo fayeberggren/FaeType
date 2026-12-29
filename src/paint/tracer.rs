@@ -3,6 +3,7 @@
 use super::{Affine, IDENTITY, Shape, StrokeStyle, apply};
 use crate::outline::Command;
 use crate::raster::FillRule;
+use crate::raster::edges::form::Form;
 use crate::raster::edges::trace::Trace;
 use crate::stroke::{Room, TooLarge, stroke};
 
@@ -54,6 +55,30 @@ impl Tracer {
     /// Returns its [`Trace`] for reuse. O(1).
     pub fn into_trace(self) -> Trace {
         self.trace
+    }
+
+    /// Mutable access to its reusable [`Trace`]. O(1).
+    pub fn trace_mut(&mut self) -> &mut Trace {
+        &mut self.trace
+    }
+
+    /// Forms a shape directly from the already-traced and numbered contents of
+    /// [`Tracer::trace_mut`] under `to` (which must satisfy
+    /// [`crate::raster::edges::cut::fits_direct`]). O(as for [`Shape::set`]).
+    pub fn fill_traced(&mut self, to: &Affine, rule: FillRule, within: Within) -> Traced {
+        let (trace, shape) = (&mut self.trace, &mut self.shape);
+        let whole = shape.set(
+            trace,
+            &to.map(|v| v as f32),
+            rule,
+            within.bytes / Form::EIGHT,
+        );
+        self.traced(whole)
+    }
+
+    /// The clip area for `within`. O(1).
+    pub fn area(within: Within) -> [f64; 4] {
+        within.area()
     }
 
     /// What `commands` fill under `rule`, taken to pixels by `to`, and what

@@ -4,23 +4,79 @@
 
 use super::ONE;
 use super::cells::Bits;
-use super::step::Number;
+use super::form::{halve, piece};
+use super::pieces::numbers;
+use super::step::{Number, Step, step};
 use super::steps::{PAST, bits};
 use std::mem::MaybeUninit;
 use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Sub};
 
+/// Lane-independent float operations shared by 8-lane [`Lanes`] and 4-lane
+/// [`Four`] halves.
+pub trait VertFloats:
+    Copy
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + BitAnd<Output = Self>
+    + BitOr<Output = Self>
+    + BitXor<Output = Self>
+{
+    type I: VertInts;
+
+    fn min(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
+    fn near(self) -> Self;
+    fn sqrt(self) -> Self;
+    fn less(self, other: Self) -> Self;
+    fn at_most(self, other: Self) -> Self;
+    fn equal(self, other: Self) -> Self;
+    fn or(self, other: Self, mask: Self) -> Self;
+    fn without(self, mask: Self) -> Self;
+    fn signs(self) -> u32;
+    fn whole(self) -> Self::I;
+    fn bits(self) -> Self::I;
+}
+
+/// Lane-independent integer operations shared by 8-lane [`Lanes`] and 4-lane
+/// [`Four`] halves.
+pub trait VertInts: Number + BitOr<Output = Self> {}
+
+/// Minimal lane-independent context for vertical math (`pieces::numbers`,
+/// `form::piece`, `form::halve`).
+pub trait Vertical: Copy {
+    type F: VertFloats<I = Self::I>;
+    type I: VertInts;
+
+    fn all(self, value: f32) -> Self::F;
+    fn wholes(self, value: i32) -> Self::I;
+    fn floats(self, values: Self::I) -> Self::F;
+}
+
 /// A CPU level. A value of it proves that the CPU has its instructions.
-pub trait Lanes: Copy {
-    type F: Floats<I = Self::I>;
-    type I: Ints;
+pub trait Lanes: Vertical<F: Floats<I = Self::I>, I: Ints> {
+    /// A prepared lane permutation for [`Lanes::pick_f`] and [`Lanes::pick_i`].
+    type Perm: Copy;
 
     /// Calls `f` as a function of its own, compiled for the level.
     fn apart<R>(self, f: impl FnOnce() -> R) -> R;
-    /// The same value in every lane.
-    fn all(self, value: f32) -> Self::F;
-    fn wholes(self, value: i32) -> Self::I;
     fn load(self, values: &[f32; 8]) -> Self::F;
     fn load_wholes(self, values: &[i32; 8]) -> Self::I;
+    /// Deinterleaves eight `[x, y]` pairs stored across `lo` and `hi` into `[x, y]`.
+    #[inline(always)]
+    fn deinterleave(self, lo: &[f32; 8], hi: &[f32; 8]) -> [Self::F; 2] {
+        let even = self.load_wholes(&[0, 2, 4, 6, 0, 2, 4, 6]);
+        let upper = self.same(self.lanes(0xf0));
+        let (p, q) = (self.load(lo), self.load(hi));
+        [even, even + self.wholes(1)].map(|lanes| p.pick(lanes).or(q.pick(lanes), upper))
+    }
+    /// Prepares a lane permutation from `lanes` (values 0..8) for repeated picks.
+    fn perm(self, lanes: Self::I) -> Self::Perm;
+    /// Applies a prepared permutation to floats.
+    fn pick_f(self, v: Self::F, perm: Self::Perm) -> Self::F;
+    /// Applies a prepared permutation to integers.
+    fn pick_i(self, v: Self::I, perm: Self::Perm) -> Self::I;
     /// Names the lanes that `some` has a bit for, from the first, and then any.
     #[inline(always)]
     fn first(self, some: u32) -> Self::I {
@@ -32,8 +88,6 @@ pub trait Lanes: Copy {
     /// Eight columns as rows.
     fn rows(self, columns: [Self::F; 8]) -> [[f32; 8]; 8];
     fn whole_rows(self, columns: [Self::I; 8]) -> [[i32; 8]; 8];
-    /// Whole numbers as floats, those within ±2²⁴ as they are.
-    fn floats(self, values: Self::I) -> Self::F;
     /// The floats that have the bits of whole numbers.
     fn same(self, values: Self::I) -> Self::F;
     /// Every bit of the lanes that `some` has a bit for.
@@ -45,9 +99,12 @@ pub trait Lanes: Copy {
     /// The least lane of each, all of them numbers.
     #[inline(always)]
     fn least(self, of: [Self::F; 8]) -> [f32; 8] {
-        let rows = self.rows(of).map(|row| self.load(&row));
-        let [first, rest @ ..] = rows;
-        rest.into_iter().fold(first, Self::F::min).array()
+        let rows = self.rows(of);
+        let mut best = self.load(&rows[0]);
+        for row in &rows[1..] {
+            best = best.min(self.load(row));
+        }
+        best.array()
     }
 
     /// Four times eight numbers, from 0 to 255, as bytes.
@@ -100,6 +157,91 @@ pub trait Lanes: Copy {
             image[base + k] = image[base + k].wrapping_add(a[k] as i16);
             image[base + k + 1] = image[base + k + 1].wrapping_add(b[k] as i16);
         }
+    }
+
+    /// Evaluates `step` for eight lanes; [`Four`] runs 4-lane passes (skipping
+    /// the upper half when `some & 0xf0 == 0`) so 16-register CPUs avoid spilling.
+    /// O(1).
+    #[inline(always)]
+    fn eval_step(
+        self,
+        p: &[Self::I; 8],
+        line: Self::I,
+        bounds: [Self::I; 2],
+        _some: u8,
+    ) -> Step<Self::I> {
+        step(p, line, bounds)
+    }
+
+    /// Evaluates `Step::from_ends` with a fast zero-crossing skip for eight lanes;
+    /// [`Four`] runs two 4-lane passes to avoid register spilling in `step_long`.
+    /// O(1).
+    #[inline(always)]
+    fn eval_from_ends(
+        self,
+        ends: [Self::I; 2],
+        across: [Self::I; 3],
+        sag: Self::I,
+        sign: Self::I,
+    ) -> Step<Self::I> {
+        let (zero, one) = (self.wholes(0), self.wholes(1));
+        Step::from_ends(
+            ends,
+            across,
+            sag,
+            sign,
+            #[inline(always)]
+            |low, high, next, bend| {
+                if (high[0].max(high[1]) - next).above(zero).signs() == 0 {
+                    return zero;
+                }
+                let over0 = (high[0] - next).max(zero);
+                let wide0 = (high[0] - low[0]).max(one);
+                let sum0 = (over0 + (low[0] - next).max(zero) - bend).max(zero);
+                let over1 = (high[1] - next).max(zero);
+                let wide1 = (high[1] - low[1]).max(one);
+                let sum1 = (over1 + (low[1] - next).max(zero) - bend).max(zero);
+                (over0.min(wide0) * sum0).over(wide0) + (over1.min(wide1) * sum1).over(wide1)
+            },
+        )
+    }
+
+    /// Evaluates `pieces::numbers` for eight lanes; [`Four`] skips the upper
+    /// half when `some & 0xf0 == 0`. O(1).
+    #[inline(always)]
+    fn eval_numbers(
+        self,
+        along: [Self::I; 2],
+        across: [Self::I; 2],
+        slopes: [Self::F; 2],
+        _some: u8,
+    ) -> [Self::I; 4] {
+        numbers(self, along, across, slopes)
+    }
+
+    /// Evaluates `form::piece` for eight lanes; [`Four`] skips the upper half
+    /// when `some & 0xf0 == 0`. O(1).
+    #[inline(always)]
+    fn eval_piece(
+        self,
+        curve: &[Self::F; 8],
+        last: Self::F,
+        _some: u8,
+    ) -> ([Self::F; 6], Self::I, Self::F) {
+        piece(self, *curve, last)
+    }
+
+    /// Evaluates `form::halve` for `count` compacted lanes (`1..=8`); [`Four`]
+    /// skips the upper half when `count <= 4`. O(1).
+    #[inline(always)]
+    fn eval_halve(
+        self,
+        curve: &[Self::F; 8],
+        chords: Self::F,
+        within: &[Self::F; 4],
+        _count: u8,
+    ) -> [[Self::F; 8]; 2] {
+        halve(self, *curve, chords, within)
     }
 
     /// Turns changes into light: each pixel of `out` gets the magnitude of
@@ -168,7 +310,12 @@ pub fn make<T: Copy, const N: usize>(mut f: impl FnMut(usize) -> T) -> [T; N] {
 /// What `f` makes of each value; see [`make`]. O(N).
 #[inline(always)]
 pub fn map<T: Copy, U: Copy, const N: usize>(of: [T; N], mut f: impl FnMut(T) -> U) -> [U; N] {
-    make(|i| f(of[i]))
+    let mut all = [MaybeUninit::uninit(); N];
+    for i in 0..N {
+        all[i].write(f(of[i]));
+    }
+    // SAFETY: each is written, and such an array is like one of what they hold.
+    unsafe { std::mem::transmute_copy(&all) }
 }
 
 /// The light of a sum. O(1).
@@ -185,42 +332,13 @@ pub fn shade<const EVEN_ODD: bool>(sum: i16) -> u8 {
 
 /// Eight `f32`. A comparison sets every bit of a lane that it holds for, and
 /// none of another.
-pub trait Floats:
-    Copy
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Mul<Output = Self>
-    + Div<Output = Self>
-    + BitAnd<Output = Self>
-    + BitOr<Output = Self>
-    + BitXor<Output = Self>
-{
-    type I: Ints;
-
-    /// The less of two, `other` where either is no number.
-    fn min(self, other: Self) -> Self;
-    /// The greater of two, `other` where either is no number.
-    fn max(self, other: Self) -> Self;
+pub trait Floats: VertFloats<I: Ints> {
     fn floor(self) -> Self;
     fn ceil(self) -> Self;
-    /// The nearest whole number, ties to even.
-    fn near(self) -> Self;
-    fn sqrt(self) -> Self;
-    fn less(self, other: Self) -> Self;
-    fn at_most(self, other: Self) -> Self;
-    fn equal(self, other: Self) -> Self;
-    /// `other` where `mask` holds.
-    fn or(self, other: Self, mask: Self) -> Self;
-    /// Its bits but those of `mask`.
-    fn without(self, mask: Self) -> Self;
     /// Its lanes but the first, and then the first of `next`.
     fn then(self, next: Self) -> Self;
-    /// The lanes whose sign bit is set, the first lane's lowest.
-    fn signs(self) -> u32;
-    /// The nearest whole numbers, ties to even, of values within ±2³¹.
-    fn whole(self) -> Self::I;
-    /// The same bits as a whole number.
-    fn bits(self) -> Self::I;
+    /// The last lane of `before`, and then its lanes but the last.
+    fn prev(self, before: Self) -> Self;
     /// In each lane that of its own which `lanes` names, from 0 to 7.
     fn pick(self, lanes: Self::I) -> Self;
     fn array(self) -> [f32; 8];
@@ -238,6 +356,8 @@ pub trait Ints: Bits<Test = Self> + BitOr<Output = Self> {
     fn signs(self) -> u32;
     fn array(self) -> [i32; 8];
 }
+
+impl<T: Ints> VertInts for T {}
 
 /// The level of the build itself.
 #[derive(Clone, Copy)]
@@ -296,7 +416,7 @@ operators! { i32:
     BitXor bitxor |a, b| a ^ b;
 }
 
-impl Floats for Each<f32> {
+impl VertFloats for Each<f32> {
     type I = Each<i32>;
 
     each! { f32:
@@ -306,14 +426,6 @@ impl Floats for Each<f32> {
         at_most |a, b| f32::from_bits(mask(a <= b) as u32);
         equal |a, b| f32::from_bits(mask(a == b) as u32);
         without |a, b| f32::from_bits(a.to_bits() & !b.to_bits());
-    }
-    #[inline(always)]
-    fn floor(self) -> Self {
-        Each(self.0.map(f32::floor))
-    }
-    #[inline(always)]
-    fn ceil(self) -> Self {
-        Each(self.0.map(f32::ceil))
     }
     #[inline(always)]
     fn near(self) -> Self {
@@ -328,18 +440,8 @@ impl Floats for Each<f32> {
         self.without(mask) | (other & mask)
     }
     #[inline(always)]
-    fn then(self, next: Self) -> Self {
-        Each(std::array::from_fn(|i| {
-            if i < 7 { self.0[i + 1] } else { next.0[0] }
-        }))
-    }
-    #[inline(always)]
     fn signs(self) -> u32 {
         (0..8).map(|i| (self.0[i].to_bits() >> 31) << i).sum()
-    }
-    #[inline(always)]
-    fn pick(self, lanes: Each<i32>) -> Self {
-        Each(lanes.0.map(|lane| self.0[lane as usize % 8]))
     }
     #[inline(always)]
     fn whole(self) -> Each<i32> {
@@ -348,6 +450,33 @@ impl Floats for Each<f32> {
     #[inline(always)]
     fn bits(self) -> Each<i32> {
         Each(self.0.map(|v| v.to_bits() as i32))
+    }
+}
+
+impl Floats for Each<f32> {
+    #[inline(always)]
+    fn floor(self) -> Self {
+        Each(self.0.map(f32::floor))
+    }
+    #[inline(always)]
+    fn ceil(self) -> Self {
+        Each(self.0.map(f32::ceil))
+    }
+    #[inline(always)]
+    fn then(self, next: Self) -> Self {
+        Each(std::array::from_fn(|i| {
+            if i < 7 { self.0[i + 1] } else { next.0[0] }
+        }))
+    }
+    #[inline(always)]
+    fn prev(self, before: Self) -> Self {
+        Each(std::array::from_fn(|i| {
+            if i == 0 { before.0[7] } else { self.0[i - 1] }
+        }))
+    }
+    #[inline(always)]
+    fn pick(self, lanes: Each<i32>) -> Self {
+        Each(lanes.0.map(|lane| self.0[lane as usize % 8]))
     }
     #[inline(always)]
     fn array(self) -> [f32; 8] {
@@ -417,14 +546,10 @@ fn turn<T: Copy>(rows: [[T; 8]; 8]) -> [[T; 8]; 8] {
     std::array::from_fn(|i| rows.map(|row| row[i]))
 }
 
-impl Lanes for Scalar {
+impl Vertical for Scalar {
     type F = Each<f32>;
     type I = Each<i32>;
 
-    #[inline(never)]
-    fn apart<R>(self, f: impl FnOnce() -> R) -> R {
-        f()
-    }
     #[inline(always)]
     fn all(self, value: f32) -> Each<f32> {
         Each([value; 8])
@@ -432,6 +557,31 @@ impl Lanes for Scalar {
     #[inline(always)]
     fn wholes(self, value: i32) -> Each<i32> {
         Each([value; 8])
+    }
+    #[inline(always)]
+    fn floats(self, values: Each<i32>) -> Each<f32> {
+        Each(values.0.map(|v| v as f32))
+    }
+}
+
+impl Lanes for Scalar {
+    type Perm = Each<i32>;
+
+    #[inline(never)]
+    fn apart<R>(self, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    fn perm(self, lanes: Each<i32>) -> Each<i32> {
+        lanes
+    }
+    #[inline(always)]
+    fn pick_f(self, v: Each<f32>, perm: Each<i32>) -> Each<f32> {
+        v.pick(perm)
+    }
+    #[inline(always)]
+    fn pick_i(self, v: Each<i32>, perm: Each<i32>) -> Each<i32> {
+        v.pick(perm)
     }
     #[inline(always)]
     fn load(self, values: &[f32; 8]) -> Each<f32> {
@@ -456,10 +606,6 @@ impl Lanes for Scalar {
     #[inline(always)]
     fn whole_rows(self, columns: [Each<i32>; 8]) -> [[i32; 8]; 8] {
         turn(columns.map(|column| column.0))
-    }
-    #[inline(always)]
-    fn floats(self, values: Each<i32>) -> Each<f32> {
-        Each(values.0.map(|v| v as f32))
     }
     #[inline(always)]
     fn same(self, values: Each<i32>) -> Each<f32> {

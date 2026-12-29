@@ -473,7 +473,10 @@ impl RasterBatch {
                 let count = place.len();
                 self.uses.reserve(count);
                 self.blocks.reserve(count);
-                for placed in (0..count).filter_map(|at| place.eight(at, false)) {
+                for at in 0..count {
+                    let Some(placed) = place.eight(at, false) else {
+                        continue;
+                    };
                     // Level lines change nothing unless pixels are settled.
                     let level = if settles { 0 } else { placed.kinds().level };
                     let some = placed.some & !level;

@@ -8,10 +8,10 @@ use std::path::Path;
 use faetype::color::{self, Rendered, Style};
 use faetype::face::{FaceInstance, Scratch};
 use faetype::fit::Mode;
-use faetype::outline::Command;
+use faetype::outline::{Command, IDENTITY, Transform};
 use faetype::raster::edges::trace::Trace;
 use faetype::raster::edges::{Drawer, Shape};
-use faetype::raster::{FillRule, Raster, RasterBatch, gpu};
+use faetype::raster::{self, Figure, FillRule, Raster, RasterBatch, gpu};
 use faetype::simd::Kernel;
 use faetype::strips::Tiling;
 use faetype::stroke::{self, Cap, Join, Room, StrokeStyle};
@@ -285,43 +285,65 @@ pub fn strips(data: &Path, counter: &Counter) -> Result<Measured, String> {
     )))
 }
 
+/// The font-unit to device-pixel transform at `size` px and horizontal `phase`.
+/// O(1).
+fn device(instance: &FaceInstance, size: f32, phase: f32) -> Transform {
+    let scale = size / f32::from(instance.face().units_per_em());
+    [scale, 0.0, 0.0, -scale, phase, 0.0]
+}
+
 /// The GPU path's CPU-side work for a frame of each sentence of [`LATIN`],
 /// its distinct glyphs at 16 px at one phase in [`APART_FACES`], per glyph:
-/// each glyph's figure and its job in the frame's batch, then the batch's
-/// words, each sequence's dispatch plan with each dispatch's push constants,
-/// and each job's copy region.
+/// each glyph's figure from its loaded outline without looking for overlaps,
+/// and its job in the frame's batch, then the batch's words, each sequence's
+/// dispatch plan with each dispatch's push constants, and each job's copy
+/// region, the outlines loaded before.
 /// O(f × s × p × (c × g + r × g)) for f faces, s sentences of c characters
 /// and g distinct glyphs each, p phases, and r repetitions.
 pub fn gpu_cpu_side(data: &Path, counter: &Counter) -> Result<Measured, String> {
     let mut recorder = Recorder::new(counter);
-    let mut scratch = Scratch::default();
+    let (mut scratch, mut figure) = (Scratch::default(), Figure::default());
     let (mut batch, mut words) = (RasterBatch::default(), Vec::new());
     let mut frames = 0;
     for path in APART_FACES {
         let instance = FaceInstance::new(face(data, path)?, &[]);
         for sentence in LATIN {
             for phase in PHASES {
-                let mut glyphs: Vec<u16> = Vec::new();
+                // Each distinct glyph's outline in device pixels.
+                let mut glyphs: Vec<Vec<Command>> = Vec::new();
+                let mut seen = Vec::new();
                 for c in sentence.chars() {
-                    let Some(glyph) = instance.glyph(c).filter(|g| !glyphs.contains(g)) else {
+                    let Some(glyph) = instance.glyph(c).filter(|glyph| !seen.contains(glyph))
+                    else {
                         continue;
                     };
-                    if instance
-                        .raster(glyph, 16.0, [phase, 0.0], Mode::None, &mut scratch)
-                        .is_some()
-                    {
-                        glyphs.push(glyph);
+                    seen.push(glyph);
+                    let mut commands = Vec::new();
+                    let transform = device(&instance, 16.0, phase);
+                    instance
+                        .outline(glyph, transform, &mut scratch, &mut commands)
+                        .map_err(|error| format!("{path} glyph {glyph}: {error}"))?;
+                    if commands.is_empty() {
+                        continue;
                     }
+                    glyphs.push(commands);
                 }
+                let limit = raster::max_work(16.0);
                 let mut frame = |recorder: &mut Recorder| {
                     batch.clear();
                     words.clear();
-                    for &glyph in &glyphs {
-                        let filled = recorder.part("figure", || {
-                            instance.raster(glyph, 16.0, [phase, 0.0], Mode::None, &mut scratch)
+                    for commands in &glyphs {
+                        recorder.part("trace", || {
+                            figure.trace().contours(commands.iter().copied());
+                        });
+                        let filled = recorder.part("form", || {
+                            figure
+                                .finish(&IDENTITY, FillRule::NonZero, limit)
+                                .ok()
+                                .flatten()
                         });
                         if filled.is_some() {
-                            recorder.part("batch", || batch.push(scratch.figure()));
+                            recorder.part("batch", || batch.push(&figure));
                         }
                     }
                     let tables = recorder.part("words", || batch.words(&mut words));

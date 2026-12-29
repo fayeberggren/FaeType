@@ -319,9 +319,9 @@ harfbuzz/test/api/fonts/Roboto-Variable.abc.ttf 0 greatest 4
 harfbuzz/test/api/fonts/Roboto-Variable.abc.ttf 0 least 4
  9aa8ff08
 harfbuzz/test/api/fonts/RocherColorGX.abc.ttf 0 default 20
- 6ffceebb
+ dad4361d
 harfbuzz/test/api/fonts/RocherColorGX.abc.ttf 0 greatest 20
- 6ffceebb
+ dad4361d
 harfbuzz/test/api/fonts/RocherColorGX.abc.ttf 0 least 20
  4601aac5
 harfbuzz/test/api/fonts/SourceHanSans-Regular.41,3041,4C2E.otf 0 default 5

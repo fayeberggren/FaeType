@@ -3,8 +3,8 @@
 
 use super::at_level;
 use super::form::{Extent, Halves, Pack};
-use super::lanes::{Floats, Lanes};
-use super::parts::Parts;
+use super::lanes::{Floats, Lanes, VertFloats};
+use super::parts::{Boxes, Parts};
 use crate::outline::{CffSink, Command, Sink};
 use crate::simd::Kernel;
 use std::ops::Range;
@@ -52,6 +52,8 @@ pub struct Trace {
     shares: [f32; WAITING],
     /// How many came in all.
     count: usize,
+    /// How many [`Command`]s an outline emission produces for this trace.
+    commands: usize,
     /// Whether any curve added to the current trace is a cubic (not a line or
     /// quadratic).
     has_cubic: bool,
@@ -66,28 +68,46 @@ impl Eight {
         let share = l.load(shares);
         let b = [ax + share * (bx - ax), ay + share * (by - ay)];
         let c = [ex - share * (ex - cx), ey - share * (ey - cy)];
-        Eight([ax, ay, b[0], b[1], c[0], c[1], ex, ey].map(|v| v.array()))
+        Eight([
+            ax.array(),
+            ay.array(),
+            b[0].array(),
+            b[1].array(),
+            c[0].array(),
+            c[1].array(),
+            ex.array(),
+            ey.array(),
+        ])
     }
 
     /// The points of its curves.
     #[inline(always)]
     pub fn load<L: Lanes>(&self, l: L) -> [[L::F; 2]; 4] {
-        let [ax, ay, bx, by, cx, cy, ex, ey] = self.0.each_ref().map(|v| l.load(v));
-        [[ax, ay], [bx, by], [cx, cy], [ex, ey]]
+        [
+            [l.load(&self.0[0]), l.load(&self.0[1])],
+            [l.load(&self.0[2]), l.load(&self.0[3])],
+            [l.load(&self.0[4]), l.load(&self.0[5])],
+            [l.load(&self.0[6]), l.load(&self.0[7])],
+        ]
     }
 
     /// One of its curves.
     #[inline(always)]
     pub fn cubic(&self, lane: usize) -> [Point; 4] {
-        let [ax, ay, bx, by, cx, cy, ex, ey] = self.0.each_ref().map(|v| v[lane]);
-        [[ax, ay], [bx, by], [cx, cy], [ex, ey]]
+        let r = &self.0;
+        [
+            [r[0][lane], r[1][lane]],
+            [r[2][lane], r[3][lane]],
+            [r[4][lane], r[5][lane]],
+            [r[6][lane], r[7][lane]],
+        ]
     }
 }
 
 impl Trace {
     /// Makes it the contours of `commands`, each closed, without finding which
     /// may lie over one another. O(c) for c commands.
-    pub(super) fn contours(&mut self, commands: impl IntoIterator<Item = Command>) {
+    pub fn contours(&mut self, commands: impl IntoIterator<Item = Command>) {
         let mut pen = self.pen();
         for command in commands {
             match command {
@@ -102,7 +122,7 @@ impl Trace {
     }
 
     /// Finds how far its contours' curves reach and which may lie over one another.
-    /// O(c + n²) for c curves and n contours, at most [`COMPARED`] of them.
+    /// O(c + n²) for c curves and n contours, up to 64 of them.
     pub(super) fn find(&mut self) {
         let cubics = self.has_cubic;
         at_level!(Kernel::chosen(), l => self.number(l, cubics));
@@ -118,7 +138,7 @@ impl Trace {
     /// Makes it the closed contours of points, each of which ends before a number in
     /// `ends`. A point whose flag has its lowest bit is on its contour; any other is the
     /// control point of a quadratic curve between its neighbours, or midway to those that
-    /// aren't on it either. O(p + n²) for p points and n contours, at most [`COMPARED`]
+    /// aren't on it either. O(p + n²) for p points and n contours, up to 64
     /// of them.
     ///
     /// # Panics
@@ -127,13 +147,16 @@ impl Trace {
     pub(crate) fn quads(&mut self, points: &mut [Point], flags: &mut [u8], ends: &[usize]) {
         self.begin();
         at_level!(Kernel::chosen(), l => {
-            self.count = self.add_quads(l, points, flags, ends);
+            let (count, commands) = self.add_quads(l, points, flags, ends);
+            self.count = count;
+            self.commands = commands;
             self.number(l, false);
         });
     }
 
     /// Adds the curves of [`Trace::quads`] eight points at a time, and gives how many
-    /// they are. O(p) for p points.
+    /// curves they are and how many [`Command`]s [`crate::outline::glyf::outline`]
+    /// emits for them. O(p) for p points.
     #[inline(always)]
     fn add_quads<L: Lanes>(
         &mut self,
@@ -141,59 +164,62 @@ impl Trace {
         points: &mut [Point],
         flags: &mut [u8],
         ends: &[usize],
-    ) -> usize {
+    ) -> (usize, usize) {
         let Trace {
-            eights, contours, ..
+            eights,
+            contours,
+            halves,
+            ..
         } = self;
-        let mut pack = Pack::none(l);
+        let mut pack = Pack::new(&mut halves.pack);
         let (half, third) = (l.all(0.5), l.all(1.0 / 3.0));
-        let middle = |a: L::F, b: L::F| (a + b) * half;
-        // A bit for each of eight points from one on that is on its contour.
-        let bits = |flags: &[u8], from: usize| {
-            let flags = u64::from_le_bytes(flags[from..from + 8].try_into().expect("8 flags"));
-            ((flags & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
-        };
-        // The x and the y of as many.
-        let (even, upper) = (
-            l.load_wholes(&[0, 2, 4, 6, 0, 2, 4, 6]),
-            l.same(l.lanes(0xf0)),
-        );
-        let load = |points: &[Point], from: usize| {
-            let (halves, _) = points[from..from + 8].as_flattened().as_chunks();
-            let [p, q] = [0, 1].map(|half| l.load(&halves[half]));
-            [even, even + l.wholes(1)].map(|lanes| p.pick(lanes).or(q.pick(lanes), upper))
-        };
-        let (back, lowest) = (l.load_wholes(&[7, 0, 1, 2, 3, 4, 5, 6]), l.same(l.lanes(1)));
-        let (mut first, mut start) = (0, 0);
+        let (mut first, mut start, mut commands) = (0, 0, 0);
         for &end in ends {
+            if end > first {
+                commands += 2;
+            }
             // The first point comes again after the last one.
             let next = (points[end], flags[end]);
             (points[end], flags[end]) = (points[first], flags[first]);
             // Where the curve of each point ends, the next one after that starts.
             let last = [points[end - 1], points[end]];
-            let mut before = [0, 1].map(|axis| {
+            let mut before = [
                 l.all(match [flags[end - 1] & 1, flags[end] & 1] {
-                    [1, _] => last[0][axis],
-                    [_, 1] => last[1][axis],
-                    _ => (last[0][axis] + last[1][axis]) * 0.5,
-                })
-            });
+                    [1, _] => last[0][0],
+                    [_, 1] => last[1][0],
+                    _ => (last[0][0] + last[1][0]) * 0.5,
+                }),
+                l.all(match [flags[end - 1] & 1, flags[end] & 1] {
+                    [1, _] => last[0][1],
+                    [_, 1] => last[1][1],
+                    _ => (last[0][1] + last[1][1]) * 0.5,
+                }),
+            ];
             for at in (first..end).step_by(8) {
-                let (own, after) = (load(points, at), load(points, at + 1));
-                let (on, then) = (bits(flags, at), bits(flags, at + 1));
+                let (h0, _) = points[at..at + 8].as_flattened().as_chunks();
+                let own = l.deinterleave(&h0[0], &h0[1]);
+                let (h1, _) = points[at + 1..at + 9].as_flattened().as_chunks();
+                let after = l.deinterleave(&h1[0], &h1[1]);
+                let f0 = u64::from_le_bytes(flags[at..at + 8].try_into().expect("8 flags"));
+                let on =
+                    ((f0 & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
+                let f1 = u64::from_le_bytes(flags[at + 1..at + 9].try_into().expect("8 flags"));
+                let then =
+                    ((f1 & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
                 let some = 0xff >> 8_usize.saturating_sub(end - at);
-                let [on_own, on_after] = [on, then].map(|some| l.same(l.lanes(some)));
+                commands += (some & (!on | then)).count_ones() as usize;
+                let (on_own, on_after) = (l.same(l.lanes(on)), l.same(l.lanes(then)));
                 let share = (third + third).or(third, on_own);
-                let axis = |axis: usize| {
-                    let (own, after) = (own[axis], after[axis]);
-                    let e = middle(own, after).or(after, on_after);
-                    let joint = e.or(own, on_own).pick(back);
-                    let a = joint.or(before[axis], lowest).or(own, on_own);
-                    let (p, q) = (own.or(e, on_own), own.or(a, on_own));
-                    ([a, a + share * (p - a), e - share * (e - q), e], joint)
-                };
-                let ([ax, bx, cx, ex], joint_x) = axis(0);
-                let ([ay, by, cy, ey], joint_y) = axis(1);
+                let ex = ((own[0] + after[0]) * half).or(after[0], on_after);
+                let joint_x = ex.or(own[0], on_own);
+                let ax = joint_x.prev(before[0]).or(own[0], on_own);
+                let (px, qx) = (own[0].or(ex, on_own), own[0].or(ax, on_own));
+                let (bx, cx) = (ax + share * (px - ax), ex - share * (ex - qx));
+                let ey = ((own[1] + after[1]) * half).or(after[1], on_after);
+                let joint_y = ey.or(own[1], on_own);
+                let ay = joint_y.prev(before[1]).or(own[1], on_own);
+                let (py, qy) = (own[1].or(ey, on_own), own[1].or(ay, on_own));
+                let (by, cy) = (ay + share * (py - ay), ey - share * (ey - qy));
                 before = [joint_x, joint_y];
                 // Between two points on it lies a line, unless they are one.
                 let one = (ax.equal(ex) & ay.equal(ey)).signs() as u8;
@@ -209,7 +235,7 @@ impl Trace {
         }
         // The last eight is filled with curves of no extent.
         pack.rest_at_start(l, eights);
-        start
+        (start, commands)
     }
 
     /// Finds how far its contours' curves reach and which may lie over one another.
@@ -263,7 +289,9 @@ impl Trace {
         let rows = self.rows[..count].as_chunks().0.iter();
         let waiting = rows.zip(self.shares[..count].as_chunks().0);
         at_level!(Kernel::chosen(), l => {
-            self.eights.extend(waiting.map(|(rows, shares)| Eight::of(l, rows, shares)));
+            for (rows, shares) in waiting {
+                self.eights.push(Eight::of(l, rows, shares));
+            }
         });
     }
 
@@ -281,6 +309,7 @@ impl Trace {
         self.parts.clear();
         self.extent = None;
         self.count = 0;
+        self.commands = 0;
         self.has_cubic = false;
     }
 
@@ -369,12 +398,13 @@ impl<'a> Pen<'a> {
         }
         trace.turn(trace.count % WAITING);
         trace.count = n;
+        trace.commands = self.commands;
         trace
     }
 
     /// Fills the last eight with curves of no extent, and finds which curves may
-    /// lie over one another. O(c + n²) for c curves and n contours, at most
-    /// [`COMPARED`] of them.
+    /// lie over one another. O(c + n²) for c curves and n contours, up to 64
+    /// of them.
     pub(crate) fn finish(self) {
         self.end().find();
     }
@@ -455,6 +485,83 @@ impl CffSink for Pen<'_> {
     #[inline(always)]
     fn len(&self) -> usize {
         self.commands
+    }
+}
+
+/// A traced, numbered outline saved in a [`TraceArena`] for reuse across
+/// transforms without re-decoding or re-numbering.
+#[derive(Clone, Debug)]
+pub(crate) struct SavedTrace {
+    pub(crate) eights: Range<usize>,
+    numbers: Range<usize>,
+    boxes: Range<usize>,
+    extent: Option<Extent>,
+    pub(crate) commands: usize,
+}
+
+impl SavedTrace {
+    /// Control-point bounds in font units if non-empty and all coordinates are
+    /// finite and within `limit`. O(1).
+    pub(crate) fn bounds_within(&self, limit: f32) -> Option<[f64; 4]> {
+        let extent = self.extent.filter(|e| e.whole)?;
+        let all = extent.all();
+        if all.iter().all(|v| v.abs() <= limit) {
+            Some(all.map(f64::from))
+        } else {
+            None
+        }
+    }
+}
+
+/// Flat arena storing traced outlines for reuse across transforms.
+#[derive(Debug, Default)]
+pub(crate) struct TraceArena {
+    eights: Vec<Eight>,
+    numbers: Vec<u16>,
+    boxes: Vec<Boxes>,
+}
+
+impl TraceArena {
+    /// Saves the traced curves, extent, and part numbering of `trace`.
+    /// O(e + n) for e eights and n numbered curves.
+    pub(crate) fn save(&mut self, trace: &Trace) -> SavedTrace {
+        let e0 = self.eights.len();
+        self.eights.extend_from_slice(&trace.eights);
+        let n0 = self.numbers.len();
+        let b0 = self.boxes.len();
+        if trace.numbered() {
+            self.numbers.extend_from_slice(&trace.parts.numbers);
+            self.boxes.extend_from_slice(&trace.parts.boxes);
+        }
+        SavedTrace {
+            eights: e0..self.eights.len(),
+            numbers: n0..self.numbers.len(),
+            boxes: b0..self.boxes.len(),
+            extent: trace.extent,
+            commands: trace.commands,
+        }
+    }
+
+    /// Loads `saved` into `trace` so [`super::Shape::set`] can transform it.
+    /// O(e + n) for e eights and n numbered curves.
+    pub(crate) fn load(&self, saved: &SavedTrace, trace: &mut Trace) {
+        trace.eights.clear();
+        trace
+            .eights
+            .extend_from_slice(&self.eights[saved.eights.clone()]);
+        trace.extent = saved.extent;
+        trace.parts.numbers.clear();
+        trace.parts.boxes.clear();
+        if !saved.numbers.is_empty() {
+            trace
+                .parts
+                .numbers
+                .extend_from_slice(&self.numbers[saved.numbers.clone()]);
+            trace
+                .parts
+                .boxes
+                .extend_from_slice(&self.boxes[saved.boxes.clone()]);
+        }
     }
 }
 

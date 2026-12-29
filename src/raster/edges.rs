@@ -87,7 +87,7 @@ impl Figure {
     }
 
     /// Empties it, for an outline that is to be traced. O(1).
-    pub(crate) fn trace(&mut self) -> &mut Trace {
+    pub fn trace(&mut self) -> &mut Trace {
         self.raster = Raster::default();
         self.shape.form.give(&mut self.trace);
         &mut self.trace
@@ -95,10 +95,10 @@ impl Figure {
 
     /// Makes it what its trace fills under `rule`, taken to pixels by `to`, and gives the
     /// pixels that takes, `None` for none. It is too large, and nothing, if it reaches
-    /// farther than [`REACH`] from its origin, has more pieces than [`PIECES`] or a 16th
-    /// of `most`, or takes more [work](Shape::takes_at_most) to draw than `most`.
+    /// farther than [`REACH`] from its origin, has more pieces than `PIECES` or a 16th
+    /// of `most`, or takes more work to draw than `most`.
     /// O(c + p) for c curves and p pieces.
-    pub(crate) fn finish(
+    pub fn finish(
         &mut self,
         to: &Transform,
         rule: FillRule,

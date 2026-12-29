@@ -3,7 +3,6 @@
 //! GPU's kernel, in the same whole numbers, so all of them draw the same bits.
 
 use super::ONE;
-use super::lanes::{make, map};
 use std::ops::{Add, BitAnd, Mul, Sub};
 
 /// Whole 32-bit numbers that wrap: one, or one in each lane.
@@ -95,7 +94,8 @@ pub fn step<N: Number>(p: &[N; 8], line: N, [least, most]: [N; 2]) -> Step<N> {
     let long = to - from;
     let sag = ((bend.down::<12>() * long).down::<10>() * long).down::<12>();
     // Past the figure's sides it goes along them.
-    let [a, b] = map([a, b], |v| v.max(least).min(most));
+    let a = a.max(least).min(most);
+    let b = b.max(least).min(most);
     // A parabola's middle lies one and a half times as low as its mean.
     let mean = a + b - sag;
     let m = (mean + mean - sag + line.all(2)).down::<2>();
@@ -182,21 +182,25 @@ impl<N: Number> Step<N> {
     /// That which goes so far along its line, and there across it. O(1).
     #[inline(always)]
     fn of([from, to]: [N; 2], [a, m, b]: [N; 3], sag: N, sign: N) -> Self {
-        Self::from_ends([from, to], [a, m, b], sag, sign, |low, high, next, bend| {
-            let (zero, one) = (a.all(0), a.all(1));
-            // The products stay under 2²⁴, as no half goes farther than two pixels
-            // across.
-            let past: [N; 2] = make(
-                #[inline(always)]
-                |i| {
-                    let over = (high[i] - next).max(zero);
-                    let wide = (high[i] - low[i]).max(one);
-                    let sum = (over + (low[i] - next).max(zero) - bend).max(zero);
-                    (over.min(wide) * sum).over(wide)
-                },
-            );
-            past[0] + past[1]
-        })
+        Self::from_ends(
+            [from, to],
+            [a, m, b],
+            sag,
+            sign,
+            #[inline(always)]
+            |low, high, next, bend| {
+                let (zero, one) = (a.all(0), a.all(1));
+                // The products stay under 2²⁴, as no half goes farther than two pixels
+                // across.
+                let over0 = (high[0] - next).max(zero);
+                let wide0 = (high[0] - low[0]).max(one);
+                let sum0 = (over0 + (low[0] - next).max(zero) - bend).max(zero);
+                let over1 = (high[1] - next).max(zero);
+                let wide1 = (high[1] - low[1]).max(one);
+                let sum1 = (over1 + (low[1] - next).max(zero) - bend).max(zero);
+                (over0.min(wide0) * sum0).over(wide0) + (over1.min(wide1) * sum1).over(wide1)
+            },
+        )
     }
 
     /// What tells of it. O(1).
@@ -204,7 +208,7 @@ impl<N: Number> Step<N> {
     pub fn packed(&self) -> Packed<N> {
         let one = self.next.all(1);
         let border = self.next - self.next.all(ONE);
-        let [a, m, b] = map([self.a, self.m, self.b], |v| v - border);
+        let [a, m, b] = [self.a - border, self.m - border, self.b - border];
         // 1/1.024 or two, but where the figure's side holds the middle.
         let rest = self.m.up::<2>() + self.sag - self.mean;
         let rest = rest.max(one.all(-128)).min(one.all(127));
@@ -214,14 +218,51 @@ impl<N: Number> Step<N> {
         }
     }
 
+    /// An empty step at `at` that adds zero to every pixel. O(1).
+    #[inline(always)]
+    pub(super) fn empty(at: N) -> Self {
+        let (zero, one) = (at.all(0), at.all(1));
+        Self::from_ends(
+            [zero, zero],
+            [at, at, at],
+            zero,
+            one,
+            #[inline(always)]
+            |_, _, _, _| zero,
+        )
+    }
+
+    /// Combines two steps (such as low and high four-lane halves) field by field. O(1).
+    #[inline(always)]
+    pub fn join<M: Copy>(lo: Step<M>, hi: Step<M>, mut f: impl FnMut(M, M) -> N) -> Step<N> {
+        Step {
+            from: f(lo.from, hi.from),
+            to: f(lo.to, hi.to),
+            a: f(lo.a, hi.a),
+            m: f(lo.m, hi.m),
+            b: f(lo.b, hi.b),
+            sag: f(lo.sag, hi.sag),
+            first: f(lo.first, hi.first),
+            over: f(lo.over, hi.over),
+            next: f(lo.next, hi.next),
+            mean: f(lo.mean, hi.mean),
+            past: f(lo.past, hi.past),
+            sign: f(lo.sign, hi.sign),
+        }
+    }
+
     /// Its two ends and the point in the middle, each along the line and across
     /// it, from the corner of its first pixel. O(1).
     #[inline(always)]
     pub fn points(&self) -> [[N; 2]; 3] {
         let border = self.next - self.next.all(ONE);
         let along = [self.from, (self.from + self.to).down::<1>(), self.to];
-        let across = [self.a, self.m, self.b].map(|v| v - border);
-        std::array::from_fn(|i| [along[i], across[i]])
+        let across = [self.a - border, self.m - border, self.b - border];
+        [
+            [along[0], across[0]],
+            [along[1], across[1]],
+            [along[2], across[2]],
+        ]
     }
 
     /// What a steep piece changes in its row: in the first pixel and the two after
@@ -234,7 +275,8 @@ impl<N: Number> Step<N> {
         // The share of the row right of it in its first pixel, and in the next.
         let begun = light((self.next.up::<2>() - self.mean + self.past).max(long.all(0)));
         let after = light(self.past);
-        [begun, long - after - begun, after].map(|v| v * self.sign)
+        let sign = self.sign;
+        [begun * sign, (long - after - begun) * sign, after * sign]
     }
 
     /// What a flat piece changes in its column and the one after it, all rows
@@ -251,7 +293,11 @@ impl<N: Number> Step<N> {
     /// The part of that from its second row on. O(1).
     #[inline(always)]
     pub fn flat_second(&self) -> [N; 2] {
-        let ends = [self.a, self.b].map(|v| (v - self.next).max(v.all(0)));
+        let zero = self.a.all(0);
+        let ends = [
+            (self.a - self.next).max(zero),
+            (self.b - self.next).max(zero),
+        ];
         self.right_of(ends, self.past)
     }
 
@@ -261,7 +307,11 @@ impl<N: Number> Step<N> {
     #[inline(always)]
     pub fn flat_third(&self) -> [N; 2] {
         let next = self.next + self.next.all(ONE);
-        [next - self.a.max(next), self.b.max(next) - next].map(|v| v * self.sign)
+        let sign = self.sign;
+        [
+            (next - self.a.max(next)) * sign,
+            (self.b.max(next) - next) * sign,
+        ]
     }
 
     /// What a flat piece changes in each of the rows that it may pass in its column:
@@ -281,6 +331,7 @@ impl<N: Number> Step<N> {
         let whole = a.all(ONE);
         let ends = ((whole - self.to) * b - (whole - self.from) * a).up::<2>();
         let area = (ends + (self.to - self.from) * mean + a.all(1 << 11)).down::<12>();
-        [area, b - a - area].map(|v| v * self.sign)
+        let sign = self.sign;
+        [area * sign, (b - a - area) * sign]
     }
 }

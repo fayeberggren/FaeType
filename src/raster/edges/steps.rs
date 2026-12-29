@@ -4,10 +4,10 @@
 
 use super::ONE;
 use super::bands::{Bands, LANES};
-use super::lanes::{self, Ints, Lanes};
+use super::lanes::{self, Floats, Ints, Lanes, VertFloats};
 use super::mixed::{Kept, Line, Marks};
 use super::pieces::{Piece, Place, Placed};
-use super::step::{Number, Packed, Step, step};
+use super::step::{Number, Packed, Step};
 
 /// What is drawn: the pixels of a view, and the changes in them.
 pub struct Page<'a> {
@@ -24,74 +24,43 @@ pub struct Page<'a> {
 /// The changes past the last pixel that a step may name.
 pub const PAST: usize = 4;
 
-/// Lane permutations for merging into a register-held batch.
-pub(super) const SHIFT_RIGHT: [[i32; 8]; 8] = [
-    [0, 1, 2, 3, 4, 5, 6, 7],
-    [0, 0, 1, 2, 3, 4, 5, 6],
-    [0, 0, 0, 1, 2, 3, 4, 5],
-    [0, 0, 0, 0, 1, 2, 3, 4],
-    [0, 0, 0, 0, 0, 1, 2, 3],
-    [0, 0, 0, 0, 0, 0, 1, 2],
-    [0, 0, 0, 0, 0, 0, 0, 1],
-    [0, 0, 0, 0, 0, 0, 0, 0],
-];
-pub(super) const SHIFT_LEFT: [[i32; 8]; 8] = [
-    [0, 1, 2, 3, 4, 5, 6, 7],
-    [1, 2, 3, 4, 5, 6, 7, 7],
-    [2, 3, 4, 5, 6, 7, 7, 7],
-    [3, 4, 5, 6, 7, 7, 7, 7],
-    [4, 5, 6, 7, 7, 7, 7, 7],
-    [5, 6, 7, 7, 7, 7, 7, 7],
-    [6, 7, 7, 7, 7, 7, 7, 7],
-    [7, 7, 7, 7, 7, 7, 7, 7],
-];
-
-/// Steps that wait for a batch of eight, held in SIMD registers.
-struct Waiting<L: Lanes> {
+/// Steps that wait for a batch of eight, staged on the stack so no SIMD
+/// registers stay pinned across outer loops.
+struct Waiting {
     /// The numbers of the pieces of those before the first `old`.
-    p: [L::I; 8],
+    p: [[i32; 8]; 8],
     old: usize,
-    /// For each waiting lane: its row or column, the number of its part, and
-    /// (for lanes `old..count`) the lane of its piece in the current eight.
-    lines: L::I,
-    parts: L::I,
-    lanes: L::I,
+    /// For each its row or column, the number of its part, and, from the `old`th
+    /// on, the lane of its piece in the eight that are being added. Eight are
+    /// written at a time.
+    lines: [i32; 16],
+    parts: [i32; 16],
+    lanes: [i32; 16],
     count: usize,
 }
 
-impl<L: Lanes> Waiting<L> {
+impl Waiting {
     #[inline(always)]
-    fn none(l: L) -> Self {
-        let zero = l.wholes(0);
+    fn none() -> Self {
         Waiting {
-            p: [zero; 8],
+            p: [[0; 8]; 8],
             old: 0,
-            lines: zero,
-            parts: zero,
-            lanes: zero,
+            lines: [0; 16],
+            parts: [0; 16],
+            lanes: [0; 16],
             count: 0,
         }
     }
 
-    /// The numbers of the pieces of the eight, `new` being the eight that are
-    /// added, selected by `lanes` for lanes from `old` on. O(1).
+    /// The numbers of the pieces of the first eight, `new` being the eight that are
+    /// added. O(1).
     #[inline(always)]
-    fn first(&self, l: L, new: &[L::I; 8], lanes: L::I) -> [L::I; 8] {
+    fn first<L: Lanes>(&self, l: L, new: &[L::I; 8], perm: L::Perm) -> [L::I; 8] {
         if self.old == 0 {
-            return lanes::make(|k| new[k].pick(lanes));
+            return lanes::make(|k| l.pick_i(new[k], perm));
         }
         let added = l.load_wholes(&LANES).above(l.wholes(self.old as i32 - 1));
-        lanes::make(|k| self.p[k].or(new[k].pick(lanes), added))
-    }
-
-    /// The part numbers of the eight, `new_part` being those of the current eight. O(1).
-    #[inline(always)]
-    fn parts(&self, l: L, new_part: L::I, lanes: L::I) -> L::I {
-        if self.old == 0 {
-            return new_part.pick(lanes);
-        }
-        let added = l.load_wholes(&LANES).above(l.wholes(self.old as i32 - 1));
-        self.parts.or(new_part.pick(lanes), added)
+        lanes::make(|k| l.load_wholes(&self.p[k]).or(l.pick_i(new[k], perm), added))
     }
 }
 
@@ -130,16 +99,19 @@ pub fn draw<L: Lanes, const MARK: bool>(
     let width = right - left;
     let wide = Wide::<L, MARK> {
         l,
-        bounds: page.bounds.map(|v| l.wholes(v * ONE)),
-        view: page.view.map(|v| l.wholes(v)),
+        bounds: lanes::make(|i| l.wholes(page.bounds[i] * ONE)),
+        view: lanes::make(|i| l.wholes(page.view[i])),
         width: l.wholes(width),
         corner: l.wholes(top.wrapping_mul(width).wrapping_add(left)),
         part: page.view != page.bounds,
-        aside: [0, 2].iter().any(|&i| page.view[i] != page.bounds[i]),
-        marked: [0, 1, 2, 3].map(|i| l.wholes(marks.view[i] - i32::from(i > 1))),
-        marks: marks.rows().map(|v| l.wholes(v)),
+        aside: page.view[0] != page.bounds[0] || page.view[2] != page.bounds[2],
+        marked: lanes::make(|i| l.wholes(marks.view[i] - i32::from(i > 1))),
+        marks: {
+            let r = marks.rows();
+            [l.wholes(r[0]), l.wholes(r[1])]
+        },
     };
-    let (mut steep, mut flat) = (Waiting::none(l), Waiting::none(l));
+    let (mut steep, mut flat) = (Waiting::none(), Waiting::none());
     while let Some(placed) = bands.eight(l, place) {
         let mut kinds = placed.kinds();
         if !MARK {
@@ -148,15 +120,26 @@ pub fn draw<L: Lanes, const MARK: bool>(
         wide.add::<false>(&placed, kinds.steep, &mut steep, page, marks);
         wide.add::<true>(&placed, kinds.flat, &mut flat, page, marks);
         if kinds.upright | kinds.level != 0 {
-            let [from, to, across, .., c1, _, _] = placed.p.map(|v| v.array());
+            let from = placed.p[0].array();
+            let to = placed.p[1].array();
+            let across = placed.p[2].array();
+            let c1 = placed.p[5].array();
             let part = placed.part.array();
-            let line = |i: usize| ([from[i], to[i], across[i]], c1[i] & 1 != 0);
             for i in bits(kinds.upright.into()) {
                 let part = if MARK { part[i] } else { 0 };
-                upright(line(i), page, marks, part);
+                upright(
+                    ([from[i], to[i], across[i]], c1[i] & 1 != 0),
+                    page,
+                    marks,
+                    part,
+                );
             }
             for i in bits(kinds.level.into()) {
-                mark_level(line(i), marks, part[i]);
+                mark_level(
+                    ([from[i], to[i], across[i]], c1[i] & 1 != 0),
+                    marks,
+                    part[i],
+                );
             }
         }
     }
@@ -200,7 +183,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         &self,
         placed: &Placed<L>,
         some: u8,
-        wait: &mut Waiting<L>,
+        wait: &mut Waiting,
         page: &mut Page,
         marks: &mut Marks,
     ) {
@@ -235,7 +218,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             for i in bits(some.into()) {
                 let (mut first, mut n) = (firsts[i], counts[i]);
                 if n >= 8 {
-                    let p = p.map(|v| v.pick(l.wholes(i as i32)));
+                    let p = lanes::make(|k| l.wholes(p[k].array()[i]));
                     self.long::<FLAT>(&p, [first, n], page, marks, parts[i]);
                     first += n & !7;
                     n &= 7;
@@ -248,10 +231,10 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             }
         }
         if wait.count > wait.old {
-            wait.p = wait.first(l, p, wait.lanes);
-            if MARK {
-                wait.parts = wait.parts(l, placed.part, wait.lanes);
-            }
+            let lanes = l.load_wholes(wait.lanes.first_chunk().expect("16 lanes"));
+            let perm = l.perm(lanes);
+            let first = wait.first(l, p, perm);
+            wait.p = lanes::make(|k| first[k].array());
             wait.old = wait.count;
         }
     }
@@ -264,43 +247,37 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         placed: &Placed<L>,
         [lines, lanes]: [L::I; 2],
         count: usize,
-        wait: &mut Waiting<L>,
+        wait: &mut Waiting,
         page: &mut Page,
         marks: &mut Marks,
     ) {
         let l = self.l;
         let at = wait.count;
-        let total = at + count;
-        let (merged_lines, merged_lanes) = if at == 0 {
-            (lines, lanes)
-        } else {
-            let shift = l.load_wholes(&SHIFT_RIGHT[at]);
-            let mask = l.lanes((0xffu16 << at) as u8);
-            (
-                wait.lines.or(lines.pick(shift), mask),
-                wait.lanes.or(lanes.pick(shift), mask),
-            )
-        };
-        if total < 8 {
-            wait.lines = merged_lines;
-            wait.lanes = merged_lanes;
-            wait.count = total;
-            return;
+        wait.lines[at..at + 8].copy_from_slice(&lines.array());
+        wait.lanes[at..at + 8].copy_from_slice(&lanes.array());
+        if MARK {
+            let perm = l.perm(lanes);
+            wait.parts[at..at + 8].copy_from_slice(&l.pick_i(placed.part, perm).array());
         }
-        let p = wait.first(l, &placed.p, merged_lanes);
-        let parts = if MARK {
-            wait.parts(l, placed.part, merged_lanes)
-        } else {
-            l.wholes(0)
-        };
-        self.batch::<FLAT>(&p, merged_lines, page, marks, parts);
-        let rem = total - 8;
-        if rem > 0 {
-            let shift = l.load_wholes(&SHIFT_LEFT[8 - at]);
-            wait.lines = lines.pick(shift);
-            wait.lanes = lanes.pick(shift);
+        wait.count += count;
+        if wait.count >= 8 {
+            let merged_lanes = l.load_wholes(wait.lanes.first_chunk().expect("16 lanes"));
+            let perm = l.perm(merged_lanes);
+            let p = wait.first(l, &placed.p, perm);
+            let merged_lines = l.load_wholes(wait.lines.first_chunk().expect("16 lanes"));
+            let parts = if MARK {
+                *wait.parts.first_chunk().expect("16 parts")
+            } else {
+                [0; 8]
+            };
+            self.batch::<FLAT>(&p, merged_lines, page, marks, &parts, 255);
+            wait.lines.copy_within(8.., 0);
+            wait.lanes.copy_within(8.., 0);
+            if MARK {
+                wait.parts.copy_within(8.., 0);
+            }
+            (wait.count, wait.old) = (wait.count - 8, 0);
         }
-        (wait.count, wait.old) = (rem, 0);
     }
 
     /// Of eight times eight columns from `first` on, those in which a flat piece
@@ -309,37 +286,44 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
     fn inside(&self, p: &[L::I; 8], first: i32) -> u32 {
         let l = self.l;
         let from = l.wholes(first) + l.load_wholes(&[0, 8, 16, 24, 32, 40, 48, 56]);
-        let [a, b] = lanes::map(
-            [from, from + l.wholes(8)],
-            #[inline(always)]
-            |line| {
-                let k = line - p[0].down::<10>() - l.wholes(1);
-                let bend = (p[7] * k).down::<3>() + p[6] * l.wholes(3);
-                let slope = bend * k + p[5].without(l.wholes(1));
-                let v = p[4] + (slope * k + l.wholes(1 << 13)).down::<14>();
-                let border = line.up::<10>();
-                let v = p[3].or(v, p[1].above(border));
-                p[2].or(v, border.above(p[0]))
-            },
-        );
+        let one = l.wholes(1);
+        let three = l.wholes(3);
+        let half = l.wholes(1 << 13);
+        let p0_down = p[0].down::<10>();
+        let c1 = p[5].without(one);
+        let c2 = p[6] * three;
+        let ka = from - p0_down - one;
+        let va = p[4] + ((((p[7] * ka).down::<3>() + c2) * ka + c1) * ka + half).down::<14>();
+        let ba = from.up::<10>();
+        let a = p[2].or(p[3].or(va, p[1].above(ba)), ba.above(p[0]));
+        let to = from + l.wholes(8);
+        let kb = to - p0_down - one;
+        let vb = p[4] + ((((p[7] * kb).down::<3>() + c2) * kb + c1) * kb + half).down::<14>();
+        let bb = to.up::<10>();
+        let b = p[2].or(p[3].or(vb, p[1].above(bb)), bb.above(p[0]));
         // No steeper than a diagonal, it leaves the heights of both by half of what
         // it then still has to go, and a little for the numbers' rounding.
         let (low, high) = (a.min(b), a.max(b));
         let more = l.wholes(4 * ONE + ONE / 16) - (high - low).down::<1>();
-        let [_, top, _, bottom] = self.view.map(|v| v.up::<10>());
+        let (top, bottom) = (self.view[1].up::<10>(), self.view[3].up::<10>());
         ((high + more).above(top) & (bottom + more).above(low)).signs()
     }
 
     /// Draws what still waits. O(1).
     #[inline(always)]
-    fn rest<const FLAT: bool>(&self, wait: &mut Waiting<L>, page: &mut Page, marks: &mut Marks) {
+    fn rest<const FLAT: bool>(&self, wait: &mut Waiting, page: &mut Page, marks: &mut Marks) {
         let l = self.l;
         if wait.count > 0 {
             // A piece of zeros changes nothing in line 0.
             let some = l.wholes(wait.count as i32).above(l.load_wholes(&LANES));
-            let lines = wait.lines & some;
-            let parts = if MARK { wait.parts & some } else { l.wholes(0) };
-            self.batch::<FLAT>(&wait.p.map(|v| v & some), lines, page, marks, parts);
+            let lines = l.load_wholes(wait.lines.first_chunk().expect("16 lanes")) & some;
+            let parts = if MARK {
+                (l.load_wholes(wait.parts.first_chunk().expect("16 parts")) & some).array()
+            } else {
+                [0; 8]
+            };
+            let p = lanes::make(|k| l.load_wholes(&wait.p[k]) & some);
+            self.batch::<FLAT>(&p, lines, page, marks, &parts, 255 >> (8 - wait.count));
         }
     }
 
@@ -362,7 +346,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         if some == 0 {
             return;
         }
-        let piece = p.map(|v| v.array()[0]);
+        let piece = lanes::make(|k| p[k].array()[0]);
         let linear = piece[6] == 0 && piece[7] == 0;
         let side = usize::from(FLAT);
         let clamp = [self.bounds[side], self.bounds[2 + side]];
@@ -375,10 +359,10 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         }
     }
 
-    /// Evaluates [`step`] for eight consecutive lines of one piece: shares
+    /// Evaluates `step` for eight consecutive lines of one piece: shares
     /// `b[0..7] == a[1..8]`, skips quadratic/cubic terms for straight pieces,
     /// and skips division when none of the eight lines crosses a pixel border.
-    /// Bit-identical to [`step`]. O(1).
+    /// Bit-identical to `step`. O(1).
     #[inline(always)]
     fn step_long(
         &self,
@@ -403,7 +387,6 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             let border = line.up::<10>();
             (p[0].max(border) - border, p[1].min(border + whole) - border)
         };
-        let shift = l.load_wholes(&[1, 2, 3, 4, 5, 6, 7, 7]);
         let k8 = (line0 + 8).wrapping_sub(k0);
         let c1_s = piece[5] & !1;
         let last_border = (line0 + 8) << 10;
@@ -421,7 +404,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
                 piece[3]
             };
             a_raw = a_clamped;
-            b_raw = a_clamped.pick(shift).or(l.wholes(b7), l.lanes(1 << 7));
+            b_raw = l.same(a_clamped).then(l.same(l.wholes(b7))).bits();
             sag = zero;
         } else {
             let sixth = p[6];
@@ -441,7 +424,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
                 piece[3]
             };
             a_raw = a_clamped;
-            b_raw = a_clamped.pick(shift).or(l.wholes(b7), l.lanes(1 << 7));
+            b_raw = l.same(a_clamped).then(l.same(l.wholes(b7))).bits();
             let bend = sixth + (steep + p[7].down::<11>() * (from + to)).down::<3>();
             sag = if interior {
                 bend.down::<14>()
@@ -450,33 +433,14 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
                 ((bend.down::<12>() * long).down::<10>() * long).down::<12>()
             };
         }
-        let [a, b] = lanes::map([a_raw, b_raw], |v| v.max(least).min(most));
+        let a = a_raw.max(least).min(most);
+        let b = b_raw.max(least).min(most);
         let mean = a + b - sag;
         let m = (mean + mean - sag + l.wholes(2))
             .down::<2>()
             .max(least)
             .min(most);
-        Step::from_ends(
-            [from, to],
-            [a, m, b],
-            sag,
-            one - (lower + lower),
-            |low, high, next, bend| {
-                if (high[0].max(high[1]) - next).above(zero).signs() == 0 {
-                    return zero;
-                }
-                let past: [L::I; 2] = lanes::make(
-                    #[inline(always)]
-                    |i| {
-                        let over = (high[i] - next).max(zero);
-                        let wide = (high[i] - low[i]).max(one);
-                        let sum = (over + (low[i] - next).max(zero) - bend).max(zero);
-                        (over.min(wide) * sum).over(wide)
-                    },
-                );
-                past[0] + past[1]
-            },
-        )
+        l.eval_from_ends([from, to], [a, m, b], sag, one - (lower + lower))
     }
 
     /// Draws eight waiting steps, each of its own piece.
@@ -487,12 +451,14 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         line: L::I,
         page: &mut Page,
         marks: &mut Marks,
-        parts: L::I,
+        parts: &[i32; 8],
+        some: u8,
     ) {
         let side = usize::from(FLAT);
-        let s = step(p, line, [self.bounds[side], self.bounds[2 + side]]);
-        let parts = if MARK { parts.array() } else { [0; 8] };
-        self.emit::<FLAT, false>(p, line, s, page, marks, &parts);
+        let s = self
+            .l
+            .eval_step(p, line, [self.bounds[side], self.bounds[2 + side]], some);
+        self.emit::<FLAT, false>(p, line, s, page, marks, parts);
     }
 
     /// Emits eight evaluated steps into `page` and (when `MARK`) `marks`.
@@ -527,7 +493,11 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
                 self.touch::<FLAT>(&s, at, marked, marks, parts, p[5]);
             }
             if straddles {
-                page.change(at.map(|v| v.array()), changes.map(|v| v.array()), 255);
+                page.change(
+                    [at[0].array(), at[1].array()],
+                    [changes[0].array(), changes[1].array(), changes[2].array()],
+                    255,
+                );
             } else if s.over.above(zero).signs() == 0 {
                 l.change_some(page.image, places, [changes[0], changes[1]], 255);
             } else {
@@ -535,18 +505,9 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             }
             return;
         }
-        let change = |page: &mut Page, row: L::I, places: L::I, two: [L::I; 2], some: u32| {
-            if straddles {
-                let [a, b] = two.map(|v| v.array());
-                page.change([row, column].map(|v| v.array()), [a, b, [0; 8]], some);
-            } else {
-                // In a row above the view or below it that is past the last pixel.
-                l.change_some(page.image, places, two, some);
-            }
-        };
         let mut two = s.flat();
         let passes = s.over.above(zero).signs();
-        if CONTIGUOUS && !straddles && row.equal(row.pick(zero)).signs() == 255 {
+        if CONTIGUOUS && !straddles && row.equal(l.wholes(row.array()[0])).signs() == 255 {
             let base = places.array()[0] as u32 as usize;
             let w = (page.view[2] - page.view[0]) as usize;
             if base + 9 <= page.image.len() {
@@ -558,7 +519,7 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
                     if third != 0 {
                         let [a, b] = s.flat_third();
                         second = [second[0] - a, second[1] - b];
-                        let at = [next + one, column].map(|v| v.array());
+                        let at = [(next + one).array(), column.array()];
                         page.change(at, [a.array(), b.array(), [0; 8]], third);
                     }
                     if base + w + 9 <= page.image.len() {
@@ -582,12 +543,28 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
             if third != 0 {
                 let [a, b] = s.flat_third();
                 second = [second[0] - a, second[1] - b];
-                let at = [next + one, column].map(|v| v.array());
+                let at = [(next + one).array(), column.array()];
                 page.change(at, [a.array(), b.array(), [0; 8]], third);
             }
-            change(page, next, places + self.width, second, passes);
+            if straddles {
+                page.change(
+                    [next.array(), column.array()],
+                    [second[0].array(), second[1].array(), [0; 8]],
+                    passes,
+                );
+            } else {
+                l.change_some(page.image, places + self.width, second, passes);
+            }
         }
-        change(page, row, places, two, 255);
+        if straddles {
+            page.change(
+                [row.array(), column.array()],
+                [two[0].array(), two[1].array(), [0; 8]],
+                255,
+            );
+        } else {
+            l.change_some(page.image, places, two, 255);
+        }
         if marked != 0 {
             self.touch::<FLAT>(&s, at, marked, marks, parts, p[5]);
         }
@@ -637,14 +614,16 @@ impl<L: Lanes, const MARK: bool> Wide<L, MARK> {
         let mut places = at[0] * self.marks[0] + at[1] - self.marks[1];
         // However little of it lies in a pixel: settling needs to know where it
         // passes a pixel's side.
-        let [second, third] = [0, ONE].map(|over| s.over.above(l.wholes(over)).signs());
+        let second = s.over.above(l.wholes(0)).signs();
+        let third = s.over.above(l.wholes(ONE)).signs();
         let Packed { across, along } = s.packed();
+        let pa = places.array();
         let mut kept = Kept {
             steps: Packed {
                 across: across.array(),
                 along: along.array(),
             },
-            places: places.array().map(|place| place as u16),
+            places: lanes::make(|i| pa[i] as u16),
             touched: [0; 3],
             turned: (c1 & one).above(l.wholes(0)).signs() as u8,
             flat: FLAT,
@@ -733,7 +712,7 @@ fn mark_level(([from, to, y], turned): ([i32; 3], bool), marks: &mut Marks, part
     marks.line(line, part);
 }
 
-/// An upright line: bit for bit what [`Wide::step`] would make of it. O(r)
+/// An upright line: bit for bit what `step` would make of it. O(r)
 /// for r rows.
 #[inline(always)]
 fn upright(
