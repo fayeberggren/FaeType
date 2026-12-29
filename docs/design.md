@@ -94,7 +94,7 @@ Each part is built, in the module named here.
 | Math table | `tables::math` | `MathTable` through `FaceInstance::math(size)`: constants, glyph information, kerning, constructions, `stretch` |
 | Discovery | `discovery` | `FontCollection`: directories, the Fontconfig subset, face records, the cache, rescan, matching, fallback, inotify watching |
 | Rasterisation, CPU | `flatten`, `raster`, `overlap` | Flattening, what fills a glyph or path (`raster::Figure`), from the union of overlapping contours (`overlap`), and the [cells](#cells) that draw it (`raster::cells`) |
-| Rasterisation, GPU | `raster::gpu`, `shader` | The batch format (`RasterBatch`), and the accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the cells bit for bit in the SPIR-V interpreter of the tests. The present kernels have not run on a device |
+| Rasterisation, GPU | `raster::gpu`, `shader` | The batch format (`RasterBatch`), and the accumulation and resolve kernels as SPIR-V 1.5, the binary form of Vulkan shaders, with their bindings, push constants, and dispatches per sequence. They match the cells bit for bit in the SPIR-V interpreter of the tests and on an AMD Radeon RX 9070 XT (RADV GFX1201, Mesa 26.3.3) |
 | Sparse strips | `strips` | Binning, strips, gap windings, and spans |
 | SIMD kernels | `simd` | The levels that the cells and the paint pipeline are compiled for, AVX2, SSE4.2, and NEON, and four small helpers chosen at compile time ([SIMD kernels](#simd-kernels)). Each matches its scalar form bit for bit, NEON on an Arm Cortex-A76 core of an RK3588S chip |
 | Atlas | `atlas` | `GlyphCache`: keys, packing, eviction, glyphs drawn in their face's order of preference (`glyph`, `outline`), lines drawn again from the slots they have (`mark`, `lease`, `renew`), and images kept beside the pages within a budget (`find_image`, `insert_image`) |
@@ -4258,7 +4258,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   cell of a random line is the reference's too. Drawn four times as large,
   random polygons average what the reference gives at that size. Every printable
   ASCII glyph of the bundled faces, at 300 to 600 px, comes out of its strips as
-  out of its cells. They have not run on AArch64.
+  out of its cells, on x86-64 and on an Arm Cortex-A76 core of an RK3588S chip.
 - **Validation:** fonts with out-of-range counts, coordinates, deltas, stem
   hints, and blue values load with the clamping rules applied.
 - **Rasterisation reference:** an `f64` computation of the exact filled area
@@ -4305,7 +4305,7 @@ bounds of a glyph's bitmap or picture, and FæType its outline's.
   ([Testing](testing.md#run-the-gpu-kernels-on-a-device)) record the same plans
   on a real GPU's compute-only queue, each batch only after the interpreter has
   run it to its end without an out-of-bounds access, and compare the same cells
-  and coverage bit for bit. The present kernels have not run on a device.
+  and coverage bit for bit, matching on an AMD Radeon RX 9070 XT (RADV GFX1201, Mesa 26.3.3).
 
 ### Stroker
 
