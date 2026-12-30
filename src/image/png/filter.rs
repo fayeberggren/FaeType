@@ -7,6 +7,8 @@
 
 use super::super::lanes::Lanes;
 use super::Error;
+#[cfg(target_arch = "x86_64")]
+use crate::simd::{Kernel, Level};
 
 /// The bytes of a raw pixel, or of one of RGBA8.
 pub type Pixel = [u8; 4];
@@ -53,6 +55,16 @@ pub fn undo(
         let filter = |i: usize| filtered[i * layout.row];
         let dear = |most: usize| (0..most).filter(|&i| filter(i) >= AVERAGE).count();
         // Rows that go together cost as if all of them were dear.
+        #[cfg(target_arch = "x86_64")]
+        if filter(0) >= AVERAGE
+            && rows - done >= 8
+            && dear(8) >= 5
+            && Kernel::chosen().level() == Level::Avx2
+        {
+            // SAFETY: `Kernel::chosen()` only reports `Level::Avx2` on AVX2 CPUs.
+            done += unsafe { together_8_avx2(filtered, layout, above, out)? };
+            continue;
+        }
         done += match filter(0) {
             0..AVERAGE => alone(filtered, layout, above, out),
             _ if rows - done >= 4 && dear(4) >= 3 => together::<4>(filtered, layout, above, out)?,
@@ -79,14 +91,44 @@ fn alone(filtered: &[u8], layout: Layout, above: &[Pixel], out: &mut [Pixel]) ->
     match filtered[0] {
         0 => {}
         1 => add_left(out),
-        _ => {
-            let bytes = out.as_flattened_mut().iter_mut();
-            for (byte, above) in bytes.zip(above.as_flattened()) {
-                *byte = byte.wrapping_add(*above);
-            }
-        }
+        _ => add_above(out.as_flattened_mut(), above.as_flattened()),
     }
     1
+}
+
+/// Adds `above` byte-for-byte to `dst` (wrapping), using AVX2 when available.
+/// O(dst.len()).
+fn add_above(dst: &mut [u8], above: &[u8]) {
+    let n = dst.len().min(above.len());
+    #[cfg(target_arch = "x86_64")]
+    if Kernel::chosen().level() == Level::Avx2 {
+        // SAFETY: `Kernel::chosen()` only reports `Level::Avx2` on AVX2 CPUs.
+        return unsafe { add_above_avx2(&mut dst[..n], &above[..n]) };
+    }
+    for (byte, &up) in dst[..n].iter_mut().zip(&above[..n]) {
+        *byte = byte.wrapping_add(up);
+    }
+}
+
+/// AVX2 32-byte-per-iteration wrapping byte addition. O(dst.len()).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn add_above_avx2(dst: &mut [u8], above: &[u8]) {
+    use std::arch::x86_64::*;
+
+    let (dc, dr) = dst.as_chunks_mut::<32>();
+    let (ac, ar) = above.as_chunks::<32>();
+    for (d, a) in dc.iter_mut().zip(ac) {
+        // SAFETY: `d` and `a` are 32 valid bytes.
+        unsafe {
+            let dv = _mm256_loadu_si256(d.as_ptr().cast());
+            let av = _mm256_loadu_si256(a.as_ptr().cast());
+            _mm256_storeu_si256(d.as_mut_ptr().cast(), _mm256_add_epi8(dv, av));
+        }
+    }
+    for (byte, &up) in dr.iter_mut().zip(ar) {
+        *byte = byte.wrapping_add(up);
+    }
 }
 
 /// Copies pixels that start `STEP` bytes after each other. O(pixels).
@@ -195,6 +237,210 @@ fn together<const ROWS: usize>(
         edge(turn, &mut front, out);
     }
     Ok(ROWS)
+}
+
+/// Undoes any filters in the first 8 rows of `filtered` simultaneously using
+/// an AVX2 256-bit diagonal wavefront (`vpblendvb` Paeth + Average). O(pixels).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn together_8_avx2(
+    filtered: &[u8],
+    layout: Layout,
+    above: &[Pixel],
+    out: &mut [Pixel],
+) -> Result<usize, Error> {
+    use std::arch::x86_64::*;
+
+    let Layout {
+        row,
+        first,
+        step,
+        width,
+        stride,
+    } = layout;
+    let mut filters = [0u8; 8];
+    let mut all_paeth = true;
+    for (i, filter) in filters.iter_mut().enumerate() {
+        *filter = filtered[i * row];
+        if *filter > PAETH {
+            return Err(Error::Corrupt("invalid filter type"));
+        }
+        all_paeth &= *filter == PAETH;
+    }
+
+    let mask_of = |a: u8, b: u8| -> __m256i {
+        let mut m = [0u32; 8];
+        for i in 0..8 {
+            if filters[i] == a || filters[i] == b {
+                m[i] = !0;
+            }
+        }
+        // SAFETY: `m` is 32 readable bytes.
+        unsafe { _mm256_loadu_si256(m.as_ptr().cast()) }
+    };
+    let lefts = mask_of(1, PAETH);
+    let aboves = mask_of(2, PAETH);
+    let corners = mask_of(PAETH, PAETH);
+    let means = mask_of(AVERAGE, AVERAGE);
+    let ones = _mm256_set1_epi8(1);
+
+    macro_rules! push_word {
+        ($v:expr, $first:expr) => {{
+            let f_lo = _mm_slli_si128::<12>(_mm_cvtsi32_si128(($first).cast_signed()));
+            let prev =
+                _mm256_inserti128_si256::<0>(_mm256_permute2x128_si256::<0x08>($v, $v), f_lo);
+            _mm256_alignr_epi8::<12>($v, prev)
+        }};
+    }
+
+    macro_rules! paeth_8 {
+        ($l:expr, $u:expr, $c:expr) => {{
+            let low = _mm256_min_epu8($l, $u);
+            let high = _mm256_max_epu8($l, $u);
+            let to_high = _mm256_subs_epu8($c, low);
+            let to_low = _mm256_subs_epu8(high, $c);
+            let near = _mm256_min_epu8(to_high, to_low);
+            let far = _mm256_max_epu8(to_high, to_low);
+            let m1 = _mm256_cmpeq_epi8(near, to_high);
+            let nearer = _mm256_blendv_epi8(low, high, m1);
+            let m2 = _mm256_cmpeq_epi8(_mm256_min_epu8(_mm256_subs_epu8(far, near), near), near);
+            _mm256_blendv_epi8($c, nearer, m2)
+        }};
+    }
+
+    let mut left = _mm256_setzero_si256();
+    let mut up = _mm256_setzero_si256();
+
+    macro_rules! step_8 {
+        ($top:expr, $fv:expr) => {{
+            let corner = up;
+            up = push_word!(left, $top);
+            let pred = if all_paeth {
+                paeth_8!(left, up, corner)
+            } else {
+                let p = paeth_8!(
+                    _mm256_and_si256(left, lefts),
+                    _mm256_and_si256(up, aboves),
+                    _mm256_and_si256(corner, corners)
+                );
+                let odd = _mm256_and_si256(_mm256_xor_si256(left, up), ones);
+                let avg = _mm256_sub_epi8(_mm256_avg_epu8(left, up), odd);
+                _mm256_or_si256(p, _mm256_and_si256(avg, means))
+            };
+            left = _mm256_add_epi8($fv, pred);
+        }};
+    }
+
+    // Preamble turns 0..7.
+    for turn in 0..7.min(width) {
+        let mut f = [0u32; 8];
+        for i in 0..=turn {
+            let x = turn - i;
+            f[i] = word(&filtered[i * row + first + x * step..]);
+        }
+        let top = above.get(turn).copied().map_or(0, u32::from_le_bytes);
+        // SAFETY: `f` is 32 readable bytes.
+        let fv = unsafe { _mm256_loadu_si256(f.as_ptr().cast()) };
+        step_8!(top, fv);
+        let mut done = [0u32; 8];
+        // SAFETY: `done` is 32 writable bytes.
+        unsafe { _mm256_storeu_si256(done.as_mut_ptr().cast(), left) };
+        for i in 0..=turn {
+            out[i * stride + (turn - i)] = done[i].to_le_bytes();
+        }
+    }
+
+    // Steady-state interior turns 7..width where all 8 rows are active.
+    if width >= 8 {
+        let len = width - 7;
+        // SAFETY: `filtered` has `PAST` bytes past the last row and each row
+        // has `width` pixels at `first + x * step`.
+        let fptrs: [*const u8; 8] = std::array::from_fn(|i| unsafe {
+            filtered.as_ptr().add(i * row + first + (7 - i) * step)
+        });
+        // SAFETY: `out` has room for 8 rows separated by `stride` pixels.
+        let optrs: [*mut u8; 8] = std::array::from_fn(|i| unsafe {
+            out.as_mut_ptr().add(i * stride + (7 - i)).cast::<u8>()
+        });
+        for x in 0..len {
+            let foff = x * step;
+            let ooff = x * 4;
+            // SAFETY: each load reads 4 bytes within `filtered` + `PAST`.
+            let fv = unsafe {
+                _mm256_setr_epi32(
+                    (fptrs[0].add(foff) as *const u32)
+                        .read_unaligned()
+                        .cast_signed(),
+                    (fptrs[1].add(foff) as *const u32)
+                        .read_unaligned()
+                        .cast_signed(),
+                    (fptrs[2].add(foff) as *const u32)
+                        .read_unaligned()
+                        .cast_signed(),
+                    (fptrs[3].add(foff) as *const u32)
+                        .read_unaligned()
+                        .cast_signed(),
+                    (fptrs[4].add(foff) as *const u32)
+                        .read_unaligned()
+                        .cast_signed(),
+                    (fptrs[5].add(foff) as *const u32)
+                        .read_unaligned()
+                        .cast_signed(),
+                    (fptrs[6].add(foff) as *const u32)
+                        .read_unaligned()
+                        .cast_signed(),
+                    (fptrs[7].add(foff) as *const u32)
+                        .read_unaligned()
+                        .cast_signed(),
+                )
+            };
+            let top = above.get(7 + x).copied().map_or(0, u32::from_le_bytes);
+            step_8!(top, fv);
+            let lo = _mm256_castsi256_si128(left);
+            let hi = _mm256_extracti128_si256::<1>(left);
+            // SAFETY: each store writes 4 bytes within its own non-overlapping row.
+            unsafe {
+                (optrs[0].add(ooff) as *mut u32)
+                    .write_unaligned(_mm_cvtsi128_si32(lo).cast_unsigned());
+                (optrs[1].add(ooff) as *mut u32)
+                    .write_unaligned(_mm_extract_epi32::<1>(lo).cast_unsigned());
+                (optrs[2].add(ooff) as *mut u32)
+                    .write_unaligned(_mm_extract_epi32::<2>(lo).cast_unsigned());
+                (optrs[3].add(ooff) as *mut u32)
+                    .write_unaligned(_mm_extract_epi32::<3>(lo).cast_unsigned());
+                (optrs[4].add(ooff) as *mut u32)
+                    .write_unaligned(_mm_cvtsi128_si32(hi).cast_unsigned());
+                (optrs[5].add(ooff) as *mut u32)
+                    .write_unaligned(_mm_extract_epi32::<1>(hi).cast_unsigned());
+                (optrs[6].add(ooff) as *mut u32)
+                    .write_unaligned(_mm_extract_epi32::<2>(hi).cast_unsigned());
+                (optrs[7].add(ooff) as *mut u32)
+                    .write_unaligned(_mm_extract_epi32::<3>(hi).cast_unsigned());
+            }
+        }
+    }
+
+    // Epilogue turns width..width+7.
+    for turn in width..width + 7 {
+        let mut f = [0u32; 8];
+        for i in 0..8 {
+            if let Some(x) = turn.checked_sub(i).filter(|&x| x < width) {
+                f[i] = word(&filtered[i * row + first + x * step..]);
+            }
+        }
+        // SAFETY: `f` is 32 readable bytes.
+        let fv = unsafe { _mm256_loadu_si256(f.as_ptr().cast()) };
+        step_8!(0u32, fv);
+        let mut done = [0u32; 8];
+        // SAFETY: `done` is 32 writable bytes.
+        unsafe { _mm256_storeu_si256(done.as_mut_ptr().cast(), left) };
+        for i in 0..8 {
+            if let Some(x) = turn.checked_sub(i).filter(|&x| x < width) {
+                out[i * stride + x] = done[i].to_le_bytes();
+            }
+        }
+    }
+    Ok(8)
 }
 
 /// The first four bytes. O(1).

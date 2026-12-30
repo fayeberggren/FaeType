@@ -897,9 +897,13 @@ impl<'a> Stream<'a> {
     /// those of `layout`. O(1) for its zeroed memory.
     fn new(chunks: &'a [u8], bytes: usize, layout: Layout) -> Stream<'a> {
         let rows = |rows| rows * layout.row;
-        let held = rows(if layout.step > 4 { 2 } else { 4 })
-            .clamp(LEAST_HELD, MOST_HELD)
-            .max(rows(2));
+        let held = if layout.step <= 4 && layout.width <= 2048 && rows(8) <= WAVE8_HELD {
+            rows(8).max(LEAST_HELD)
+        } else {
+            rows(if layout.step > 4 { 2 } else { 4 })
+                .clamp(LEAST_HELD, MOST_HELD)
+                .max(rows(2))
+        };
         Stream {
             inflate: Inflate::zlib(&[], 0).in_pieces(chunks, image_data),
             window: vec![0; bytes.min(compress::WINDOW + held) + SPARE + PAST],
@@ -912,8 +916,13 @@ impl<'a> Stream<'a> {
     /// The next rows of `row` bytes, 1 to `most`: how many, and their bytes
     /// with [`PAST`] more. O(as for [`Self::fill`]).
     fn rows(&mut self, row: usize, most: usize, work: &mut Work) -> Result<(usize, &[u8]), Error> {
-        // Filters are undone fastest in four rows at once.
-        if (self.end - self.at) / row < most.min(4) && self.left > 0 {
+        // Filters are undone fastest in 8 rows at once when the window holds them.
+        let batch = if self.window.len() >= compress::WINDOW + 8 * row + SPARE + PAST {
+            8
+        } else {
+            4
+        };
+        if (self.end - self.at) / row < most.min(batch) && self.left > 0 {
             self.fill(work)?;
         }
         let rows = most.min((self.end - self.at) / row);
@@ -949,14 +958,59 @@ impl<'a> Stream<'a> {
 }
 
 /// The least and the most bytes inflated at a time, but for two rows that take
-/// more.
+/// more, and the cap for holding 8 rows so the AVX2 Paeth wavefront fills.
 const LEAST_HELD: usize = 12 << 10;
 const MOST_HELD: usize = 32 << 10;
+const WAVE8_HELD: usize = 64 << 10;
 
 /// Room for bytes past the image's, with which its last inflate faster.
 const SPARE: usize = 32;
 
-/// The rows of a pass.
+/// Expands Filter-None RGB8 triples in `src` (with at least `PAST` padding
+/// bytes past the row) into opaque RGBA8 pixels in `dst`. O(dst.len()).
+fn expand_rgb8_none(src: &[u8], dst: &mut [Pixel]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2 {
+        // SAFETY: `Kernel::chosen()` only reports `Level::Avx2` on AVX2 CPUs.
+        return unsafe { expand_rgb8_none_avx2(src, dst) };
+    }
+    for (pixel, from) in dst.iter_mut().zip(src.windows(3).step_by(3)) {
+        *pixel = [from[0], from[1], from[2], 255];
+    }
+}
+
+/// Fused AVX2 `vpshufb` RGB8 → opaque RGBA8 expansion (8 pixels/iteration).
+/// O(dst.len()).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn expand_rgb8_none_avx2(src: &[u8], dst: &mut [Pixel]) {
+    use std::arch::x86_64::*;
+
+    let shuf = _mm256_setr_epi8(
+        0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1, 0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8,
+        -1, 9, 10, 11, -1,
+    );
+    let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let n = dst.len();
+    let mut i = 0;
+    while i + 8 <= n && i * 3 + 28 <= src.len() {
+        // SAFETY: `i * 3 + 28 <= src.len()` covers both 16-byte loads
+        // (`0..16` and `12..28`), and `i + 8 <= n` covers the 32-byte store.
+        unsafe {
+            let lo = _mm_loadu_si128(src.as_ptr().add(i * 3).cast());
+            let hi = _mm_loadu_si128(src.as_ptr().add(i * 3 + 12).cast());
+            let v = _mm256_set_m128i(hi, lo);
+            let rgba = _mm256_or_si256(_mm256_shuffle_epi8(v, shuf), alpha);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), rgba);
+        }
+        i += 8;
+    }
+    for (pixel, from) in dst[i..].iter_mut().zip(src[i * 3..].windows(3).step_by(3)) {
+        *pixel = [from[0], from[1], from[2], 255];
+    }
+}
+
+/// The first `rows` of a pass's rows, for `PassRows::undo` and `write`.
 struct PassRows<'s, 'a> {
     stream: &'s mut Stream<'a>,
     layout: Layout,
@@ -999,9 +1053,86 @@ impl<'s, 'a> PassRows<'s, 'a> {
         stride: usize,
         work: &mut Work,
     ) -> Result<(), Error> {
+        // Fast 1-pass direct expand for 8-bit grey/palette Filter-None rows and
+        // fused AVX2 RGB8→RGBA8 for opaque (2, 8) Filter-None rows.
+        let direct_pal = self.second.is_empty()
+            && matches!((colors.color_type, colors.depth), (0 | 3, 8))
+            && colors.conversion.is_none();
+        let direct_rgb = self.second.is_empty()
+            && colors.color_type == 2
+            && colors.depth == 8
+            && colors.key == u64::MAX
+            && colors.conversion.is_none();
         // The last row undone stays raw until the next ones are.
         let mut raw = 0;
         while self.left > 0 {
+            if direct_pal || direct_rgb {
+                let row = self.layout.row;
+                let width = self.layout.width;
+                let most = self.left.min((output.len() - at).div_ceil(stride));
+                let (rows, filtered) = self.stream.rows(row, most, work)?;
+                self.left -= rows;
+                let all_none = (0..rows).all(|i| filtered[i * row] == 0);
+                if all_none && direct_rgb {
+                    if raw > 0 {
+                        colors.finish(&mut output[at - stride..][..width], &[]);
+                    }
+                    // For RGB8 without tRNS, byte 3 is ignored by subsequent
+                    // Up/Average/Paeth rows, so writing 0xff alpha is exact.
+                    for i in 0..rows {
+                        let src = &filtered[i * row + 1..];
+                        let dst = &mut output[at + i * stride..][..width];
+                        expand_rgb8_none(src, dst);
+                    }
+                    at += rows * stride;
+                    raw = 0;
+                    continue;
+                }
+                if all_none && direct_pal {
+                    if raw > 0 {
+                        colors.finish(&mut output[at - stride..][..width], &[]);
+                    }
+                    // Keep only the last row raw when more rows follow so a
+                    // later filtered row still has raw `above` indices.
+                    let expand_count = if self.left == 0 { rows } else { rows - 1 };
+                    for i in 0..expand_count {
+                        let src = &filtered[i * row + 1..i * row + 1 + width];
+                        let dst = &mut output[at + i * stride..][..width];
+                        for (d, &idx) in dst.iter_mut().zip(src) {
+                            *d = colors.table[usize::from(idx)];
+                        }
+                    }
+                    if self.left == 0 {
+                        return Ok(());
+                    }
+                    let last = rows - 1;
+                    let src = &filtered[last * row + 1..last * row + 1 + width];
+                    let dst = &mut output[at + last * stride..][..width];
+                    for (d, &idx) in dst.iter_mut().zip(src) {
+                        *d = [idx, 0, 0, 0];
+                    }
+                    at += rows * stride;
+                    raw = 1;
+                    continue;
+                }
+                // Not all Filter-None: undo this batch via standard path.
+                let layout = Layout {
+                    stride,
+                    ..self.layout
+                };
+                let (before, out) = output.split_at_mut(at);
+                let above = at.checked_sub(stride).map(|at| &before[at..]);
+                undo(filtered, layout, above.unwrap_or_default(), out, rows)?;
+                for line in output[at - raw * stride..]
+                    .chunks_mut(stride)
+                    .take(raw + rows - 1)
+                {
+                    colors.finish(&mut line[..width], &[]);
+                }
+                at += rows * stride;
+                raw = 1;
+                continue;
+            }
             let rows = self.undo(output, at, stride, work)?;
             let lines = output[at - raw * stride..].chunks_mut(stride);
             self.finish(colors, lines.take(raw + rows - 1), 1 - raw);
@@ -1009,7 +1140,9 @@ impl<'s, 'a> PassRows<'s, 'a> {
             at += rows * stride;
             raw = 1;
         }
-        self.finish(colors, output[at - stride..].chunks_mut(stride), 0);
+        if raw > 0 {
+            self.finish(colors, output[at - stride..].chunks_mut(stride), 0);
+        }
         Ok(())
     }
 
