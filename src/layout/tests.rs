@@ -1150,6 +1150,19 @@ fn a_narrow_no_break_space_hangs_only_at_the_paragraph_level() {
     let layout = aligned(text, 2.5, ltr, Align::Right);
     assert_eq!(texts(&layout, text), ["ab\u{202f}", "cd"]);
     assert_eq!(lefts(&layout)[0], [0.5, 1.5, 2.5]);
+    // Under LRO, U+202F is off the paragraph's base level and does not hang.
+    let text = "\u{202d}ab\u{202f}cd";
+    for align in [Align::Justify, Align::Start] {
+        let layout = aligned(text, 2.0, ltr, align);
+        for line in layout.lines() {
+            assert!(
+                line.content_width() <= 2.0 * ADVANCE,
+                "{align:?}: {} > {}",
+                line.content_width(),
+                2.0 * ADVANCE
+            );
+        }
+    }
 }
 
 #[test]

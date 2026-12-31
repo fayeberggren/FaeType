@@ -657,7 +657,7 @@ impl Prose {
                 }
                 lay.back = level % 2 == 1;
                 lay.letters = lay.back || !digits_without_letters(&self.text[at..until]);
-                lay.way |= way::TURNED;
+                lay.way |= way::TURNED | (u8::from(level != base) * way::OFF_LEVEL);
                 let lay = self.put(lay);
                 if marks
                     .last()
@@ -779,8 +779,10 @@ impl Prose {
             let set = |lay: &mut Lay| {
                 (lay.back, lay.letters, lay.whole, lay.up, lay.presentation) =
                     (back, letters, false, up, item.presentation);
-                lay.way =
-                    way::MARKED | (u8::from(east) * way::EAST) | (u8::from(spaced) * way::SPACED);
+                lay.way = way::MARKED
+                    | (u8::from(east) * way::EAST)
+                    | (u8::from(spaced) * way::SPACED)
+                    | (u8::from(item.level != bidi.level) * way::OFF_LEVEL);
             };
             let mut setting = metrics(item).on(&frame, item.orientation);
             let held = held(style).filter(|_| boxed);

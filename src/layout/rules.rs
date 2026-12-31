@@ -44,6 +44,8 @@ pub mod way {
     pub const MUTE: u8 = 32;
     /// Its marks say where its runs turn, and nothing else.
     pub const TURNED: u8 = 64;
+    /// Its bidi level differs from the paragraph's base level.
+    pub const OFF_LEVEL: u8 = 128;
 }
 
 /// The last cluster was a soft hyphen.
@@ -180,7 +182,9 @@ impl Node {
                 | (u16::from(line & segment::HOLD != 0) * HOLD);
         }
         let hides = its.default_ignorable && is_default_ignorable(character.into());
-        let space = is_space(character, its);
+        let space = is_space(character, its)
+            && (self.way & way::OFF_LEVEL == 0
+                || crate::unicode::bidi::resets_at_line_end(place.class().bidi()));
         if space && !self.hangs() {
             flags |= HANGS;
         }
