@@ -795,13 +795,41 @@ fn overlap(previous: &GlyphPart, next: &GlyphPart, shrink: f64, min: f64) -> f64
     (full - shrink).max(min)
 }
 
-/// Calls `visit` with each joint of `assembly` with each extender
-/// repeated `repetitions` times: the most its connectors overlap, the
-/// shorter of the two, and how many such joints there are. O(p) for p
-/// parts.
-fn joints(assembly: &GlyphAssembly, repetitions: u32, mut visit: impl FnMut(f64, f64)) {
+/// Parts buffered on the stack inside [`assemble`] before falling back to
+/// the heap; STIX Two Math's and Latin Modern Math's have at most 5.
+const INLINE_PARTS: usize = 8;
+
+/// Non-extender and extender counts and advance sums of an assembly.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    n: u32,
+    k: u32,
+    fixed: f64,
+    extenders: f64,
+}
+
+impl Counts {
+    fn add(&mut self, part: GlyphPart) {
+        if part.extender {
+            self.k += 1;
+            self.extenders += f64::from(part.full_advance);
+        } else {
+            self.n += 1;
+            self.fixed += f64::from(part.full_advance);
+        }
+    }
+}
+
+/// Calls `visit` with each joint of `parts` with each extender repeated
+/// `repetitions` times: the most its connectors overlap, the shorter of
+/// the two, and how many such joints there are. O(p) for p parts.
+fn joints(
+    parts: impl Iterator<Item = GlyphPart>,
+    repetitions: u32,
+    mut visit: impl FnMut(f64, f64),
+) {
     let mut previous: Option<GlyphPart> = None;
-    for part in assembly.parts() {
+    for part in parts {
         if part.extender && repetitions == 0 {
             continue;
         }
@@ -821,44 +849,19 @@ fn joints(assembly: &GlyphAssembly, repetitions: u32, mut visit: impl FnMut(f64,
     }
 }
 
-/// `assembly` built to `target` with overlaps of at least `min_overlap`
-/// ([`Assembly`]); `None` for one of no parts or more than [`MAX_PARTS`],
-/// or one that falls short of `target` and has no extender that grows it.
-/// O(p²) for p parts: at most one pass of O(p) per joint kind, of which
-/// there are fewer than 2p.
-fn assemble<'a>(
-    assembly: GlyphAssembly<'a>,
-    min_overlap: f32,
-    target: f32,
-) -> Option<Assembly<'a>> {
-    let parts = assembly.part_count();
-    if parts == 0 || parts > MAX_PARTS {
-        return None;
-    }
-    let (o, t) = (f64::from(min_overlap), f64::from(target));
-    // The non-extenders' count and advances, and the extenders'.
-    let (mut n, mut k, mut fixed, mut extenders) = (0u32, 0u32, 0.0f64, 0.0f64);
-    for part in assembly.parts() {
-        if part.extender {
-            k += 1;
-            extenders += f64::from(part.full_advance);
-        } else {
-            n += 1;
-            fixed += f64::from(part.full_advance);
-        }
-    }
-    // With r repetitions the assembly holds n + r × k glyphs, and every
-    // joint overlapping by o, its maximal length is base + r × growth.
-    let base = fixed - o * (f64::from(n) - 1.0);
-    let growth = extenders - f64::from(k) * o;
-    let glyphs = |r: u32| f64::from(n) + f64::from(r) * f64::from(k);
-    let advances = |r: u32| fixed + f64::from(r) * extenders;
+/// With `r` repetitions the assembly holds `n + r × k` glyphs, and every
+/// joint overlapping by `o`, its maximal length is `base + r × growth`.
+/// Returns `(repetitions, maximal)`, or `None` when it falls short of
+/// `t` with no extender that grows it. O(1).
+fn repeat_count(counts: Counts, o: f64, t: f64) -> Option<(u32, f64)> {
+    let base = counts.fixed - o * (f64::from(counts.n) - 1.0);
+    let growth = counts.extenders - f64::from(counts.k) * o;
     let maximal = |r: u32| base + f64::from(r) * growth;
     // An assembly with no non-extenders needs a repetition for a glyph.
-    let least = u32::from(n == 0);
+    let least = u32::from(counts.n == 0);
     let repetitions = if maximal(least) >= t {
         least
-    } else if k == 0 || growth <= 0.0 {
+    } else if counts.k == 0 || growth <= 0.0 {
         return None;
     } else {
         let mut r = ((t - base) / growth)
@@ -874,20 +877,24 @@ fn assemble<'a>(
         }
         r
     };
-    // Each kind of joint, read once for the passes below: at most one
-    // before each part and one between an extender's repetitions, so
-    // the 2 × MAX_PARTS entries hold every kind.
-    let mut kinds = [(0.0, 0.0); 2 * MAX_PARTS as usize];
-    let mut count = 0;
-    joints(&assembly, repetitions, |full, joints| {
-        if let Some(kind) = kinds.get_mut(count) {
-            *kind = (full, joints);
-            count += 1;
-        }
-    });
-    let kinds = &kinds[..count];
+    Some((repetitions, maximal(repetitions)))
+}
+
+/// Solves joint shrink for `assembly` once its joint kinds are collected.
+/// O(p²) for p parts: at most one pass of O(p) per joint kind, of which
+/// there are fewer than 2p.
+fn solve_assembly<'a>(
+    assembly: GlyphAssembly<'a>,
+    counts: Counts,
+    o: f64,
+    t: f64,
+    (repetitions, maximal): (u32, f64),
+    kinds: &[(f64, f64)],
+) -> Assembly<'a> {
+    let glyphs = f64::from(counts.n) + f64::from(repetitions) * f64::from(counts.k);
+    let advances = counts.fixed + f64::from(repetitions) * counts.extenders;
     let mut shrink = 0.0;
-    if maximal(repetitions) < t {
+    if maximal < t {
         // At the repetition cap: every joint at the minimum.
         shrink = f64::INFINITY;
     } else {
@@ -896,7 +903,7 @@ fn assemble<'a>(
         // leaves: each pass takes the joints that still shrink, and
         // stops when none of them would reach o, at most one pass per
         // joint kind.
-        let needed = advances(repetitions) - t - o * (glyphs(repetitions) - 1.0);
+        let needed = advances - t - o * (glyphs - 1.0);
         loop {
             let (mut slack, mut count) = (0.0, 0.0);
             for &(full, joints) in kinds {
@@ -924,13 +931,92 @@ fn assemble<'a>(
     for &(full, joints) in kinds {
         overlaps += (full - shrink).max(o) * joints;
     }
-    Some(Assembly {
+    Assembly {
         assembly,
         repetitions,
-        length: (advances(repetitions) - overlaps) as f32,
+        length: (advances - overlaps) as f32,
         shrink,
         min_overlap: o,
-    })
+    }
+}
+
+/// Cold fallback of [`assemble`] for assemblies with more than
+/// [`INLINE_PARTS`] parts, avoiding a 2.048 B stack buffer on the hot path.
+/// O(p²) for p parts.
+#[cold]
+fn assemble_many<'a>(
+    assembly: GlyphAssembly<'a>,
+    parts: u16,
+    o: f64,
+    t: f64,
+) -> Option<Assembly<'a>> {
+    let mut parsed = Vec::with_capacity(usize::from(parts));
+    let mut counts = Counts::default();
+    let scale = assembly.scale;
+    for record in records(assembly.data, 6, 10, parts) {
+        let item = part(&scale, record);
+        counts.add(item);
+        parsed.push(item);
+    }
+    let repeat = repeat_count(counts, o, t)?;
+    let mut kinds = Vec::with_capacity(2 * parsed.len());
+    joints(parsed.into_iter(), repeat.0, |full, count| {
+        kinds.push((full, count));
+    });
+    Some(solve_assembly(assembly, counts, o, t, repeat, &kinds))
+}
+
+/// `assembly` built to `target` with overlaps of at least `min_overlap`
+/// ([`Assembly`]); `None` for one of no parts or more than [`MAX_PARTS`],
+/// or one that falls short of `target` and has no extender that grows it.
+/// O(p²) for p parts: at most one pass of O(p) per joint kind, of which
+/// there are fewer than 2p.
+fn assemble<'a>(
+    assembly: GlyphAssembly<'a>,
+    min_overlap: f32,
+    target: f32,
+) -> Option<Assembly<'a>> {
+    let parts = assembly.part_count();
+    if parts == 0 || parts > MAX_PARTS {
+        return None;
+    }
+    let (o, t) = (f64::from(min_overlap), f64::from(target));
+    if usize::from(parts) > INLINE_PARTS {
+        return assemble_many(assembly, parts, o, t);
+    }
+    let mut buf = [std::mem::MaybeUninit::<GlyphPart>::uninit(); INLINE_PARTS];
+    let mut len = 0usize;
+    let mut counts = Counts::default();
+    let scale = assembly.scale;
+    for record in records(assembly.data, 6, 10, parts) {
+        let item = part(&scale, record);
+        counts.add(item);
+        if let Some(slot) = buf.get_mut(len) {
+            slot.write(item);
+            len += 1;
+        }
+    }
+    let repeat = repeat_count(counts, o, t)?;
+    // SAFETY: the loop above initialized every slot in `buf[..len]`,
+    // `len <= buf.len()`, and `MaybeUninit<GlyphPart>` is `#[repr(transparent)]`
+    // over `GlyphPart`.
+    let parsed = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<GlyphPart>(), len) };
+    // Each kind of joint, read once for the passes below: at most one
+    // before each part and one between an extender's repetitions, so
+    // `2 * INLINE_PARTS` entries hold every kind for `len <= INLINE_PARTS`.
+    let mut kinds = [std::mem::MaybeUninit::<(f64, f64)>::uninit(); 2 * INLINE_PARTS];
+    let mut count = 0usize;
+    joints(parsed.iter().copied(), repeat.0, |full, joint_count| {
+        if let Some(slot) = kinds.get_mut(count) {
+            slot.write((full, joint_count));
+            count += 1;
+        }
+    });
+    // SAFETY: `joints` initialized every slot in `kinds[..count]`,
+    // `count <= kinds.len()`, and `MaybeUninit<(f64, f64)>` is
+    // `#[repr(transparent)]` over `(f64, f64)`.
+    let kinds = unsafe { std::slice::from_raw_parts(kinds.as_ptr().cast::<(f64, f64)>(), count) };
+    Some(solve_assembly(assembly, counts, o, t, repeat, kinds))
 }
 
 /// Checks that every subtable, record array, coverage table, and device
