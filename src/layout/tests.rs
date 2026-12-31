@@ -4387,12 +4387,16 @@ fn first_over_hint_matches_linear_scan() {
         &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
     ];
     for px in arrays {
-        for start in 0..px.len() {
+        for start in 0..=px.len().saturating_add(2) {
             for goal in [-5i64, 0, 4, 5, 6, 9, 10, 11, 20, 30, 100] {
-                let expected = px[start..]
-                    .iter()
-                    .position(|&p| i64::from(p) > goal)
-                    .map_or(px.len(), |off| start + off);
+                let expected = if start >= px.len() {
+                    px.len()
+                } else {
+                    px[start..]
+                        .iter()
+                        .position(|&p| i64::from(p) > goal)
+                        .map_or(px.len(), |off| start + off)
+                };
                 for hint in [0, 1, 2, 3, 5, 8, 12, 100] {
                     assert_eq!(
                         first_over_hint(px, start, goal, hint),
@@ -4449,6 +4453,143 @@ fn drawn_compacts_to_24_bytes_with_lossless_wide_spill() {
         y_off_of(&glyphs[2], 2, wide.as_deref().map(Vec::as_slice)),
         (40_000, -40_500)
     );
+    // Verify exact inline/spill boundaries of the branchless range check in `pack_drawn`.
+    let mut b_wide: WideTable = None;
+    for (idx, (y, off, should_spill)) in [
+        (i32::from(i16::MIN), 0, true),
+        (i32::from(i16::MIN) + 1, i32::from(i16::MIN), false),
+        (i32::from(i16::MAX), i32::from(i16::MAX), false),
+        (i32::from(i16::MAX) + 1, 0, true),
+        (0, i32::from(i16::MIN) - 1, true),
+        (0, i32::from(i16::MAX) + 1, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let g = pack_drawn(0, 0, 1, 0, 0, y, off, idx, &mut b_wide);
+        assert_eq!(g.y == WIDE_Y, should_spill, "y={y} off={off}");
+        assert_eq!(
+            y_off_of(&g, idx, b_wide.as_deref().map(Vec::as_slice)),
+            (y, off),
+            "y={y} off={off}"
+        );
+    }
+}
+
+#[test]
+fn row_from_set_reads_spilled_wide_offsets_in_cells_of() {
+    use super::draw::{Part, Set, WIDE_Y, pack_drawn, y_off_of};
+    use super::marks::{Kind, Lay, Mark};
+    use super::row::Row;
+    use super::tabs::TabStops;
+    use super::walk::Road;
+    let scale = 1_000i64;
+    let lays = [Lay {
+        scale,
+        ..Lay::default()
+    }];
+    let marks = [Mark {
+        at: 0,
+        lay: 0,
+        within: false,
+        open: false,
+        level: 0,
+        base: 0,
+        kind: Kind::Text,
+    }];
+    let tabs = TabStops::default();
+    let road = Road {
+        text: "ab",
+        marks: &marks,
+        lays: &lays,
+        tabs: &tabs,
+        indent: 0,
+        rest: None,
+    };
+    let mut wide = None;
+    let g0 = pack_drawn(0, 0, 1, 0, 1_000, 0, 0, 0, &mut wide);
+    let g1 = pack_drawn(
+        (1_000 + 40_000) * scale,
+        1,
+        2,
+        0,
+        1_000,
+        40_000,
+        40_000,
+        1,
+        &mut wide,
+    );
+    assert_eq!(g1.y, WIDE_Y);
+    assert_eq!(
+        wide.as_deref().map(Vec::as_slice).map(|w| w[0].idx),
+        Some(1)
+    );
+    let set = Set {
+        parts: vec![Part {
+            first: 0,
+            end: 2,
+            at: 0,
+            until: 2,
+            x: 0,
+            width: 2_000 * scale,
+            level: 0,
+            back: false,
+            lay: 0,
+            script: Script::Latin,
+            kind: Kind::Text,
+        }],
+        wide,
+        start: 0,
+        until: 2,
+        indent: 0,
+        width: 2_000 * scale,
+        cut: false,
+        single_graphemes: true,
+        ascii_only: true,
+    };
+    let row = Row::from_set(&road, 0, 2, 0, None, vec![g0, g1], set);
+    assert_eq!(row.cells.len(), 2);
+    // If `row.wide` were unset during `cells_of`, `g1.left_at` would drop `off = 40_000` to `0`.
+    assert_eq!(row.cells[0].width, 1_000 * scale);
+    assert_eq!(row.cells[1].x, 1_000 * scale);
+    assert_eq!(row.cells[1].width, 1_000 * scale);
+    assert_eq!(
+        y_off_of(&row.glyphs[1], 1, row.wide.as_deref().map(Vec::as_slice)),
+        (40_000, 40_000)
+    );
+}
+
+#[test]
+fn mark_ascii_plain_handles_cached_fallback_and_over_eight_runs() {
+    let [mono, ..] = faces();
+    let a_only = synthetic_sfnt(&[('a', 1)], None, None, None);
+    let mut cache = ShapeCache::new();
+    // Long ASCII text (> 32 B) exercising the `[u16; 128]` byte->face cache across 2 runs.
+    let long_text = format!("{}{}", "a".repeat(20), "b".repeat(24));
+    let long_spans = [StyleSpan {
+        range: 0..long_text.len(),
+        style: style(&[&a_only, &mono], 16.0),
+    }];
+    let long_layout = ParagraphLayout::new(&mut cache, &long_text, &long_spans, &wide(800.0));
+    let long_runs = first_runs(&long_layout);
+    assert_eq!(long_runs.len(), 2);
+    assert_eq!(long_runs[0].face, &a_only);
+    assert_eq!(long_runs[0].len(), 20);
+    assert_eq!(long_runs[1].face, &mono);
+    assert_eq!(long_runs[1].len(), 24);
+    // Alternating text producing 20 runs (> MAX_RUNS = 8), falling back cleanly to `mark_all`.
+    let many_text = "ab".repeat(10);
+    let many_spans = [StyleSpan {
+        range: 0..many_text.len(),
+        style: style(&[&a_only, &mono], 16.0),
+    }];
+    let many_layout = ParagraphLayout::new(&mut cache, &many_text, &many_spans, &wide(800.0));
+    let many_runs = first_runs(&many_layout);
+    assert_eq!(many_runs.len(), 20);
+    for (idx, run) in many_runs.iter().enumerate() {
+        assert_eq!(run.face, if idx % 2 == 0 { &a_only } else { &mono });
+        assert_eq!(run.len(), 1);
+    }
 }
 
 #[test]

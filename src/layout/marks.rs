@@ -792,11 +792,33 @@ impl Prose {
             lay
         };
         let east = has_language(&style.language, &["zh", "ja"]);
+        // Memoise ASCII byte -> face index on longer texts (> 32 B) to avoid repeated fallback scans.
+        let mut byte_cache = if bytes.len() > 32 {
+            Some([u16::MAX; 128])
+        } else {
+            None
+        };
         match &style.faces {
             Faces::Chain(chain) => {
                 for (i, &b) in bytes.iter().enumerate() {
-                    let ch = char::from(b);
-                    let pos = chain.iter().position(|f| f.glyph(ch).is_some())?;
+                    let pos = if let Some(cache) = byte_cache.as_mut() {
+                        let cached = cache[usize::from(b)];
+                        if cached != u16::MAX {
+                            usize::from(cached)
+                        } else {
+                            let ch = char::from(b);
+                            let found = chain.iter().position(|f| f.glyph(ch).is_some())?;
+                            if let Ok(slot) = u16::try_from(found)
+                                && slot != u16::MAX
+                            {
+                                cache[usize::from(b)] = slot;
+                            }
+                            found
+                        }
+                    } else {
+                        let ch = char::from(b);
+                        chain.iter().position(|f| f.glyph(ch).is_some())?
+                    };
                     if !push_byte(i, pos) {
                         return None;
                     }
@@ -836,17 +858,31 @@ impl Prose {
                 let chain =
                     collection.chain(query, variations, Script::Latin, &style.language, false);
                 for (i, &b) in bytes.iter().enumerate() {
-                    let ch = char::from(b);
-                    let mut found = None;
-                    for (idx, late) in chain.faces.iter().enumerate() {
-                        if let Some(face) = late.get()
-                            && face.glyph(ch).is_some()
-                        {
-                            found = Some(idx);
-                            break;
+                    let pos = if let Some(cache) = byte_cache.as_mut()
+                        && cache[usize::from(b)] != u16::MAX
+                    {
+                        usize::from(cache[usize::from(b)])
+                    } else {
+                        let ch = char::from(b);
+                        let mut found = None;
+                        for (idx, late) in chain.faces.iter().enumerate() {
+                            if let Some(face) = late.get()
+                                && face.glyph(ch).is_some()
+                            {
+                                found = Some(idx);
+                                break;
+                            }
                         }
-                    }
-                    if !push_byte(i, found?) {
+                        let found = found?;
+                        if let Some(cache) = byte_cache.as_mut()
+                            && let Ok(slot) = u16::try_from(found)
+                            && slot != u16::MAX
+                        {
+                            cache[usize::from(b)] = slot;
+                        }
+                        found
+                    };
+                    if !push_byte(i, pos) {
                         return None;
                     }
                 }

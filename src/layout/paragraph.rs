@@ -693,9 +693,11 @@ impl ParagraphLayout {
     }
 
     /// Re-breaks one eligible paragraph from its SoA prefix-sum atom slices. Uses exponential
-    /// galloping over `px` when `para.monotone` (exact O(lines × log(atoms/line))), falling back
-    /// cleanly to exact linear checks when `!para.monotone`. Returns `false` if a single atom
+    /// galloping over `px` when `para.monotone` on longer tails (and after measuring line length
+    /// for hanging paragraphs: `n - s > 64 && prev_len > 8`), falling back to tight linear scans
+    /// on short lines/paragraphs and non-monotone advances. Returns `false` if a single atom
     /// overflows an empty line or a soft break hits an `ATOM_UNSAFE` cut.
+    /// O(lines × log(atoms/line)) for monotone paragraphs, else O(atoms in paragraph).
     fn rebreak_para_soa(
         &mut self,
         para: &ParaAtoms,
@@ -1788,7 +1790,10 @@ fn height([ascent, descent, line_gap]: [f32; 3]) -> f32 {
 #[inline]
 pub(super) fn first_over_hint(px: &[i32], start: usize, goal: i64, hint: usize) -> usize {
     let n = px.len();
-    if start >= n || i64::from(px[start]) > goal {
+    if start >= n {
+        return n;
+    }
+    if i64::from(px[start]) > goal {
         return start;
     }
     if i64::from(px[n - 1]) <= goal {

@@ -67,11 +67,16 @@ fn wide_lookup(wide: Option<&[WideYOff]>, idx: usize) -> (i32, i32) {
         })
 }
 
-/// Cold insert/update of a spillover `(y, off)` entry, keeping `wide` sorted by `idx`. O(wide).
+/// Cold insert/update of a spillover `(y, off)` entry, keeping `wide` sorted by `idx`. O(1) on
+/// strictly increasing `idx`, else O(wide).
 #[cold]
 fn wide_upsert(wide: &mut WideTable, idx: usize, y: i32, off: i32) {
     let entries = wide.get_or_insert_with(|| Box::new(Vec::new()));
     let key = idx as u32;
+    if entries.last().is_none_or(|entry| entry.idx < key) {
+        entries.push(WideYOff { idx: key, y, off });
+        return;
+    }
     match entries.binary_search_by_key(&key, |entry| entry.idx) {
         Ok(pos) => {
             entries[pos].y = y;
@@ -96,10 +101,10 @@ pub(super) fn pack_drawn(
     idx: usize,
     wide: &mut WideTable,
 ) -> Drawn {
-    let (cy, coff) = if y != i32::from(WIDE_Y)
-        && let (Ok(y16), Ok(o16)) = (i16::try_from(y), i16::try_from(off))
-    {
-        (y16, o16)
+    let in_range = ((y.wrapping_sub(i32::from(WIDE_Y) + 1) as u32) < 65_535)
+        & ((off.wrapping_sub(i32::from(i16::MIN)) as u32) < 65_536);
+    let (cy, coff) = if in_range {
+        (y as i16, off as i16)
     } else {
         wide_upsert(wide, idx, y, off);
         (WIDE_Y, 0)
@@ -171,7 +176,7 @@ pub(super) struct Set {
     /// Rare full-precision `(y, off)` entries for glyphs whose `y == WIDE_Y`.
     pub wide: WideTable,
     /// Where the line begins in the text, and the separators that end it on the line.
-    start: usize,
+    pub(super) start: usize,
     pub until: u32,
     /// How far in its content begins, and where it ends.
     pub indent: i64,
@@ -571,7 +576,7 @@ fn lay_out(
 }
 
 impl Drawn {
-    /// Where its cluster or the part of it begins on the left.
+    /// Where its cluster or the part of it begins on the left. O(1) fast path, O(log wide) on spill.
     #[inline(always)]
     pub(super) fn left_at(&self, road: &Road, idx: usize, wide: Option<&[WideYOff]>) -> i64 {
         let off = if self.y != WIDE_Y {

@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use super::draw::{Drawn, Part, WideTable};
+use super::draw::{Drawn, Part, Set, WideTable};
 use super::marks::{Kind, Lay, units};
 use super::shaped::{
     BOX, Kind as Class, Widens, by_carets, classify, equally, is_hidden, widens_loosely,
@@ -438,18 +438,42 @@ impl Machine {
         line: &Break,
         fill: Option<i64>,
     ) -> Result<Row, Unmarked> {
-        let mut row = Row {
-            start: line.start,
-            ..Row::default()
-        };
-        let mut set = self.steady(|machine| {
-            row.glyphs.clear();
-            machine.put(road, line, false, &mut row.glyphs)
+        let mut glyphs = Vec::new();
+        let set = self.steady(|machine| {
+            glyphs.clear();
+            machine.put(road, line, false, &mut glyphs)
         })?;
         let base = road.base(line.start as usize);
-        row.bytes = (line.end - line.start).max(set.until);
-        (row.back, row.indent, row.width, row.until) =
-            (base % 2 == 1, set.indent, set.width, set.until);
+        let bytes = (line.end - line.start).max(set.until);
+        Ok(Row::from_set(
+            road, line.start, bytes, base, fill, glyphs, set,
+        ))
+    }
+}
+
+impl Row {
+    /// Assembles a [`Row`] from placed `glyphs` and `set`, placing `set.wide` before cluster
+    /// extraction so [`Row::cells_of`] always reads spilled `(y, off)` entries. O(bytes).
+    pub(super) fn from_set(
+        road: &Road,
+        start: u32,
+        bytes: u32,
+        base: u8,
+        fill: Option<i64>,
+        glyphs: Vec<Drawn>,
+        mut set: Set,
+    ) -> Row {
+        let mut row = Row {
+            glyphs,
+            wide: set.wide.take(),
+            start,
+            bytes,
+            back: base % 2 == 1,
+            indent: set.indent,
+            width: set.width,
+            until: set.until,
+            ..Row::default()
+        };
         if set.until < row.bytes {
             // The separators are a cluster of their own.
             let end = row.glyphs.len();
@@ -468,7 +492,7 @@ impl Machine {
             });
         }
         set.order(road, base, &mut row.glyphs);
-        let spaced = road.is_spaced(line.start as usize);
+        let spaced = road.is_spaced(start as usize);
         for (nr, part) in set.parts.iter().enumerate() {
             if set.cut && part.until == set.until {
                 let half = road.lays[usize::from(part.lay)].half;
@@ -479,14 +503,11 @@ impl Machine {
         }
         row.sorted =
             set.parts.iter().all(|part| !part.back) && set.parts.is_sorted_by_key(|part| part.at);
-        row.wide = set.wide;
         row.parts = set.parts;
         row.spread(road, fill, spaced);
-        Ok(row)
+        row
     }
-}
 
-impl Row {
     /// Puts the clusters of `part` behind the others, from left to right. O(its bytes).
     fn cells_of(&mut self, road: &Road, part: &Part, nr: u16, base: u8, spaced: bool) {
         let first = self.cells.len();
