@@ -206,19 +206,19 @@ harfbuzz/test/api/fonts/Mplus1p-Regular.ttf 0 default 8676
  389cc921 ee01b621 e33169f5 45765425 5716bf84 5d24e249 25873fc6 015fd5eb
  7c378ed9 51ee9865 2ce8996f bf0819ae 7c067a57 8407bddc cc391d20 8f07e7ea
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.default.2049.ttf 0 default 2
- 05d2e07b
+ 4b3e2085
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.default.39.ttf 0 default 2
- 437950dc
+ 9518926b
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.index_format3.default.38,AE,2049.ttf 0 default 4
- 1ffae2b6
+ 924882b4
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.index_format3.ttf 0 default 6
- 064a335e
+ 68ed73e4
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.multiple_size_tables.default.38,AE,2049.ttf 0 default 4
- 1ffae2b6
+ 924882b4
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.multiple_size_tables.ttf 0 default 6
- 064a335e
+ 68ed73e4
 harfbuzz/test/api/fonts/NotoColorEmoji.subset.ttf 0 default 6
- 064a335e
+ 68ed73e4
 harfbuzz/test/api/fonts/NotoNastaliqUrdu-Regular.ttf 0 default 1133
  a94fd351 05999145 483a30e5 fc8e867e 9667b681 7b984ff5 1cd33029 30847499
  c59a9bb2 aa739497 8c2c466c 16fe889f e9088c26 e1a5afe4 a610ed7c e6186157
@@ -933,9 +933,9 @@ harfbuzz/test/api/fonts/notosansitalic.ttf 0 default 4
 harfbuzz/test/api/fonts/repacker_expected.otf 0 default 4
  8119b6f2
 harfbuzz/test/api/fonts/sbix.ttf 0 default 3
- 61ee1063
+ 27bc98e6
 harfbuzz/test/api/fonts/sbix_X.ttf 0 default 2
- efba0a8c
+ c4da0bbf
 harfbuzz/test/api/fonts/stat-current-combined.ttf 0 default 2
  84222325
 harfbuzz/test/api/fonts/stat-current-partial.ttf 0 default 2
@@ -1567,7 +1567,7 @@ harfbuzz/test/shape/data/in-house/fonts/3cae6bfe5b57c07ba81ddbd54c02fe4f3a1e3bf6
 harfbuzz/test/shape/data/in-house/fonts/3cc01fede4debd4b7794ccb1b16cdb9987ea7571.ttf 0 default 7
  8a99ff27
 harfbuzz/test/shape/data/in-house/fonts/3cf6f8ac6d647473a43a3100e7494b202b2cfafe.ttf 0 default 8
- 1e7460e2
+ 8ecc7b50
 harfbuzz/test/shape/data/in-house/fonts/3d0b77a2360aa6faa1385aaa510509ab70dfbeff.ttf 0 default 3
  d01f1eb3
 harfbuzz/test/shape/data/in-house/fonts/3e46c3b84c1370a06594736c7f8acebf810bbb3b.ttf 0 default 123
@@ -2158,7 +2158,7 @@ harfbuzz/test/shape/data/in-house/fonts/ecffb411b5ec4b1d9536c883377a81e9fb6aa861
 harfbuzz/test/shape/data/in-house/fonts/ed2cc6cbd6f0b7c387a672a66d8e3e0be439fa64.ttf 0 default 4
  ca3f18b6
 harfbuzz/test/shape/data/in-house/fonts/ee39587d13b2afa5499cc79e45780aa79293bbd4.ttf 0 default 2
- 4f1569da
+ 699b21d9
 harfbuzz/test/shape/data/in-house/fonts/ef86fe710cfea877bbe0dbb6946a1f88d0661031.ttf 0 default 12
  495bd25f
 harfbuzz/test/shape/data/in-house/fonts/f1c904114e47ed4b8cea4eea75cf62d7e86f11e0.ttf 0 default 4
@@ -2189,7 +2189,7 @@ harfbuzz/test/shape/data/in-house/fonts/f9b1dd4dcb515e757789a22cb4241107746fd3d0
 harfbuzz/test/shape/data/in-house/fonts/fbb6c84c9e1fe0c39e152fbe845e51fd81f6748e.ttf 0 default 8
  b95bd6bd
 harfbuzz/test/shape/data/in-house/fonts/fcbaa518d3cce441ed37ae3b1fed6a19e9b54efd.ttf 0 default 5
- 2b90c26d
+ 92e535d6
 harfbuzz/test/shape/data/in-house/fonts/fcdcffbdf1c4c97c05308d7600e4c283eb47dbca.ttf 0 default 7
  d7e2b8a1
 harfbuzz/test/shape/data/in-house/fonts/fcea341ba6489536390384d8403ce5287ba71a4a.ttf 0 default 8
@@ -3048,22 +3048,22 @@ noto-emoji/fonts/Noto-COLRv1.ttf 0 default 41863
  3f5eaa9f 4334c2da 44cbfafa dd1a804b 97dad67d 58a4c3c1 0e66a636 725e503f
  014dd007 9a786d06 33b5b81e 49c309e6 84222325
 noto-emoji/fonts/NotoColorEmoji.ttf 0 default 4027
- 509d42a7 55c65e9e b8fe52db 4fb95472 cb8dbb80 9e73b4b7 0714d506 a2253c2f
- ef3b3f38 d66b9800 ce346627 e01e7b55 018ef501 567e89eb 1fdfc818 82b1f429
- f4476bb4 8e980b76 216a0eaf e6f63bcf 926d80e5 832cadd2 f7bb21f1 45b8bc60
- afadd9d9 2ca29275 610f8be3 5eac403e 7615398c 4871b998 8bf226fc 2c835c3d
- fefc9cb7 9afa1027 bc1a6839 cb021a3a d3300697 3d21ba55 bc4e4898 0ef38f22
- 11111921 a8ff1b69 0a0e1fbc 40ffd00b 7e2b3f37 348b06f6 90e5f7d0 f50e68d9
- c2ef43a8 46d6a9a5 3014d603 8ca508ae 12a93fd0 7b6d4e05 d213d2c5 bc08eff1
- 15c1e936 b3dc5fb1 a42b4e9c fb700b90 2c93a2c5 75e546e2 9f35a2ab 31580ef1
- 7545dc43 08beec81 4256ad4c fdda830e 3fd81e12 833c424b 09e170fa 709321fe
- fdcbcc9a fca4bcfd d46af070 43f0d3c4 ef4c66b2 4bef85a6 3e97ec3e 3d86d49d
- bf54b420 14cc7cde 4a8b4ccb 255142cb 5d02c0d3 8cb8dcc2 9eeff408 cb93ebac
- 87cc5fe9 620cd64c e4e3c359 5358981c 309e1cf7 8b09bf92 9dba9382 566c1d0d
- 1f815424 29fad40e d676b2e3 0d75d9ef 77a57f7a a69a92ff 2bd20c88 cd805177
- 74bf43d7 ca40a844 e0d22677 8daed2db 555a77ec cf1740ad e02f9f3b 50389314
- 61e768c1 9d3fbad2 3f3e8f79 1c8e8cd2 073f6b69 5ae2de77 be981f73 55ee6bc3
- 5581dfeb 80aa0b9a 7975eab3 e923a47d 584ae098 b9b3d879
+ 01c1667a 099c7656 e47f196d 5503e949 4340d8d9 7a8386a1 8e42484b 635e9c8c
+ 372dd6ca 1446e72b 4775bab1 c9b730f7 2fe80604 12797241 22816469 1b39c958
+ a6e3a9fe 3f0e2ebd 2d02386c 4c7acc0e 1d88f6c9 78c799d2 7bd27f95 de5936d0
+ ed530529 16c48522 329d3310 b3536f5e 028b1eac a54d826c 34e9a2f2 b371b6c0
+ 956f561c 47cb1339 9647fc35 d14a39e1 e498e5ad dc52327a 626dabfe 4b60b457
+ e6924295 8eac52bf 66fc2d59 391386d9 c488125b b5c8ad3e a3fc61ff 3cbc3eba
+ b6608bad e4a14288 a6d5a845 07b768c1 d541f387 70337e8b 3cc8923d 9d1016dd
+ 8a16b3ee 141db55a 40a2b2d0 832fb404 05194a54 66ddc6ff ac098b8c d35f2e94
+ 951ae516 56caedf9 04faf5da 0b9fe5a2 ffacf75a 3ca19e5c 7c554381 f31ffa86
+ ac6b9862 5d3d3a06 93df8b8c 39924626 2807b599 f4977759 62d6fcf8 8c3c30f3
+ 85887db9 5b408f70 8d7969a5 8b2ece55 007ac503 3c4d9e81 ccab73c2 3b852ff0
+ f1fe10d5 5022e670 d61e84fa f44bea1d 21708a85 5185d87d 6c306768 a3eb4ed8
+ e08c94e8 a01d84e4 d2d712ca 1d300349 47b138ce 05ec6d2a 2f8b9c52 19351b0a
+ bc4ea2a1 3a2b4075 93fcd279 3c3fb71a 56d16e24 d4817f06 bcc7188f a387bfb0
+ 5ebe47f8 150c1379 6c6682c9 25f60b8c fca0e639 c8cf38bf 51e616a4 1bc0b28e
+ 006a5970 9c7e201f 47c7d327 f1f302b7 59ad6816 1f06da9d
 noto/fonts/NotoFangsongKSSRotated/hinted/ttf/NotoFangsongKSSRotated-Regular.ttf 0 default 1917
  b744a207 79ba775d 3ed40240 11fc666d 88601ed6 48928c04 cb089864 2df4bb8e
  80f9f848 4dc42f5c fa1f0d85 3a3189e7 6cba711a 781e322e e1ac3f2d 02a08688
