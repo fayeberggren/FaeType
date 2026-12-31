@@ -149,6 +149,8 @@ impl Cff2Cache {
         Some((cached.count, cached.active.as_slice()))
     }
 
+    /// Populates `slot` with the active regions for `vsindex` when valid and
+    /// within [`MAX_BLEND_REGIONS`]. O(k) for k regions.
     #[cold]
     #[inline(never)]
     fn init_regions<'a>(
@@ -407,7 +409,6 @@ fn interpret_into<const CFF2: bool, S: CffSink>(
         pen,
         hints,
         hints_valid: true,
-        track_bounds: !CFF2,
         point: [0.0, 0.0],
         open: false,
         stems: 0,
@@ -497,7 +498,6 @@ fn start<S: Sink>(pen: &mut S, [x, y]: Point) {
 struct Path<'a, S> {
     point: Point,
     bounds: Bounds,
-    track_bounds: bool,
     open: bool,
     pen: &'a mut S,
 }
@@ -518,9 +518,7 @@ impl<S: Sink> Path<'_, S> {
         self.open();
         let [x, y] = [self.point[0] + dx, self.point[1] + dy];
         self.point = [x, y];
-        if self.track_bounds {
-            self.bounds.grow(x, y);
-        }
+        self.bounds.grow(x, y);
         self.pen.line_to(x, y);
     }
 
@@ -533,11 +531,9 @@ impl<S: Sink> Path<'_, S> {
         let [x1, y1] = [x0 + dx1, y0 + dy1];
         let [x2, y2] = [x1 + dx2, y1 + dy2];
         self.point = [x2, y2];
-        if self.track_bounds {
-            self.bounds.grow(x0, y0);
-            self.bounds.grow(x1, y1);
-            self.bounds.grow(x2, y2);
-        }
+        self.bounds.grow(x0, y0);
+        self.bounds.grow(x1, y1);
+        self.bounds.grow(x2, y2);
         self.pen.cubic_to(x0, y0, x1, y1, x2, y2);
     }
 
@@ -700,7 +696,6 @@ pub(crate) fn draw_layer(op: [u8; 2], default: &[f32], args: &[f32], points: &mu
     let mut path = Path {
         point: points.last().copied().unwrap_or_default(),
         bounds: Bounds::EMPTY,
-        track_bounds: false,
         open: !points.is_empty(),
         pen: &mut Points(points),
     };
@@ -803,59 +798,78 @@ impl Code {
     }
 }
 
-/// Puts `code`, where a call left it, on top of the `depth` codes in
-/// `callers`. O(1).
-#[inline(always)]
-fn enter(
-    callers: &mut [MaybeUninit<Code>; MAX_SUBR_DEPTH as usize],
-    depth: &mut usize,
-    code: Code,
-) -> Result<()> {
-    let Some(caller) = callers.get_mut(*depth) else {
-        return Err(Error::Limit("subroutine nesting"));
-    };
-    caller.write(code);
-    *depth += 1;
-    Ok(())
+/// Stack of saved subroutine return positions, keeping `MaybeUninit<Code>`
+/// initialisation encapsulated.
+struct CallStack {
+    slots: [MaybeUninit<Code>; MAX_SUBR_DEPTH as usize],
+    depth: usize,
 }
 
-/// Takes the code on top of the `depth` codes in `callers`, where the
-/// caller goes on, if there is one. O(1).
-#[inline(always)]
-fn leave(
-    callers: &[MaybeUninit<Code>; MAX_SUBR_DEPTH as usize],
-    depth: &mut usize,
-) -> Option<Code> {
-    let caller = callers.get(depth.wrapping_sub(1))?;
-    *depth -= 1;
-    // SAFETY: `enter` initialised every slot in `0..*depth`.
-    Some(unsafe { caller.assume_init() })
+impl CallStack {
+    /// Creates an empty call stack without zeroing its slots. O(1).
+    #[inline(always)]
+    fn new() -> CallStack {
+        CallStack {
+            slots: [const { MaybeUninit::uninit() }; MAX_SUBR_DEPTH as usize],
+            depth: 0,
+        }
+    }
+
+    /// Pushes `code` onto the call stack, failing at [`MAX_SUBR_DEPTH`]. O(1).
+    #[inline(always)]
+    fn enter(&mut self, code: Code) -> Result<()> {
+        let Some(caller) = self.slots.get_mut(self.depth) else {
+            return Err(Error::Limit("subroutine nesting"));
+        };
+        caller.write(code);
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Pops and returns the most recently pushed return position, if any. O(1).
+    #[inline(always)]
+    fn leave(&mut self) -> Option<Code> {
+        let caller = self.slots.get(self.depth.wrapping_sub(1))?;
+        self.depth -= 1;
+        // SAFETY: `enter` is the only mutator of `self.depth` and initialises
+        // `self.slots[depth]` before incrementing `self.depth`.
+        Some(unsafe { caller.assume_init() })
+    }
 }
 
 /// Adds to each of `values` its deltas, one for each of `regions` regions,
 /// which stand together in `deltas`, times their regions' scalars, in the
 /// regions' order. `active` holds the regions whose scalars are not 0, since
-/// the others add 0. O(n × a) for n values and a active regions.
+/// the others add 0.
+///
+/// # Safety
+/// Every `(at, _)` in `active` must satisfy `usize::from(at) < regions`.
+/// O(n × a) for n values and a active regions.
 #[inline(always)]
-fn blend(values: &mut [f32], deltas: &[f32], regions: usize, active: &[ActiveRegion]) {
+unsafe fn blend(values: &mut [f32], deltas: &[f32], regions: usize, active: &[ActiveRegion]) {
     // Few regions are active at once. A loop whose number of them is fixed
     // saves 5 to 6 % of the instructions of the budget's costliest load.
-    match *active {
-        [] => {}
-        [a] => add_deltas(values, deltas, regions, [a]),
-        [a, b] => add_deltas(values, deltas, regions, [a, b]),
-        [a, b, c] => add_deltas(values, deltas, regions, [a, b, c]),
-        [a, b, c, d] => add_deltas(values, deltas, regions, [a, b, c, d]),
-        _ => add_deltas(values, deltas, regions, active),
+    // SAFETY: caller guarantees every `at` in `active` is `< regions`.
+    unsafe {
+        match *active {
+            [] => {}
+            [a] => add_deltas(values, deltas, regions, [a]),
+            [a, b] => add_deltas(values, deltas, regions, [a, b]),
+            [a, b, c] => add_deltas(values, deltas, regions, [a, b, c]),
+            [a, b, c, d] => add_deltas(values, deltas, regions, [a, b, c, d]),
+            _ => add_deltas(values, deltas, regions, active),
+        }
     }
 }
 
-/// [`blend`]'s loop. Every `at` in `active` must be `< regions` (guaranteed
-/// by `load_active` and `ActiveList::from_regions`). Advances a raw pointer
-/// by `regions` per value to avoid the integer division emitted by
-/// `chunks_exact`. O(n × a) for n values and a active regions.
+/// [`blend`]'s loop. Advances a raw pointer by `regions` per value to avoid
+/// the integer division emitted by `chunks_exact`.
+///
+/// # Safety
+/// Every `(at, _)` in `active` must satisfy `usize::from(at) < regions`.
+/// O(n × a) for n values and a active regions.
 #[inline(always)]
-fn add_deltas(
+unsafe fn add_deltas(
     values: &mut [f32],
     deltas: &[f32],
     regions: usize,
@@ -869,31 +883,12 @@ fn add_deltas(
         return;
     }
     debug_assert!(slice.iter().all(|&(at, _)| usize::from(at) < regions));
-    // SAFETY: `load_active` and `ActiveList::from_regions` only record indices
-    // in `0..regions` (where `regions <= MAX_BLEND_REGIONS = 512`), and we
-    // verified `deltas.len() >= values.len() * regions` above.
-    unsafe { add_deltas_unchecked(values, deltas, regions, active) }
-}
-
-/// Inner loop of [`add_deltas`].
-///
-/// # Safety
-/// `regions > 0`, `deltas.len() >= values.len() * regions`, and every
-/// `(at, _)` in `active` must satisfy `usize::from(at) < regions`.
-/// O(n × a) for n values and a active regions.
-#[inline(always)]
-unsafe fn add_deltas_unchecked(
-    values: &mut [f32],
-    deltas: &[f32],
-    regions: usize,
-    active: impl AsRef<[ActiveRegion]>,
-) {
-    let active = active.as_ref();
     let mut ptr = deltas.as_ptr();
     for value in values {
         let mut sum = *value;
-        for &(at, scalar) in active {
-            // SAFETY: caller guarantees `at < regions` and `ptr..ptr+regions` is in-bounds.
+        for &(at, scalar) in slice {
+            // SAFETY: caller guarantees `at < regions`, and `deltas.len() >= needed`
+            // guarantees `ptr..ptr + regions` is in-bounds for every value.
             sum += unsafe { *ptr.add(usize::from(at)) } * scalar;
         }
         *value = sum;
@@ -929,8 +924,6 @@ struct Machine<'a, S: CffSink> {
     pen: &'a mut S,
     hints: &'a mut Hints,
     hints_valid: bool,
-    /// Whether `bounds` is tracked (always in CFF1; in CFF2 only after stems appear).
-    track_bounds: bool,
     point: Point,
     open: bool,
     stems: usize,
@@ -1022,9 +1015,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
     fn move_by(&mut self, dx: f32, dy: f32) {
         let [x, y] = [self.point[0] + dx, self.point[1] + dy];
         self.point = [x, y];
-        if self.track_bounds {
-            self.bounds.grow(x, y);
-        }
+        self.bounds.grow(x, y);
         self.pen.move_to(x, y);
         self.open = true;
     }
@@ -1036,7 +1027,6 @@ impl<'a, S: CffSink> Machine<'a, S> {
         let mut path = Path {
             point: self.point,
             bounds: self.bounds,
-            track_bounds: self.track_bounds,
             open: self.open,
             pen: self.pen,
         };
@@ -1059,9 +1049,6 @@ impl<'a, S: CffSink> Machine<'a, S> {
         let len = self.width(values, len, 0, true);
         let pairs = values[..len].as_chunks().0;
         self.stems += pairs.len();
-        if self.stems > 0 {
-            self.track_bounds = true;
-        }
         self.mask_len = self.stems.div_ceil(8);
         let mut edge = 0.0;
         for &[from, width] in pairs {
@@ -1149,7 +1136,9 @@ impl<'a, S: CffSink> Machine<'a, S> {
         }
         if n > 0 {
             let active = self.cached_active.unwrap_or(self.active.as_slice());
-            blend(values, deltas, k, active);
+            // SAFETY: both `load_active` and `ActiveList::from_regions` only
+            // record region indices in `0..k` (with `k <= MAX_BLEND_REGIONS`).
+            unsafe { blend(values, deltas, k, active) };
         }
         Ok(base + n)
     }
@@ -1324,8 +1313,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
         let local = Subrs::new(self.local, self.local_subrs);
         let global = Subrs::new(self.source.cff.global_subrs, None);
         // Where the callers of the current subroutine go on.
-        let mut callers = [const { MaybeUninit::<Code>::uninit() }; MAX_SUBR_DEPTH as usize];
-        let mut depth = 0usize;
+        let mut callers = CallStack::new();
         // The operands on the stack.
         let mut len = 0;
         loop {
@@ -1334,7 +1322,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
             }
             if code.at >= code.end {
                 // The charstring ran out: a subroutine returns.
-                match leave(&callers, &mut depth) {
+                match callers.leave() {
                     Some(caller) => code = caller,
                     None => return Ok(()),
                 }
@@ -1360,7 +1348,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
                 if CFF2 && numbers >= rest {
                     *left -= rest;
                     len += rest as usize;
-                    match leave(&callers, &mut depth) {
+                    match callers.leave() {
                         Some(caller) => code = caller,
                         None => return Ok(()),
                     }
@@ -1383,7 +1371,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
                     let number = i32::from(bytes[numbers as usize - 1]) - 139;
                     match op {
                         10 => {
-                            enter(&mut callers, &mut depth, code)?;
+                            callers.enter(code)?;
                             code = local.code(data, number)?;
                             len -= 1;
                             continue;
@@ -1428,7 +1416,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
                     let Some(top) = len.checked_sub(1) else {
                         return Err(Error::Malformed("callsubr without an index"));
                     };
-                    enter(&mut callers, &mut depth, code)?;
+                    callers.enter(code)?;
                     let number = values[top] as i32;
                     code = if op == 10 {
                         local.code(data, number)?
@@ -1832,6 +1820,32 @@ pub mod tests {
         ]);
         let table = cff1(&[vec![14], glyph], &[], &[]);
         let (_, hints) = run(&table, false, 1, &[]).unwrap();
+        assert_eq!(
+            hints.stems,
+            [Stem {
+                horizontal: true,
+                position: 100.0,
+                width: 0.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn clamps_cff2_stems_declared_after_drawing_to_full_glyph_bounds() {
+        // 0 0 rmoveto 0 100 rlineto 300 50 hstem (CFF2, no endchar)
+        let glyph = code(&[
+            n(0),
+            n(0),
+            vec![21],
+            n(0),
+            n(100),
+            vec![5],
+            n(300),
+            n(50),
+            vec![1],
+        ]);
+        let table = cff2(&[vec![], glyph]);
+        let (_, hints) = run(&table, true, 1, &[]).unwrap();
         assert_eq!(
             hints.stems,
             [Stem {

@@ -428,7 +428,7 @@ pub(crate) fn outline_lazy<'a, V: FnOnce() -> Option<Metrics<'a>>>(
     {
         let mut budget = Budget::new(*work);
         if let Some(result) =
-            try_outline_stack(&source.hmtx, glyph, &data, scratch, pen, &mut budget).transpose()
+            try_outline_stack(&source.hmtx, glyph, &data, pen, &mut budget).transpose()
         {
             *work = budget.work;
             return result;
@@ -447,7 +447,6 @@ fn try_outline_stack(
     hmtx: &Metrics<'_>,
     glyph: u16,
     data: &glyf::Glyph,
-    _scratch: &mut Scratch,
     pen: &mut Pen,
     budget: &mut Budget,
 ) -> Result<Option<()>> {
@@ -1741,6 +1740,7 @@ impl SlotMap for &Mapping {
 /// commands per non-empty contour (`1` move + `<= points.len()` segments +
 /// `1` close).
 struct SlotSink<M: SlotMap> {
+    start: *mut MaybeUninit<Command>,
     cur: *mut MaybeUninit<Command>,
     end: *mut MaybeUninit<Command>,
     map: M,
@@ -1752,14 +1752,19 @@ impl<M: SlotMap> SlotSink<M> {
         let cur = slots.as_mut_ptr();
         // SAFETY: `slots.len()` elements from `cur` is one-past-the-end.
         let end = unsafe { cur.add(slots.len()) };
-        Self { cur, end, map }
+        Self {
+            start: cur,
+            cur,
+            end,
+            map,
+        }
     }
 
-    /// Number of initialised commands written from `start`. O(1).
+    /// Number of initialised commands written since construction. O(1).
     #[inline(always)]
-    fn written_since(&self, start: *mut MaybeUninit<Command>) -> usize {
-        // SAFETY: `self.cur` starts at `start` and only advances within reserved slots.
-        unsafe { self.cur.offset_from(start) as usize }
+    fn written(&self) -> usize {
+        // SAFETY: `self.cur` starts at `self.start` and only advances within reserved slots.
+        unsafe { self.cur.offset_from(self.start) as usize }
     }
 }
 
@@ -1862,7 +1867,6 @@ fn draw_slots_slice<M: SlotMap>(
     // A contour draws a move, at most a command per point, and a close.
     let count = ends.last().copied().unwrap_or(0);
     let slots = pen.spare(count + 2 * ends.len());
-    let start = slots.as_mut_ptr();
     let mut sink = SlotSink::new(slots, map);
     let mut begin = 0;
     for &end in ends {
@@ -1874,7 +1878,7 @@ fn draw_slots_slice<M: SlotMap>(
         }
         draw_contour(contour_pts, contour_flags, &mut sink);
     }
-    let written = sink.written_since(start);
+    let written = sink.written();
     // SAFETY: `SlotSink` only advances `cur` immediately after initialising
     // each slot, and nothing else touched `pen.out` before `finish_slots`.
     unsafe {

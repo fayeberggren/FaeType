@@ -480,8 +480,10 @@ struct CffSource<'a> {
     local_subrs: Option<&'a [cff::Code]>,
 }
 
-/// Parses and caches a face's CFF table on first use, logging a malformed one.
-/// O(as for [`Cff::parse`]).
+/// Parses and caches a face's CFF table on first use (along with its validated
+/// variation store offset and, for single-font tables, Private DICT 0's local
+/// subroutine ranges when there are at most 256), logging a malformed table.
+/// O(as for [`Cff::parse`], plus O(s) once for s <= 256 cached local subrs).
 #[cold]
 fn parse_cff<'a>(
     read: &'a OnceLock<Option<Box<ParsedCff>>>,
