@@ -20,14 +20,6 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh`, then `luajit $RIVALS_DIR/bar.lua` on the new file in `results/` (its last line counts the rows behind)
 - **Found:** 21/12/2026
 
-### #332 — FæType: drawings with wide or nested drop/inner shadows are refused above about 2.560 px, though resvg, Skia and librsvg draw them
-- **Severity:** 3/10 (Low — only at large sizes, but the whole picture is lost)
-- **Where:** `paint::MEMORY` (64 MiB of layers and images), which `svg::Limits` cannot raise
-- **Problem:** a filter that reads its source both through a blur and unblurred (such as a drop or inner shadow) holds up to 6,2 σ rows of the source between the blur and the composite, which passes the 64 MiB limit when σ is hundreds of pixels across a 4.096 px picture. Of the comparison's 358 SVG documents at 4.096 px, five fail with "picture layers and images over their memory limit": `shadow/vscode-icon` (drawn up to 2.560 px, refused from 3.072 px; nested shadows of σ = 64 and 149 px at 4.096 px) and four GIMP icons (`shadow/gimp-tool-by-color-select`, `shadow/gimp-tool-heal`, `shadow/gimp-tool-posterize`, `shadow/gimp-tool-threshold`; σ = 341 px at 4.096 px).
-- **Fix:** suggested: let `paint::MEMORY` grow with the picture's own size, let `svg::Limits` raise it, or draw a wide shadow's unblurred source a second time instead of buffering 6,2 σ rows
-- **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh "" 'pictures-shadow-4096 '` (prints "faetype refuses" while it is true)
-- **Found:** 24/12/2026
-
 ### #118 — FæType: curves take more points than they need, and two operations lie near their budget ceilings
 - **Severity:** 2/10 (Low)
 - **Where:** `src/flatten.rs` (`Pieces::new`), `tests/data/budgets.txt`
