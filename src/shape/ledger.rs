@@ -10,7 +10,7 @@ use crate::lookup::Seed;
 /// of up to 2.000 random keys come out 0 to 6 % larger than with 64.
 const REACH: usize = 32;
 
-/// The places of a ledger's first size.
+/// The default places of a ledger's first size.
 const FIRST: usize = 16;
 
 /// Answers of 4 bytes by keys of 4 bytes, by open addressing with linear
@@ -21,6 +21,8 @@ pub(super) struct Ledger {
     /// Keys and values, at most three quarters full.
     places: Vec<[u32; 2]>,
     held: usize,
+    /// Initial slot count when first allocated (power/multiple tuned to expected load).
+    first: u16,
     /// Odd and random, so that no text can crowd its keys together.
     multiplier: u64,
 }
@@ -28,9 +30,15 @@ pub(super) struct Ledger {
 impl Ledger {
     /// An empty ledger, which allocates at the first put.
     pub fn new(seed: Seed) -> Ledger {
+        Ledger::with_first(seed, FIRST)
+    }
+
+    /// An empty ledger whose first allocation holds `first` slots.
+    pub fn with_first(seed: Seed, first: usize) -> Ledger {
         Ledger {
             places: Vec::new(),
             held: 0,
+            first: first.max(FIRST) as u16,
             multiplier: seed.mix().finish() | 1,
         }
     }
@@ -117,7 +125,7 @@ impl Ledger {
             return false;
         }
         let mut grown = Ledger {
-            places: vec![[0; 2]; FIRST.max(size + size / 2)],
+            places: vec![[0; 2]; usize::from(self.first).max(size + size / 2)],
             ..*self
         };
         for entry in self.places.iter().filter(|entry| entry[0] != 0) {

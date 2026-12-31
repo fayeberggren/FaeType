@@ -127,14 +127,14 @@ enum FastRead {
 }
 
 /// Estimates glyph count in O(1) from the first UTF-8 lead byte without scanning `text`.
+/// Uses `len / 2 + 1` for non-ASCII so 2-byte scripts and 3-byte scripts with ASCII spaces
+/// fit without reallocating.
 #[inline(always)]
 fn estimate_glyphs(len: usize, first: u8) -> usize {
     if first < 0x80 {
         len
-    } else if first < 0xE0 {
-        len / 2 + 1
     } else {
-        (len / 3 + 1).max(4)
+        (len / 2 + 1).max(4)
     }
 }
 
@@ -161,10 +161,13 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         if (prev | b) >= dim {
             return FastRead::Fallback;
         }
-        let v = fast[(prev << shift) | b];
-        if v == FAST_UNKNOWN {
-            return FastRead::Miss;
-        }
+        let v = match fast[(prev << shift) | b] {
+            FAST_UNKNOWN => match pieces.link_of_sides(prev as Number, b as Number) {
+                Some(link) => FAST_SIDE | link.value(),
+                None => return FastRead::Miss,
+            },
+            hit => hit,
+        };
         if (v >> 30) == 1 {
             return FastRead::Fallback;
         }
@@ -206,10 +209,13 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         if prev >= dim {
             return FastRead::Fallback;
         }
-        let v = fast[(prev << shift) | usize::from(EDGE)];
-        if v == FAST_UNKNOWN {
-            return FastRead::Miss;
-        }
+        let v = match fast[(prev << shift) | usize::from(EDGE)] {
+            FAST_UNKNOWN => match pieces.link_of_sides(prev as Number, EDGE) {
+                Some(link) => FAST_SIDE | link.value(),
+                None => return FastRead::Miss,
+            },
+            hit => hit,
+        };
         if (v >> 30) == 1 {
             return FastRead::Fallback;
         }
@@ -264,10 +270,13 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> FastRead {
         if (prev | b) >= dim {
             return FastRead::Fallback;
         }
-        let v = fast[(prev << shift) | b];
-        if v == FAST_UNKNOWN {
-            return FastRead::Miss;
-        }
+        let v = match fast[(prev << shift) | b] {
+            FAST_UNKNOWN => match pieces.link_of_sides(prev as Number, b as Number) {
+                Some(link) => FAST_SIDE | link.value(),
+                None => return FastRead::Miss,
+            },
+            hit => hit,
+        };
         if (v >> 30) == 1 {
             return FastRead::Fallback;
         }
@@ -330,7 +339,8 @@ pub(super) fn put_together(
     }
     let run = asked.run;
     let text = &run.text[run.range.clone()];
-    let mut glyphs = Vec::with_capacity(text.chars().count());
+    let first = text.as_bytes().first().copied().unwrap_or(0);
+    let mut glyphs = Vec::with_capacity(estimate_glyphs(text.len(), first));
     let mut walk = Walk::START;
     // Where it stood at each unknown place so far and in front of the piece before it.
     let mut stops: Vec<Point> = Vec::new();
@@ -401,13 +411,14 @@ pub(super) fn put_together(
         learnt.quiet = 0;
     } else {
         learnt.quiet = learnt.quiet.saturating_add(1);
-        if let Some(pieces) = learnt.pieces.as_deref_mut()
-            && (pieces.fast_dirty || pieces.fast_shift == 0)
-            && learnt.quiet >= 1
-        {
-            pieces.rebuild_fast_links();
-        }
         if learnt.quiet >= 4 {
+            if let Some(pieces) = learnt.pieces.as_deref_mut()
+                && (pieces.fast_dirty
+                    || pieces.fast_shift == 0
+                    || (pieces.fast_shift < 6 && pieces.list.len() > (1usize << pieces.fast_shift)))
+            {
+                pieces.rebuild_fast_links();
+            }
             learnt.held = None;
         }
     }
@@ -641,6 +652,10 @@ fn emit_piece(
 struct Numbers {
     /// First block index covered by the flat `near` window (`near[i]` holds block `near_base + i`).
     near_base: usize,
+    /// Inline slot for space (`U+0020`, plain `0x20` or formed `0x200`), which appears across
+    /// every script's prose even when outside the script's `near` window.
+    space_key: u32,
+    space: Number,
     /// Script-windowed flat array of up to [`NEAR_WINDOW`] blocks (at most 512 B);
     /// keys outside this window live in `far`.
     near: Vec<u16>,
@@ -657,6 +672,8 @@ impl Numbers {
     fn new(seed: Seed) -> Numbers {
         Numbers {
             near_base: 0,
+            space_key: u32::MAX,
+            space: 0,
             near: Vec::new(),
             far: Ledger::new(seed),
             blocks: vec![[0; 16]],
@@ -672,6 +689,9 @@ impl Numbers {
     /// The number of the letter with the key `key`, 0 if it has none. O(1).
     #[inline(always)]
     fn get(&self, key: u32) -> Number {
+        if key == self.space_key {
+            return self.space;
+        }
         let idx = (key as usize >> 4).wrapping_sub(self.near_base);
         let block = match self.near.get(idx) {
             Some(&block) => block.into(),
@@ -683,6 +703,19 @@ impl Numbers {
     /// Gives a letter its number. False if there is no room. O(1), but for the
     /// blocks before a new one.
     fn put(&mut self, key: u32, number: Number) -> bool {
+        if key == self.space_key {
+            self.space = number;
+            return true;
+        }
+        if self.space_key == u32::MAX && (key == 0x20 || key == 0x200) {
+            let at = key as usize >> 4;
+            let in_near = !self.near.is_empty() && at.wrapping_sub(self.near_base) < NEAR_WINDOW;
+            if !in_near {
+                self.space_key = key;
+                self.space = number;
+                return true;
+            }
+        }
         let at = key as usize >> 4;
         let idx = at.wrapping_sub(self.near_base);
         let known = match self.near.get(idx) {
@@ -723,10 +756,8 @@ pub(super) struct Pieces {
     fast_links: Box<[u32]>,
     /// Log2 dimension of `fast_links` (`4`, `5`, or `6`), or `0` when inactive.
     fast_shift: u8,
-    /// True after any mutation to `links` or piece `sides` until rebuilt.
+    /// True after any mutation that invalidates `fast_links` until rebuilt.
     fast_dirty: bool,
-    /// True once any side-keyed (`SIDES`) entry has been inserted into `links`.
-    has_side_links: bool,
     /// What a lesson tells of each side, from the number behind [`EDGE`] on.
     sides: Sets,
     list: Vec<Piece>,
@@ -866,11 +897,10 @@ impl Pieces {
         };
         Pieces {
             letters: Numbers::new(seed),
-            links: Ledger::new(seed),
+            links: Ledger::with_first(seed, 64),
             fast_links: Box::new([]),
             fast_shift: 0,
             fast_dirty: false,
-            has_side_links: false,
             sides: Sets::new(seed),
             list: vec![Piece::default(), edge],
             glyphs: Vec::new(),
@@ -894,9 +924,25 @@ impl Pieces {
         self.fast_dirty = true;
     }
 
+    /// Writes a direct link into `fast_links` in O(1) when active and in bounds.
+    #[inline(always)]
+    fn fast_set_direct(&mut self, first: Number, second: Number, value: u32) {
+        let shift = self.fast_shift;
+        if shift == 0 {
+            return;
+        }
+        let dim = 1usize << shift;
+        let a = usize::from(first & !SHUT);
+        let b = usize::from(second & !SHUT);
+        if (a | b) < dim {
+            self.fast_links[(a << shift) | b] = value;
+        }
+    }
+
     /// Populates the L1d-resident 2D `fast_links` matrix for pieces `< dim` (`dim` in {16, 32, 64}).
-    /// Direct links overwrite side/shut links so the matrix is exact for both read-only and
-    /// learning walks. Skips allocation if it would exceed `self.most`. O(n² + |links|).
+    /// Populates shut-pair links (pure bit checks, zero hashes) and scatters direct links from
+    /// `self.links` so rebuilds stay O(n² bit checks + |links|) with zero `Ledger::get` probing.
+    /// Side-keyed links remain [`FAST_UNKNOWN`] and fall through to `link_of_sides`.
     pub(super) fn rebuild_fast_links(&mut self) {
         let n = self.list.len().min(64);
         if n <= 2 {
@@ -921,35 +967,23 @@ impl Pieces {
         } else {
             self.fast_links.fill(FAST_UNKNOWN);
         }
-        // Pass 1: shut-pair and side-keyed links.
+        // Pass 1: shut-pair links (zero hashing).
         for a in 1..n {
             let s0 = self.list[a].sides[1];
-            if s0 == 0 {
+            if s0 & SHUT == 0 {
                 continue;
             }
-            let a_shut_both = s0 & SHUT != 0 && self.list[a].sides[0] & SHUT != 0;
+            let a_shut_both = self.list[a].sides[0] & SHUT != 0;
             let row = a << shift;
-            if s0 & SHUT != 0 {
-                for b in 1..n {
-                    let b_s0 = self.list[b].sides[0];
-                    if b_s0 & SHUT != 0 {
-                        let both_shut = a_shut_both && self.list[b].sides[1] & SHUT != 0;
-                        self.fast_links[row | b] = if both_shut { 0 } else { FAST_SIDE };
-                    }
-                }
-            } else if self.has_side_links {
-                for b in 1..n {
-                    let b_s0 = self.list[b].sides[0];
-                    if b_s0 != 0
-                        && b_s0 & SHUT == 0
-                        && let Some(value) = self.links.get(SIDES | key(s0, b_s0))
-                    {
-                        self.fast_links[row | b] = FAST_SIDE | value;
-                    }
+            for b in 1..n {
+                let b_s0 = self.list[b].sides[0];
+                if b_s0 & SHUT != 0 {
+                    let both_shut = a_shut_both && self.list[b].sides[1] & SHUT != 0;
+                    self.fast_links[row | b] = if both_shut { 0 } else { FAST_SIDE };
                 }
             }
         }
-        // Pass 2: scatter direct links so they always take precedence over side links.
+        // Pass 2: scatter direct links so they always take precedence over shut links.
         for (k, value) in self.links.iter() {
             if k & SIDES == 0 {
                 let a = (k >> 16) as usize;
@@ -978,6 +1012,15 @@ impl Pieces {
         } else {
             None
         }
+    }
+
+    /// What is known of these two pieces themselves directly from `links`, bypassing `fast_links`. O(1).
+    #[inline(always)]
+    fn link_ledger(&self, first: Number, second: Number) -> Option<Link> {
+        if first & second & SHUT != 0 {
+            return Some(APART);
+        }
+        self.links.get(key(first, second)).map(Link::read)
     }
 
     /// What is known of these two pieces themselves. O(1).
@@ -1062,7 +1105,7 @@ impl Pieces {
                 if !self.links.put(key(first, second), link) {
                     return None;
                 }
-                self.invalidate_fast();
+                self.fast_set_direct(first, second, link);
                 number
             }
             known => known,
@@ -1103,16 +1146,14 @@ impl Pieces {
         }
         if shut && (at == 0 || piece.flags & JOINS == 0) {
             piece.sides[at] = SHUT;
-            self.invalidate_fast();
         }
-        let has_side = side.is_some_and(|fill| fill(side_bytes, side_words));
-        if has_side
+        let told = side.is_some_and(|fill| fill(side_bytes, side_words));
+        if told
             && !self.is_full()
             && let Some(side) = self.sides.keep(side_words)
             && side < SHUT - EDGE - 1
         {
             self.list[usize::from(number & !SHUT)].sides[at] |= side + EDGE + 1;
-            self.invalidate_fast();
         }
     }
 
@@ -1144,15 +1185,13 @@ impl Pieces {
         if own {
             self.list[usize::from(pieces[0] & !SHUT)].flags |= LEADS;
         }
+        let value = link.value();
         let key = match own {
             true => key(pieces[0], pieces[1]),
-            false => {
-                self.has_side_links = true;
-                SIDES | key(sides[0], sides[1])
-            }
+            false => SIDES | key(sides[0], sides[1]),
         };
-        if self.links.put(key, link.value()) {
-            self.invalidate_fast();
+        if self.links.put(key, value) && own {
+            self.fast_set_direct(pieces[0], pieces[1], value);
         }
     }
 
@@ -1269,7 +1308,7 @@ impl<'a> Steps<'a> {
     /// The next piece, which goes on as far as its letters are known to join.
     /// O(its letters).
     #[inline(always)]
-    fn next(&mut self) -> Step {
+    fn next_with<const FAST: bool>(&mut self) -> Step {
         let Steps {
             pieces,
             at,
@@ -1278,12 +1317,16 @@ impl<'a> Steps<'a> {
             before,
             ..
         } = *self;
+        let lookup = |a: Number, b: Number| match FAST {
+            true => pieces.link(a, b),
+            false => pieces.link_ledger(a, b),
+        };
         let mut grown = false;
         let (behind, number, ahead) = loop {
             let (behind, number) = self.letter();
             // Most pieces of more letters are known by their sides alone.
             let leads = !grown || pieces.list[usize::from(own)].leads();
-            let ahead = leads.then(|| pieces.link(own, number)).flatten();
+            let ahead = leads.then(|| lookup(own, number)).flatten();
             if let Some(Link::Joined(joined)) = ahead {
                 (own, grown) = (joined, true);
                 if behind < self.end {
@@ -1293,26 +1336,24 @@ impl<'a> Steps<'a> {
             break (behind, number, ahead);
         };
         if grown && before != 0 {
-            if let Some(v) = pieces.fast_get(before, own) {
-                link = (v != FAST_UNKNOWN).then(|| Link::read(v & !FAST_SIDE));
-            } else {
-                link = pieces.link_of_sides(before, own);
-                link = link.or_else(|| pieces.link(before, own));
-            }
+            link = pieces.link_of_sides(before, own);
+            link = link.or_else(|| lookup(before, own));
         }
         (self.at, self.own, self.link, self.before) = (behind, number, ahead, own);
-        let resolved_link = link.or_else(|| match pieces.fast_get(before, own) {
-            Some(v) => (v != FAST_UNKNOWN).then(|| Link::read(v & !FAST_SIDE)),
-            None => pieces.link_of_sides(before, own),
-        });
         Step {
             at,
             end: behind,
             own,
             piece: pieces.list[usize::from(own & !SHUT)],
-            link: resolved_link,
+            link: link.or_else(|| pieces.link_of_sides(before, own)),
             open: ahead.is_none(),
         }
+    }
+
+    /// The next piece, using `fast_links` when active. O(its letters).
+    #[inline(always)]
+    fn next(&mut self) -> Step {
+        self.next_with::<true>()
     }
 
     /// Puts the glyphs of the pieces behind `out`, in the order of the text, and takes
@@ -1320,6 +1361,21 @@ impl<'a> Steps<'a> {
     /// of the last piece that may still turn out to go on. O(letters + glyphs).
     #[inline(always)]
     fn put(
+        self,
+        down: bool,
+        walk: &mut Walk,
+        out: &mut Vec<ShapedGlyph>,
+        doubt: &mut Option<Point>,
+    ) -> Result<(), Stop> {
+        if self.pieces.fast_shift != 0 {
+            self.put_with::<true>(down, walk, out, doubt)
+        } else {
+            self.put_with::<false>(down, walk, out, doubt)
+        }
+    }
+
+    #[inline(always)]
+    fn put_with<const FAST: bool>(
         mut self,
         down: bool,
         walk: &mut Walk,
@@ -1330,7 +1386,7 @@ impl<'a> Steps<'a> {
             return Err(Stop::Astray);
         }
         loop {
-            let step = self.next();
+            let step = self.next_with::<FAST>();
             let known = step.piece.is_known();
             let Some(Link::Apart { flag, sum }) = step.link.filter(|_| known) else {
                 return Err(Stop::Unknown { known });
