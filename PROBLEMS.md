@@ -20,13 +20,12 @@ Open development problems, known limits, and performance gaps for FæType. Entri
 - **Check:** `RIVALS_ROUNDS=0 $RIVALS_DIR/run.sh`, then `luajit $RIVALS_DIR/bar.lua` on the new file in `results/` (its last line counts the rows behind)
 - **Found:** 21/12/2026
 
-### #118 — FæType: curves take more points than they need, and two operations lie near their budget ceilings
-- **Severity:** 2/10 (Low)
-- **Where:** `src/flatten.rs` (`Pieces::new`), `tests/data/budgets.txt`
-- **Problem:** only speed; nothing is drawn wrongly.
-  - `Pieces::new` cuts a curve into pieces of equal parameter step by its largest second difference, so a curve whose control points crowd at one end gets more points than its tolerance needs. The heaviest real glyph, 1.042 of noto_flags' CFF build, takes 65.101 points at 4.096 px (a 32nd of the limit).
-  - Two budget rows lie within 2 to 7 % of their ceilings: `math-lookup` (196 of 200 at x86-64-v2) and `shape-cache-hit` (290 of 300 on AArch64), so little can be added to them.
-- **Fix:** suggested: spread a curve's points by its curvature, if that costs less than the points it saves; lower each row when its operation is next made faster.
+### #118 — FæType: two budget rows lie within 9–11 % of their ceilings
+- **Severity:** 1/10 (Low)
+- **Where:** `tests/data/budgets.txt`
+- **Problem:** only headroom; nothing is drawn wrongly.
+  - `math-lookup` is at `178` of `200` on x86-64-v2 (`161` on v3, `170` on ARM), and `shape-cache-hit` is at `273` of `300` on x86-64-v3 (`267` on v2), leaving modest room before a ceiling check trips.
+- **Fix:** lower each row when its operation is next made faster.
 - **Check:** `grep -E '^(math-lookup|shape-cache-hit) ' tests/data/budgets.txt`
 - **Found:** 16/12/2026
 
