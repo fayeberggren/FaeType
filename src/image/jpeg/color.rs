@@ -26,6 +26,239 @@ pub(super) fn convert(space: ColorSpace, samples: [&[u8]; 4], pixels: &mut [u8])
     });
 }
 
+/// Fuses 4:2:0 or 4:2:2 triangle chroma upsampling with JFIF 1.02 YCbCr→RGBA8
+/// conversion across an entire row in a single dispatch. `y_row` starts at
+/// sample 0 (with ≥ 32 readable bytes past the last chunk start); chroma rows
+/// start at sample −1 (with ≥ 18 readable bytes past each `cx = 16 * chunk`).
+/// Bit-exact with separate `upsample::Across` + [`convert`]. O(pixels).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convert_420_row(
+    y_row: &[u8],
+    cb_near: &[u8],
+    cb_far: &[u8],
+    cr_near: &[u8],
+    cr_far: &[u8],
+    add: [u16; 2],
+    pixels: &mut [u8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2 {
+        // SAFETY: `Kernel::chosen()` only reports `Level::Avx2` on AVX2 CPUs.
+        return unsafe {
+            convert_420_row_avx2(y_row, cb_near, cb_far, cr_near, cr_far, add, pixels)
+        };
+    }
+    convert_420_row_scalar(y_row, cb_near, cb_far, cr_near, cr_far, add, pixels);
+}
+
+/// Portable scalar fallback for [`convert_420_row`]. O(pixels).
+#[allow(clippy::too_many_arguments)]
+fn convert_420_row_scalar(
+    y_row: &[u8],
+    cb_near: &[u8],
+    cb_far: &[u8],
+    cr_near: &[u8],
+    cr_far: &[u8],
+    add: [u16; 2],
+    pixels: &mut [u8],
+) {
+    let n = pixels.len() / 4;
+    let upsample = |near: &[u8], far: &[u8], cx: usize| -> [u8; 2] {
+        let sl = 3 * u16::from(near[cx]) + u16::from(far[cx]);
+        let sm = 3 * u16::from(near[cx + 1]) + u16::from(far[cx + 1]);
+        let sr = 3 * u16::from(near[cx + 2]) + u16::from(far[cx + 2]);
+        [
+            ((3 * sm + sl + add[0]) >> 4) as u8,
+            ((3 * sm + sr + add[1]) >> 4) as u8,
+        ]
+    };
+    for i in 0..n {
+        let cx = i / 2;
+        let side = i % 2;
+        let y = i32::from(y_row[i]);
+        let cb = i32::from(upsample(cb_near, cb_far, cx)[side]) - 128;
+        let cr = i32::from(upsample(cr_near, cr_far, cx)[side]) - 128;
+        let r = (y + ((91_881 * cr + (1 << 15)) >> 16)).clamp(0, 255) as u8;
+        let g = (y + ((-22_554 * cb - 46_802 * cr + (1 << 15)) >> 16)).clamp(0, 255) as u8;
+        let b = (y + ((116_130 * cb + (1 << 15)) >> 16)).clamp(0, 255) as u8;
+        pixels[4 * i..4 * i + 4].copy_from_slice(&[r, g, b, 255]);
+    }
+}
+
+/// AVX2 fused 4:2:0 / 4:2:2 triangle upsample + YCbCr→RGBA8 (32 px / iter,
+/// zero closures, 4 × 32-byte `vperm2i128` stores). O(pixels).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn convert_420_row_avx2(
+    y_row: &[u8],
+    cb_near: &[u8],
+    cb_far: &[u8],
+    cr_near: &[u8],
+    cr_far: &[u8],
+    add: [u16; 2],
+    pixels: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+
+    let zero = _mm256_setzero_si256();
+    let c_neg128 = _mm256_set1_epi16(-128);
+    let c_add0 = _mm256_set1_epi16(add[0] as i16);
+    let c_add1 = _mm256_set1_epi16(add[1] as i16);
+    let c_5 = _mm256_set1_epi16(5);
+    let c_6587 = _mm256_set1_epi16(6_587);
+    let c_green =
+        _mm256_set1_epi32((-11_277i16 as u16 as u32 | ((-23_401i16 as u16 as u32) << 16)) as i32);
+    let c_round14 = _mm256_set1_epi32(1 << 14);
+    let c_neg29884 = _mm256_set1_epi16(-29_884);
+    let c_2 = _mm256_set1_epi16(2);
+    let c_16384 = _mm256_set1_epi16(1 << 14);
+    let opaque = _mm256_set1_epi8(-1);
+
+    macro_rules! upsample_16 {
+        ($near:expr, $far:expr, $cx:expr) => {{
+            // SAFETY: caller guarantees `>= 18` readable bytes past `$cx`.
+            let (nl, nm, nr, fl, fm, fr) = unsafe {
+                (
+                    _mm256_cvtepu8_epi16(_mm_loadu_si128($near.add($cx).cast())),
+                    _mm256_cvtepu8_epi16(_mm_loadu_si128($near.add($cx + 1).cast())),
+                    _mm256_cvtepu8_epi16(_mm_loadu_si128($near.add($cx + 2).cast())),
+                    _mm256_cvtepu8_epi16(_mm_loadu_si128($far.add($cx).cast())),
+                    _mm256_cvtepu8_epi16(_mm_loadu_si128($far.add($cx + 1).cast())),
+                    _mm256_cvtepu8_epi16(_mm_loadu_si128($far.add($cx + 2).cast())),
+                )
+            };
+            let sl = _mm256_add_epi16(_mm256_add_epi16(nl, _mm256_slli_epi16::<1>(nl)), fl);
+            let sm = _mm256_add_epi16(_mm256_add_epi16(nm, _mm256_slli_epi16::<1>(nm)), fm);
+            let sr = _mm256_add_epi16(_mm256_add_epi16(nr, _mm256_slli_epi16::<1>(nr)), fr);
+            let m3 = _mm256_add_epi16(sm, _mm256_slli_epi16::<1>(sm));
+            let even = _mm256_srli_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(m3, sl), c_add0));
+            let odd = _mm256_srli_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(m3, sr), c_add1));
+            (
+                _mm256_add_epi16(_mm256_unpacklo_epi16(even, odd), c_neg128),
+                _mm256_add_epi16(_mm256_unpackhi_epi16(even, odd), c_neg128),
+            )
+        }};
+    }
+
+    macro_rules! ycc_32 {
+        ($i:expr, $out_ptr:expr) => {{
+            let x = $i * 32;
+            let cx = $i * 16;
+            // SAFETY: caller guarantees `>= 32` readable bytes past `x`.
+            let yv = unsafe { _mm256_loadu_si256(y_row.as_ptr().add(x).cast()) };
+            let y0 = _mm256_unpacklo_epi8(yv, zero);
+            let y1 = _mm256_unpackhi_epi8(yv, zero);
+            let (cb0, cb1) = upsample_16!(cb_near.as_ptr(), cb_far.as_ptr(), cx);
+            let (cr0, cr1) = upsample_16!(cr_near.as_ptr(), cr_far.as_ptr(), cx);
+
+            let tw_r0 = _mm256_add_epi16(cr0, cr0);
+            let r0 = _mm256_add_epi16(
+                y0,
+                _mm256_add_epi16(
+                    cr0,
+                    _mm256_mulhi_epi16(
+                        _mm256_add_epi16(_mm256_add_epi16(tw_r0, tw_r0), c_5),
+                        c_6587,
+                    ),
+                ),
+            );
+            let g0a = _mm256_srai_epi32::<15>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_unpacklo_epi16(cb0, cr0), c_green),
+                c_round14,
+            ));
+            let g0b = _mm256_srai_epi32::<15>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_unpackhi_epi16(cb0, cr0), c_green),
+                c_round14,
+            ));
+            let g0 = _mm256_add_epi16(y0, _mm256_packs_epi32(g0a, g0b));
+            let tw_b0 = _mm256_add_epi16(cb0, cb0);
+            let b0 = _mm256_add_epi16(
+                y0,
+                _mm256_add_epi16(
+                    tw_b0,
+                    _mm256_mulhi_epi16(
+                        _mm256_add_epi16(_mm256_mulhi_epi16(tw_b0, c_neg29884), c_2),
+                        c_16384,
+                    ),
+                ),
+            );
+
+            let tw_r1 = _mm256_add_epi16(cr1, cr1);
+            let r1 = _mm256_add_epi16(
+                y1,
+                _mm256_add_epi16(
+                    cr1,
+                    _mm256_mulhi_epi16(
+                        _mm256_add_epi16(_mm256_add_epi16(tw_r1, tw_r1), c_5),
+                        c_6587,
+                    ),
+                ),
+            );
+            let g1a = _mm256_srai_epi32::<15>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_unpacklo_epi16(cb1, cr1), c_green),
+                c_round14,
+            ));
+            let g1b = _mm256_srai_epi32::<15>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_unpackhi_epi16(cb1, cr1), c_green),
+                c_round14,
+            ));
+            let g1 = _mm256_add_epi16(y1, _mm256_packs_epi32(g1a, g1b));
+            let tw_b1 = _mm256_add_epi16(cb1, cb1);
+            let b1 = _mm256_add_epi16(
+                y1,
+                _mm256_add_epi16(
+                    tw_b1,
+                    _mm256_mulhi_epi16(
+                        _mm256_add_epi16(_mm256_mulhi_epi16(tw_b1, c_neg29884), c_2),
+                        c_16384,
+                    ),
+                ),
+            );
+
+            let r = _mm256_packus_epi16(r0, r1);
+            let g = _mm256_packus_epi16(g0, g1);
+            let b = _mm256_packus_epi16(b0, b1);
+            let rg_lo = _mm256_unpacklo_epi8(r, g);
+            let rg_hi = _mm256_unpackhi_epi8(r, g);
+            let ba_lo = _mm256_unpacklo_epi8(b, opaque);
+            let ba_hi = _mm256_unpackhi_epi8(b, opaque);
+            let p0 = _mm256_unpacklo_epi16(rg_lo, ba_lo);
+            let p1 = _mm256_unpackhi_epi16(rg_lo, ba_lo);
+            let p2 = _mm256_unpacklo_epi16(rg_hi, ba_hi);
+            let p3 = _mm256_unpackhi_epi16(rg_hi, ba_hi);
+            // SAFETY: `$out_ptr` has 128 writable bytes.
+            unsafe {
+                _mm256_storeu_si256($out_ptr.cast(), _mm256_permute2x128_si256::<0x20>(p0, p1));
+                _mm256_storeu_si256(
+                    $out_ptr.add(32).cast(),
+                    _mm256_permute2x128_si256::<0x20>(p2, p3),
+                );
+                _mm256_storeu_si256(
+                    $out_ptr.add(64).cast(),
+                    _mm256_permute2x128_si256::<0x31>(p0, p1),
+                );
+                _mm256_storeu_si256(
+                    $out_ptr.add(96).cast(),
+                    _mm256_permute2x128_si256::<0x31>(p2, p3),
+                );
+            }
+        }};
+    }
+
+    let (whole, rest) = pixels.as_chunks_mut::<{ 4 * 32 }>();
+    let mut i = 0;
+    while i < whole.len() {
+        ycc_32!(i, whole[i].as_mut_ptr());
+        i += 1;
+    }
+    if !rest.is_empty() {
+        let mut tail = [0u8; 4 * 32];
+        ycc_32!(i, tail.as_mut_ptr());
+        rest.copy_from_slice(&tail[..rest.len()]);
+    }
+}
+
 /// The arguments of [`convert`].
 struct Convert<'a> {
     space: ColorSpace,
@@ -243,6 +476,33 @@ mod tests {
         // Gray stays gray, then full red.
         assert_eq!(pixel(ColorSpace::YCbCr, [128, 128, 128, 0]), [128; 3]);
         assert_eq!(pixel(ColorSpace::YCbCr, [76, 85, 255, 0]), [254, 0, 0]);
+    }
+
+    #[test]
+    fn converts_420_fused_bit_exact() {
+        let mut seed = 0x51a7_3c91u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 16) as u8
+        };
+        let y_row: Vec<u8> = (0..128 + 32).map(|_| next()).collect();
+        let cb_near: Vec<u8> = (0..64 + 32).map(|_| next()).collect();
+        let cb_far: Vec<u8> = (0..64 + 32).map(|_| next()).collect();
+        let cr_near: Vec<u8> = (0..64 + 32).map(|_| next()).collect();
+        let cr_far: Vec<u8> = (0..64 + 32).map(|_| next()).collect();
+        for width in [1, 3, 17, 32, 33, 64, 99, 128] {
+            for add in [[8, 7], [4, 8]] {
+                let mut got = vec![0u8; width * 4];
+                let mut want = vec![0u8; width * 4];
+                convert_420_row(&y_row, &cb_near, &cb_far, &cr_near, &cr_far, add, &mut got);
+                convert_420_row_scalar(
+                    &y_row, &cb_near, &cb_far, &cr_near, &cr_far, add, &mut want,
+                );
+                assert_eq!(got, want, "width={width} add={add:?}");
+            }
+        }
     }
 
     #[test]

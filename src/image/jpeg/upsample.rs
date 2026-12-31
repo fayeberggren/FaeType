@@ -72,6 +72,24 @@ impl<'a> Line<'a> {
         Line { near, far, filter }
     }
 
+    /// Returns the raw sample row starting at column 0 when this component is
+    /// unsubsampled (`Filter::Repeat(1)`), or `None` otherwise. O(1).
+    pub(super) fn plain_row(&self) -> Option<&'a [u8]> {
+        match self.filter {
+            Filter::Repeat(1) => Some(&self.near[1..]),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw `(near, far, add)` slices for a fused horizontal-and-vertical
+    /// triangle filter (`2:1` or `2:2`), or `None` for other filters. O(1).
+    pub(super) fn across_rows(&self) -> Option<(&'a [u8], &'a [u8], [u16; 2])> {
+        match self.filter {
+            Filter::Across(add) => Some((self.near, self.far, add)),
+            _ => None,
+        }
+    }
+
     /// Its `count` pixels from `x` on, a multiple of [`STEP`], and as many more as
     /// fill the last 32, which may be any: made in `room` where they are not
     /// samples themselves. O(`count`).

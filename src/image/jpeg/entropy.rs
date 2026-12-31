@@ -63,19 +63,21 @@ impl Block {
     }
 }
 
-/// Codes decode by one look-up of this many bits, and the numbers after them
-/// too when both fit.
-const LOOKAHEAD: u32 = 9;
+/// Default look-up width (9 bits for small images, 10 bits for `>= 4 KiB`).
+pub(super) const LOOKAHEAD_SMALL: u32 = 9;
+pub(super) const LOOKAHEAD_LARGE: u32 = 10;
 
 /// A Huffman table (annex C) built for decoding, whose symbols are a run and
 /// the size of a number.
 pub(super) struct Table {
-    /// What the next [`LOOKAHEAD`] bits start with: in bits 16 to 31 the number,
+    /// What the next `bits` bits start with: in bits 16 to 31 the number,
     /// in bits 8 to 15 one more than its run, and in bits 0 to 7 the length of it
     /// and its code. Where the number has no bits, or does not fit, it is 0, and
     /// bits 8 to 15 hold the symbol and bits 0 to 7 the code's length. 0 for a
     /// longer code.
-    lookup: [u32; 1 << LOOKAHEAD],
+    lookup: Box<[u32]>,
+    bits: u32,
+    shift: u32,
     /// For each length from 1 to 16, the largest code of that length, or
     /// −1, and the offset from a code to its symbol's index.
     max_code: [i32; 17],
@@ -97,10 +99,15 @@ pub(super) fn extended(bits: u32, size: u32) -> i32 {
 
 impl Table {
     /// Builds a table from a DHT segment's 16 counts of codes per length
-    /// and its symbols, rejecting counts that overflow a length or make a
-    /// code of all ones, and DC symbols past 15.
-    /// O(symbols + 2^9).
-    pub(super) fn new(counts: &[u8; 16], symbols: &[u8], dc: bool) -> Result<Table, Error> {
+    /// and its symbols with a `lookahead`-bit primary table, rejecting counts
+    /// that overflow a length or make a code of all ones, and DC symbols past 15.
+    /// O(symbols + 2^lookahead).
+    pub(super) fn new(
+        counts: &[u8; 16],
+        symbols: &[u8],
+        dc: bool,
+        lookahead: u32,
+    ) -> Result<Table, Error> {
         if counts.iter().map(|&n| n as usize).sum::<usize>() != symbols.len() || symbols.len() > 256
         {
             return Err(Error::Corrupt("invalid Huffman table"));
@@ -109,7 +116,9 @@ impl Table {
             return Err(Error::Corrupt("invalid Huffman table"));
         }
         let mut table = Table {
-            lookup: [0; 1 << LOOKAHEAD],
+            lookup: vec![0; 1 << lookahead].into_boxed_slice(),
+            bits: lookahead,
+            shift: 64 - lookahead,
             max_code: [-1; 17],
             offset: [0; 17],
             symbols: [0; 256],
@@ -129,10 +138,10 @@ impl Table {
                 if code >= 1 << length {
                     return Err(Error::Corrupt("invalid Huffman table"));
                 }
-                if length as u32 <= LOOKAHEAD {
+                if length as u32 <= lookahead {
                     for &symbol in &symbols[index as usize..][..count as usize] {
-                        let after = &mut table.lookup[filled..][..1 << (LOOKAHEAD - length as u32)];
-                        fill(after, symbol, length as u32);
+                        let after = &mut table.lookup[filled..][..1 << (lookahead - length as u32)];
+                        fill(after, symbol, length as u32, lookahead);
                         filled += after.len();
                     }
                 }
@@ -143,11 +152,11 @@ impl Table {
         Ok(table)
     }
 
-    /// The entry, as in `lookup`, of the code of more than [`LOOKAHEAD`] bits
+    /// The entry, as in `lookup`, of the code of more than `self.bits` bits
     /// that `word` starts with, 0 when none does. O(16).
     #[inline(never)]
     fn longer(&self, word: u64) -> u32 {
-        for length in LOOKAHEAD as usize + 1..=16 {
+        for length in self.bits as usize + 1..=16 {
             let code = (word >> (64 - length)) as i32;
             if code <= self.max_code[length] {
                 let symbol = self.symbols[(code + self.offset[length]) as usize];
@@ -159,7 +168,7 @@ impl Table {
 
     /// Decodes a symbol: one more than its run, and the number after it, 0 where
     /// that has no bits. Leaves at least 1 bit available. O(1), or O(16) for codes
-    /// over 9 bits.
+    /// over `self.bits` bits.
     #[inline(always)]
     pub(super) fn decode(&self, reader: &mut BitReader) -> Result<(u8, i32), Error> {
         let entry = self.start(reader);
@@ -175,7 +184,7 @@ impl Table {
     #[inline(always)]
     fn start(&self, reader: &mut BitReader) -> u32 {
         reader.need();
-        let entry = self.lookup[(reader.word >> (64 - LOOKAHEAD)) as usize];
+        let entry = self.lookup[(reader.word >> self.shift) as usize];
         reader.consume(entry & 0xff);
         entry
     }
@@ -216,13 +225,13 @@ fn unresolved(symbol: u8, length: u32) -> u32 {
 
 /// Fills the `entries` of [`Table::lookup`] that start with `symbol`'s code of
 /// `length` bits. O(entries).
-fn fill(entries: &mut [u32], symbol: u8, length: u32) {
+fn fill(entries: &mut [u32], symbol: u8, length: u32, lookahead: u32) {
     let (run, size) = (u32::from(symbol >> 4), u32::from(symbol & 15));
-    if size == 0 || length + size > LOOKAHEAD {
+    if size == 0 || length + size > lookahead {
         entries.fill(unresolved(symbol, length));
         return;
     }
-    let numbers = entries.chunks_exact_mut(1 << (LOOKAHEAD - length - size));
+    let numbers = entries.chunks_exact_mut(1 << (lookahead - length - size));
     for (bits, entries) in numbers.enumerate() {
         let number = extended(bits as u32, size) as u32;
         entries.fill(number << 16 | (run + 1) << 8 | (length + size));
@@ -408,7 +417,7 @@ impl<'a> BitReader<'a> {
 }
 
 /// Decodes a sequential `block`, [`EMPTY`] before, updating the DC prediction.
-/// O(64).
+/// Uses an inline EOB fast exit. O(64).
 #[inline(always)]
 pub(super) fn decode_block(
     reader: &mut BitReader,
@@ -426,6 +435,9 @@ pub(super) fn decode_block(
         let entry = ac.start(&mut bits);
         let (mut places, mut number) = resolved(entry);
         if number == 0 {
+            if entry != 0 && (entry >> 8) == 0 {
+                break;
+            }
             (places, number) = ac.finish(entry, &mut bits)?;
             if number == 0 && places != 16 {
                 break;

@@ -174,21 +174,105 @@ impl Job for Transform<'_> {
     fn run<W: Wide>(self, wide: W) {
         let (quant, stride) = (self.quant, self.stride);
         match self.size {
-            [8, 8] => self.each(
+            [8, 8] => {
+                let Grid {
+                    every,
+                    first,
+                    across,
+                    down,
+                    ..
+                } = self.grid;
+                let mut pending: Option<(&Block, usize)> = None;
+                for (mcu, blocks) in self.blocks.chunks_exact(every).enumerate() {
+                    let mut iter = blocks[first..].iter();
+                    for y in 0..down {
+                        let mut at = y * 8 * stride + mcu * across * 8;
+                        for block in iter.by_ref().take(across) {
+                            match block.last() {
+                                0 => write_dc::<8, 8>(
+                                    average(block.coefficients[0], quant[0]),
+                                    &mut self.samples[at..],
+                                    stride,
+                                ),
+                                1..10 => {
+                                    let rows =
+                                        transform::<W, 4>(wide, &block.coefficients, quant, [8, 8]);
+                                    write::<8, 8>(rows, &mut self.samples[at..], stride);
+                                }
+                                _ => {
+                                    if let Some((b0, at0)) = pending.take() {
+                                        if !wide.idct_2blk_djpeg(
+                                            &b0.coefficients,
+                                            &block.coefficients,
+                                            quant,
+                                            self.samples,
+                                            at0,
+                                            at,
+                                            stride,
+                                        ) {
+                                            let r0 = transform::<W, 8>(
+                                                wide,
+                                                &b0.coefficients,
+                                                quant,
+                                                [8, 8],
+                                            );
+                                            write::<8, 8>(r0, &mut self.samples[at0..], stride);
+                                            let r1 = transform::<W, 8>(
+                                                wide,
+                                                &block.coefficients,
+                                                quant,
+                                                [8, 8],
+                                            );
+                                            write::<8, 8>(r1, &mut self.samples[at..], stride);
+                                        }
+                                    } else {
+                                        pending = Some((block, at));
+                                    }
+                                }
+                            }
+                            at += 8;
+                        }
+                    }
+                }
+                if let Some((b0, at0)) = pending {
+                    let r0 = transform::<W, 8>(wide, &b0.coefficients, quant, [8, 8]);
+                    write::<8, 8>(r0, &mut self.samples[at0..], stride);
+                }
+            }
+            [4, 4] => self.each(
                 #[inline(always)]
                 |block, out| {
                     let coefficients = &block.coefficients;
-                    let rows = match block.last() {
-                        0 => [[average(coefficients[0], quant[0]); 8]; 8],
-                        // The first 10 places lie in the first 4 rows and columns.
-                        1..10 => transform::<W, 4>(wide, coefficients, quant, [8, 8]),
-                        _ => transform::<W, 8>(wide, coefficients, quant, [8, 8]),
-                    };
-                    write(rows, [8, 8], out, stride);
+                    match block.last() {
+                        0 => write_dc::<4, 4>(average(coefficients[0], quant[0]), out, stride),
+                        1..10 => {
+                            let rows = transform::<W, 4>(wide, coefficients, quant, [4, 4]);
+                            write::<4, 4>(rows, out, stride);
+                        }
+                        _ => {
+                            let rows = transform::<W, 8>(wide, coefficients, quant, [4, 4]);
+                            write::<4, 4>(rows, out, stride);
+                        }
+                    }
                 },
             ),
-            [4, 4] => self.averages(wide, [4, 4]),
-            [2, 2] => self.averages(wide, [2, 2]),
+            [2, 2] => self.each(
+                #[inline(always)]
+                |block, out| {
+                    let coefficients = &block.coefficients;
+                    match block.last() {
+                        0 => write_dc::<2, 2>(average(coefficients[0], quant[0]), out, stride),
+                        1..10 => {
+                            let rows = transform::<W, 4>(wide, coefficients, quant, [2, 2]);
+                            write::<2, 2>(rows, out, stride);
+                        }
+                        _ => {
+                            let rows = transform::<W, 8>(wide, coefficients, quant, [2, 2]);
+                            write::<2, 2>(rows, out, stride);
+                        }
+                    }
+                },
+            ),
             [1, 1] => self.each(
                 #[inline(always)]
                 |block, out| out[0] = average(block.coefficients[0], quant[0]),
@@ -207,7 +291,7 @@ impl Transform<'_> {
             #[inline(always)]
             |block, out| {
                 let rows = transform::<W, 8>(wide, &block.coefficients, quant, size);
-                write(rows, size, out, stride);
+                write_dyn(rows, size, out, stride);
             },
         );
     }
@@ -246,9 +330,47 @@ fn average(coefficient: i16, factor: u16) -> u8 {
     (((average + 4) >> 3) + 128).clamp(0, 255) as u8
 }
 
+/// Writes a constant `ACROSS × DOWN` DC block, `stride` apart. O(1).
+#[inline(always)]
+fn write_dc<const ACROSS: usize, const DOWN: usize>(value: u8, out: &mut [u8], stride: usize) {
+    assert!(out.len() >= stride.saturating_mul(DOWN - 1).saturating_add(ACROSS));
+    let mut y = 0;
+    while y < DOWN {
+        // SAFETY: asserted above that `out` has `ACROSS` bytes at `y * stride`.
+        unsafe {
+            std::ptr::write_bytes(out.as_mut_ptr().add(y * stride), value, ACROSS);
+        }
+        y += 1;
+    }
+}
+
+/// Writes a fixed `ACROSS × DOWN` block with compile-time copy widths. O(1).
+#[inline(always)]
+fn write<const ACROSS: usize, const DOWN: usize>(
+    rows: [[u8; 8]; 8],
+    out: &mut [u8],
+    stride: usize,
+) {
+    assert!(
+        ACROSS <= 8
+            && DOWN >= 1
+            && out.len() >= stride.saturating_mul(DOWN - 1).saturating_add(ACROSS)
+    );
+    let mut y = 0;
+    while y < DOWN {
+        // SAFETY: `rows[y]` holds 8 bytes and asserted above `out` has `ACROSS`
+        // non-overlapping bytes at `y * stride`.
+        unsafe {
+            let to = out.as_mut_ptr().add(y * stride);
+            std::ptr::copy_nonoverlapping(rows[y].as_ptr(), to, ACROSS);
+        }
+        y += 1;
+    }
+}
+
 /// Writes the first `size` of each row and of the rows, `stride` apart. O(1).
 #[inline(always)]
-fn write(rows: [[u8; 8]; 8], [across, down]: [usize; 2], out: &mut [u8], stride: usize) {
+fn write_dyn(rows: [[u8; 8]; 8], [across, down]: [usize; 2], out: &mut [u8], stride: usize) {
     assert!(
         across <= 8
             && down >= 1
@@ -273,18 +395,43 @@ fn transform<W: Wide, const N: usize>(
     quant: &[u16; 64],
     [across, down]: [usize; 2],
 ) -> [[u8; 8]; 8] {
-    let rows = coefficients.as_chunks().0.iter().zip(quant.as_chunks().0);
     let mut lines = [Lanes::of([0; 4]); 8];
-    for (line, (&row, quant)) in lines[..N].iter_mut().zip(rows) {
-        let quant = quant.map(|factor| factor as i16);
-        *line = Lanes::of_halves(row).times(Lanes::of_halves(quant));
+    let mut i = 0;
+    while i < N {
+        let off = i * 8;
+        let row = [
+            coefficients[off],
+            coefficients[off + 1],
+            coefficients[off + 2],
+            coefficients[off + 3],
+            coefficients[off + 4],
+            coefficients[off + 5],
+            coefficients[off + 6],
+            coefficients[off + 7],
+        ];
+        let q = [
+            quant[off] as i16,
+            quant[off + 1] as i16,
+            quant[off + 2] as i16,
+            quant[off + 3] as i16,
+            quant[off + 4] as i16,
+            quant[off + 5] as i16,
+            quant[off + 6] as i16,
+            quant[off + 7] as i16,
+        ];
+        lines[i] = Lanes::of_halves(row).times(Lanes::of_halves(q));
+        i += 1;
     }
     // Columns 0 to 3 lie in the first part of each value and 4 to 7 in the
     // last: first two samples of each, then all 8 of one.
     let samples = halves(pass::<W, N, COLUMN_BITS>(wide, &lines, down, 0));
-    let columns = turned(samples, W::zip_halves).map(W::parts);
-    for (i, [first, last]) in columns.into_iter().enumerate() {
-        (lines[i], lines[4 + i]) = (first, last);
+    let columns = turned_halves(samples);
+    let mut i = 0;
+    while i < 4 {
+        let [first, last] = columns[i].parts();
+        lines[i] = first;
+        lines[4 + i] = last;
+        i += 1;
     }
     let samples = halves(pass::<W, N, ROW_BITS>(
         wide,
@@ -292,35 +439,67 @@ fn transform<W: Wide, const N: usize>(
         across,
         128 << ROW_BITS,
     ));
-    let samples = [0, 2].map(|i| samples[i].to_bytes(samples[i + 1]));
+    let b0 = samples[0].to_bytes(samples[1]);
+    let b1 = samples[2].to_bytes(samples[3]);
     // Two rows in each part, rows 4 to 7 in the last parts.
-    let [one, other] = turned(samples, W::zip_bytes).map(W::parts);
-    let pairs = [one[0], other[0], one[1], other[1]].map(Lanes::bytes);
-    std::array::from_fn(|y| std::array::from_fn(|x| pairs[y / 2][y % 2 * 8 + x]))
+    let [one, other] = turned_bytes([b0, b1]);
+    let [p0, p2] = one.parts();
+    let [p1, p3] = other.parts();
+    let pairs = [p0.bytes(), p1.bytes(), p2.bytes(), p3.bytes()];
+    let mut out = [[0u8; 8]; 8];
+    let mut y = 0;
+    while y < 8 {
+        let src = &pairs[y / 2];
+        let base = (y % 2) * 8;
+        out[y] = [
+            src[base],
+            src[base + 1],
+            src[base + 2],
+            src[base + 3],
+            src[base + 4],
+            src[base + 5],
+            src[base + 6],
+            src[base + 7],
+        ];
+        y += 1;
+    }
+    out
 }
 
-/// Each two of `samples` as halves in one value. O(1).
+/// Each two of `samples` as halves in one value (no `from_fn` closure). O(1).
 #[inline(always)]
 fn halves<W: Wide>(samples: [W; 8]) -> [W; 4] {
-    std::array::from_fn(|i| samples[2 * i].to_halves(samples[2 * i + 1]))
+    [
+        samples[0].to_halves(samples[1]),
+        samples[2].to_halves(samples[3]),
+        samples[4].to_halves(samples[5]),
+        samples[6].to_halves(samples[7]),
+    ]
 }
 
-/// Moves three bits of each element's number from the place's in its part to the
-/// value's, by three rounds of `zip`. O(M).
+/// Three rounds of `zip_halves` without closures. O(1).
 #[inline(always)]
-fn turned<W: Wide, const M: usize>(mut values: [W; M], zip: impl Fn(W, W) -> [W; 2]) -> [W; M] {
-    for _ in 0..3 {
-        let from = values;
-        for i in 0..M / 2 {
-            [values[2 * i], values[2 * i + 1]] = zip(from[i], from[i + M / 2]);
-        }
-    }
-    values
+fn turned_halves<W: Wide>(v: [W; 4]) -> [W; 4] {
+    let [a0, a1] = v[0].zip_halves(v[2]);
+    let [a2, a3] = v[1].zip_halves(v[3]);
+    let [b0, b1] = a0.zip_halves(a2);
+    let [b2, b3] = a1.zip_halves(a3);
+    let [c0, c1] = b0.zip_halves(b2);
+    let [c2, c3] = b1.zip_halves(b3);
+    [c0, c1, c2, c3]
+}
+
+/// Three rounds of `zip_bytes` without closures. O(1).
+#[inline(always)]
+fn turned_bytes<W: Wide>(v: [W; 2]) -> [W; 2] {
+    let [a0, a1] = v[0].zip_bytes(v[1]);
+    let [b0, b1] = a0.zip_bytes(a1);
+    b0.zip_bytes(b1)
 }
 
 /// The first `size` samples of 8 lines, as words, each the average of as many of
-/// theirs: `lines[k]` has their frequency k, 0 from `N` on. With `more` added they round half up as they lose their last `BITS`
-/// bits. O(1).
+/// theirs: `lines[k]` has their frequency k, 0 from `N` on. With `more` added
+/// they round half up as they lose their last `BITS` bits. O(1).
 #[inline(always)]
 fn pass<W: Wide, const N: usize, const BITS: i32>(
     wide: W,
@@ -328,32 +507,46 @@ fn pass<W: Wide, const N: usize, const BITS: i32>(
     size: usize,
     more: i32,
 ) -> [W; 8] {
-    let all = |word: u32| wide.of([Lanes::of([word; 4]); 2]);
     let factors = &AVERAGES[size.ilog2() as usize];
-    // What frequencies j and k give sample n.
-    let part = |j: usize, k: usize, n: usize| {
-        let (j_factor, k_factor) = (factors[j][n] as u16, factors[k][n] as u16);
-        let factors = all(u32::from(j_factor) | u32::from(k_factor) << 16);
-        wide.of(lines[j].zip_halves(lines[k])).dot(factors)
-    };
-    let rounding = all((more + (1 << (BITS - 1))) as u32);
-    let sums = [0, 1].map(|n| part(0, 4, n).add_words(rounding));
-    let others = [0, 1].map(|n| part(2, 6, n));
+    macro_rules! all {
+        ($w:expr) => {
+            wide.of([Lanes::of([$w; 4]); 2])
+        };
+    }
+    macro_rules! part {
+        ($j:expr, $k:expr, $n:expr) => {{
+            let jf = factors[$j][$n] as u16;
+            let kf = factors[$k][$n] as u16;
+            let f = all!(u32::from(jf) | (u32::from(kf) << 16));
+            wide.of(lines[$j].zip_halves(lines[$k])).dot(f)
+        }};
+    }
+    let rounding = all!((more + (1 << (BITS - 1))) as u32);
+    let s0 = part!(0, 4, 0).add_words(rounding);
+    let s1 = part!(0, 4, 1).add_words(rounding);
+    let o0 = part!(2, 6, 0);
+    let o1 = part!(2, 6, 1);
     let mut samples = [rounding; 8];
     let half = size.div_ceil(2);
-    for n in 0..half {
+    let mut n = 0;
+    while n < half {
         let mirrored = half - 1 - n;
-        let even = if n <= mirrored {
-            sums[n].add_words(others[n])
+        let even = if n == 0 {
+            s0.add_words(o0)
+        } else if n == 1 && 1 <= mirrored {
+            s1.add_words(o1)
+        } else if mirrored == 0 {
+            s0.less_words(o0)
         } else {
-            sums[mirrored].less_words(others[mirrored])
+            s1.less_words(o1)
         };
-        let mut odd = part(1, 3, n);
+        let mut odd = part!(1, 3, n);
         if N > 4 {
-            odd = odd.add_words(part(5, 7, n));
+            odd = odd.add_words(part!(5, 7, n));
         }
         samples[n] = even.add_words(odd).down::<BITS>();
         samples[size - 1 - n] = even.less_words(odd).down::<BITS>();
+        n += 1;
     }
     samples
 }
@@ -506,6 +699,54 @@ mod tests {
                         (f64::from(sample) - average).abs() <= 1.0,
                         "{size:?} {sample} vs {average}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_2blk_djpeg_matches_reference_bit_exact() {
+        let mut seed = 0xdead_beef_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let quant: [u16; 64] = std::array::from_fn(|i| 1 + (i % 24) as u16);
+        for _ in 0..128 {
+            let mut b0 = [0i16; 64];
+            let mut b1 = [0i16; 64];
+            for k in 0..64 {
+                let mag = 128 / (1 + k as i32);
+                b0[usize::from(ZIGZAG[k])] = ((next() as i32).rem_euclid(2 * mag + 1) - mag) as i16;
+                b1[usize::from(ZIGZAG[k])] = ((next() as i32).rem_euclid(2 * mag + 1) - mag) as i16;
+            }
+            let grid = Grid {
+                every: 2,
+                first: 0,
+                across: 2,
+                down: 1,
+                from: [0, 0],
+            };
+            let blocks = [
+                Block {
+                    coefficients: b0,
+                    nonzero: 1 << 63,
+                },
+                Block {
+                    coefficients: b1,
+                    nonzero: 1 << 63,
+                },
+            ];
+            let mut got = [0u8; 16 * 8];
+            idct(&blocks, grid, &quant, [8, 8], &mut got, 16);
+            for (bi, b) in [b0, b1].iter().enumerate() {
+                let mut ref_out = [0u8; 64];
+                let r = transform::<[Lanes; 2], 8>([Lanes::of([0; 4]); 2], b, &quant, [8, 8]);
+                write::<8, 8>(r, &mut ref_out, 8);
+                for y in 0..8 {
+                    assert_eq!(&got[y * 16 + bi * 8..][..8], &ref_out[y * 8..][..8]);
                 }
             }
         }

@@ -42,7 +42,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use color::ColorSpace;
-use entropy::{Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, EMPTY, Table, ZIGZAG};
+use entropy::{
+    Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, EMPTY, LOOKAHEAD_LARGE, LOOKAHEAD_SMALL, Table,
+    ZIGZAG,
+};
 use idct::{Grid, average_edges, idct};
 use upsample::{AFTER, Line, Plane, STEP};
 
@@ -403,6 +406,11 @@ fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
         jfif: false,
         adobe_transform: None,
     };
+    let lookahead = if data.len() >= 4096 {
+        LOOKAHEAD_LARGE
+    } else {
+        LOOKAHEAD_SMALL
+    };
     let mut frame: Option<Frame> = None;
     let mut scans: Vec<Scan> = Vec::new();
     let mut coded = 0;
@@ -420,7 +428,7 @@ fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
         let body = segment(data, at)?;
         let next = at + 2 + body.len();
         match marker {
-            0xc4 => define_huffman_tables(&mut tables, body)?,
+            0xc4 => define_huffman_tables(&mut tables, body, lookahead)?,
             0xdb => define_quantization_tables(&mut tables, body)?,
             0xdd => {
                 if body.len() != 2 {
@@ -450,7 +458,7 @@ fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
                     }
                 }
                 let coded_data = BitReader::new(data, next);
-                let scan = parse_scan(frame, &mut tables, body, coded_data)?;
+                let scan = parse_scan(frame, &mut tables, body, coded_data, lookahead)?;
                 coded += scan.blocks(frame);
                 scans.push(scan);
                 let most = frame.padded() * MAX_BLOCKS_PER_64_PIXELS;
@@ -477,7 +485,11 @@ fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
 }
 
 /// Reads a DHT segment's tables. O(segment).
-fn define_huffman_tables(tables: &mut Tables, mut body: &[u8]) -> Result<(), Error> {
+fn define_huffman_tables(
+    tables: &mut Tables,
+    mut body: &[u8],
+    lookahead: u32,
+) -> Result<(), Error> {
     while !body.is_empty() {
         if body.len() < 17 {
             return Err(Error::Corrupt("truncated DHT"));
@@ -491,7 +503,7 @@ fn define_huffman_tables(tables: &mut Tables, mut body: &[u8]) -> Result<(), Err
         let symbols = body
             .get(17..17 + total)
             .ok_or(Error::Corrupt("truncated DHT"))?;
-        let table = Table::new(&counts, symbols, class == 0)?;
+        let table = Table::new(&counts, symbols, class == 0, lookahead)?;
         if class == 0 {
             tables.dc[slot] = Some(Rc::new(table));
         } else {
@@ -556,6 +568,7 @@ fn parse_scan<'a>(
     tables: &mut Tables,
     body: &[u8],
     reader: BitReader<'a>,
+    lookahead: u32,
 ) -> Result<Scan<'a>, Error> {
     let count = usize::from(
         *body
@@ -614,11 +627,11 @@ fn parse_scan<'a>(
         for slot in 0..2 {
             if tables.dc[slot].is_none() {
                 let (counts, symbols) = DEFAULT_DC[slot];
-                tables.dc[slot] = Some(Rc::new(Table::new(&counts, symbols, true)?));
+                tables.dc[slot] = Some(Rc::new(Table::new(&counts, symbols, true, lookahead)?));
             }
             if tables.ac[slot].is_none() {
                 let (counts, symbols) = DEFAULT_AC[slot];
-                tables.ac[slot] = Some(Rc::new(Table::new(&counts, symbols, false)?));
+                tables.ac[slot] = Some(Rc::new(Table::new(&counts, symbols, false, lookahead)?));
             }
         }
     }
@@ -732,7 +745,12 @@ impl Scan<'_> {
                 component.write(blocks, grid);
                 first += across * down;
             }
-            blocks.fill(EMPTY);
+            // Sparse zeroing: DC-only blocks (`last == 0`) left AC entries zero.
+            for block in blocks.iter_mut() {
+                if block.last() > 0 {
+                    *block = EMPTY;
+                }
+            }
         }
         Ok(())
     }
@@ -907,6 +925,16 @@ fn convert(
     rooms: &mut [[u8; STEP]; 4],
     pixels: &mut [u8],
 ) {
+    if space == ColorSpace::YCbCr
+        && let [Some(yl), Some(cbl), Some(crl), None] = components
+        && let Some(y_row) = yl.plain_row()
+        && let Some((cb_near, cb_far, cb_add)) = cbl.across_rows()
+        && let Some((cr_near, cr_far, cr_add)) = crl.across_rows()
+        && cb_add == cr_add
+    {
+        color::convert_420_row(y_row, cb_near, cb_far, cr_near, cr_far, cb_add, pixels);
+        return;
+    }
     for (step, pixels) in pixels.chunks_mut(4 * STEP).enumerate() {
         let mut samples = [&[0; STEP][..]; 4];
         for ((samples, room), line) in samples

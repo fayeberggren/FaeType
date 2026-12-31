@@ -614,6 +614,22 @@ macro_rules! wide {
             fn join_high(self, other: Self) -> Self;
             fn down<const BITS: i32>(self) -> Self;
             fn shr_halves<const BITS: i32>(self) -> Self;
+            /// Runs a 2-block exact `djpeg -dct int` IDCT (`vpmaddwd`,
+            /// `COSINES`, `COLUMN_BITS = 11`, `ROW_BITS = 18`) when supported
+            /// (`quant` values `<= 32767`). Returns `false` if unavailable.
+            #[allow(clippy::too_many_arguments)]
+            fn idct_2blk_djpeg(
+                self,
+                _b0: &[i16; 64],
+                _b1: &[i16; 64],
+                _quant: &[u16; 64],
+                _samples: &mut [u8],
+                _at0: usize,
+                _at1: usize,
+                _stride: usize,
+            ) -> bool {
+                false
+            }
             $(fn $name(self, other: Self) -> Self;)*
         }
 
@@ -758,6 +774,22 @@ macro_rules! wide {
                 Avx2(unsafe { _mm256_srli_epi16::<BITS>(self.0) })
             }
 
+            #[inline(always)]
+            fn idct_2blk_djpeg(
+                self,
+                b0: &[i16; 64],
+                b1: &[i16; 64],
+                quant: &[u16; 64],
+                samples: &mut [u8],
+                at0: usize,
+                at1: usize,
+                stride: usize,
+            ) -> bool {
+                // SAFETY: `self` proves AVX2, `b0`/`b1`/`quant` are 64-element
+                // arrays, and `avx2_idct_2blk_djpeg` asserts `samples` bounds.
+                unsafe { avx2_idct_2blk_djpeg(b0, b1, quant, samples, at0, at1, stride) }
+            }
+
             $(
                 #[inline(always)]
                 fn $name(self, other: Self) -> Self {
@@ -778,6 +810,250 @@ wide! {
     less_words = _mm256_sub_epi32,
     to_halves = _mm256_packs_epi32,
     to_bytes = _mm256_packus_epi16,
+}
+
+/// 2-block exact `djpeg -dct int` AVX2 IDCT (row-major `ZIGZAG`, 32-bit
+/// `vpmaddwd`, exact Loeffler/LLM `COSINES`, `COLUMN_BITS = 11`, `ROW_BITS = 18`).
+/// Matches FæType's reference `transform::<W, 8>` bit-for-bit on every input.
+/// O(1).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx2_idct_2blk_djpeg(
+    b0: &[i16; 64],
+    b1: &[i16; 64],
+    quant: &[u16; 64],
+    samples: &mut [u8],
+    at0: usize,
+    at1: usize,
+    stride: usize,
+) -> bool {
+    const C0: [i16; 4] = [8192, 8192, 8192, 8192];
+    const C1: [i16; 4] = [11363, 9633, 6437, 2260];
+    const C2: [i16; 4] = [10703, 4433, -4433, -10703];
+    const C3: [i16; 4] = [9633, -2259, -11362, -6436];
+    const C4: [i16; 4] = [8192, -8192, -8192, 8192];
+    const C5: [i16; 4] = [6437, -11362, 2261, 9633];
+    const C6: [i16; 4] = [4433, -10704, 10704, -4433];
+    const C7: [i16; 4] = [2260, -6436, 9633, -11363];
+
+    let mut r = [_mm256_setzero_si256(); 8];
+    let mut i = 0;
+    while i < 8 {
+        // SAFETY: `i * 8 + 8 <= 64`.
+        let (l, h, q128) = unsafe {
+            (
+                _mm_loadu_si128(b0.as_ptr().add(i * 8).cast()),
+                _mm_loadu_si128(b1.as_ptr().add(i * 8).cast()),
+                _mm_loadu_si128(quant.as_ptr().add(i * 8).cast()),
+            )
+        };
+        r[i] = _mm256_mullo_epi16(_mm256_set_m128i(h, l), _mm256_set_m128i(q128, q128));
+        i += 1;
+    }
+
+    macro_rules! pair_const {
+        ($a:expr, $b:expr) => {
+            _mm256_set1_epi32((u32::from($a as u16) | (u32::from($b as u16) << 16)) as i32)
+        };
+    }
+
+    macro_rules! idct_1d {
+        ($src:expr, $bits:expr, $rnd:expr) => {{
+            let rounding = _mm256_set1_epi32($rnd);
+            let p04_lo = _mm256_unpacklo_epi16($src[0], $src[4]);
+            let p04_hi = _mm256_unpackhi_epi16($src[0], $src[4]);
+            let p26_lo = _mm256_unpacklo_epi16($src[2], $src[6]);
+            let p26_hi = _mm256_unpackhi_epi16($src[2], $src[6]);
+            let p13_lo = _mm256_unpacklo_epi16($src[1], $src[3]);
+            let p13_hi = _mm256_unpackhi_epi16($src[1], $src[3]);
+            let p57_lo = _mm256_unpacklo_epi16($src[5], $src[7]);
+            let p57_hi = _mm256_unpackhi_epi16($src[5], $src[7]);
+
+            let s0_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p04_lo, pair_const!(C0[0], C4[0])),
+                rounding,
+            );
+            let s0_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p04_hi, pair_const!(C0[0], C4[0])),
+                rounding,
+            );
+            let s1_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p04_lo, pair_const!(C0[1], C4[1])),
+                rounding,
+            );
+            let s1_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p04_hi, pair_const!(C0[1], C4[1])),
+                rounding,
+            );
+
+            let o0_lo = _mm256_madd_epi16(p26_lo, pair_const!(C2[0], C6[0]));
+            let o0_hi = _mm256_madd_epi16(p26_hi, pair_const!(C2[0], C6[0]));
+            let o1_lo = _mm256_madd_epi16(p26_lo, pair_const!(C2[1], C6[1]));
+            let o1_hi = _mm256_madd_epi16(p26_hi, pair_const!(C2[1], C6[1]));
+
+            let e0_lo = _mm256_add_epi32(s0_lo, o0_lo);
+            let e0_hi = _mm256_add_epi32(s0_hi, o0_hi);
+            let e3_lo = _mm256_sub_epi32(s0_lo, o0_lo);
+            let e3_hi = _mm256_sub_epi32(s0_hi, o0_hi);
+            let e1_lo = _mm256_add_epi32(s1_lo, o1_lo);
+            let e1_hi = _mm256_add_epi32(s1_hi, o1_hi);
+            let e2_lo = _mm256_sub_epi32(s1_lo, o1_lo);
+            let e2_hi = _mm256_sub_epi32(s1_hi, o1_hi);
+
+            let d0_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_lo, pair_const!(C1[0], C3[0])),
+                _mm256_madd_epi16(p57_lo, pair_const!(C5[0], C7[0])),
+            );
+            let d0_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_hi, pair_const!(C1[0], C3[0])),
+                _mm256_madd_epi16(p57_hi, pair_const!(C5[0], C7[0])),
+            );
+            let d1_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_lo, pair_const!(C1[1], C3[1])),
+                _mm256_madd_epi16(p57_lo, pair_const!(C5[1], C7[1])),
+            );
+            let d1_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_hi, pair_const!(C1[1], C3[1])),
+                _mm256_madd_epi16(p57_hi, pair_const!(C5[1], C7[1])),
+            );
+            let d2_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_lo, pair_const!(C1[2], C3[2])),
+                _mm256_madd_epi16(p57_lo, pair_const!(C5[2], C7[2])),
+            );
+            let d2_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_hi, pair_const!(C1[2], C3[2])),
+                _mm256_madd_epi16(p57_hi, pair_const!(C5[2], C7[2])),
+            );
+            let d3_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_lo, pair_const!(C1[3], C3[3])),
+                _mm256_madd_epi16(p57_lo, pair_const!(C5[3], C7[3])),
+            );
+            let d3_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_hi, pair_const!(C1[3], C3[3])),
+                _mm256_madd_epi16(p57_hi, pair_const!(C5[3], C7[3])),
+            );
+
+            [
+                _mm256_packs_epi32(
+                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e0_lo, d0_lo)),
+                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e0_hi, d0_hi)),
+                ),
+                _mm256_packs_epi32(
+                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e1_lo, d1_lo)),
+                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e1_hi, d1_hi)),
+                ),
+                _mm256_packs_epi32(
+                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e2_lo, d2_lo)),
+                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e2_hi, d2_hi)),
+                ),
+                _mm256_packs_epi32(
+                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e3_lo, d3_lo)),
+                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e3_hi, d3_hi)),
+                ),
+                _mm256_packs_epi32(
+                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e3_lo, d3_lo)),
+                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e3_hi, d3_hi)),
+                ),
+                _mm256_packs_epi32(
+                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e2_lo, d2_lo)),
+                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e2_hi, d2_hi)),
+                ),
+                _mm256_packs_epi32(
+                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e1_lo, d1_lo)),
+                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e1_hi, d1_hi)),
+                ),
+                _mm256_packs_epi32(
+                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e0_lo, d0_lo)),
+                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e0_hi, d0_hi)),
+                ),
+            ]
+        }};
+    }
+
+    // Pass 1: columns (`COLUMN_BITS = 11`, `more = 0`).
+    let c = idct_1d!(r, 11, 1 << 10);
+
+    // 2×8×8 `i16` transpose within each 128-bit lane.
+    let t0 = _mm256_unpacklo_epi16(c[0], c[1]);
+    let t1 = _mm256_unpackhi_epi16(c[0], c[1]);
+    let t2 = _mm256_unpacklo_epi16(c[2], c[3]);
+    let t3 = _mm256_unpackhi_epi16(c[2], c[3]);
+    let t4 = _mm256_unpacklo_epi16(c[4], c[5]);
+    let t5 = _mm256_unpackhi_epi16(c[4], c[5]);
+    let t6 = _mm256_unpacklo_epi16(c[6], c[7]);
+    let t7 = _mm256_unpackhi_epi16(c[6], c[7]);
+
+    let u0 = _mm256_unpacklo_epi32(t0, t2);
+    let u1 = _mm256_unpackhi_epi32(t0, t2);
+    let u2 = _mm256_unpacklo_epi32(t1, t3);
+    let u3 = _mm256_unpackhi_epi32(t1, t3);
+    let u4 = _mm256_unpacklo_epi32(t4, t6);
+    let u5 = _mm256_unpackhi_epi32(t4, t6);
+    let u6 = _mm256_unpacklo_epi32(t5, t7);
+    let u7 = _mm256_unpackhi_epi32(t5, t7);
+
+    let tr = [
+        _mm256_unpacklo_epi64(u0, u4),
+        _mm256_unpackhi_epi64(u0, u4),
+        _mm256_unpacklo_epi64(u1, u5),
+        _mm256_unpackhi_epi64(u1, u5),
+        _mm256_unpacklo_epi64(u2, u6),
+        _mm256_unpackhi_epi64(u2, u6),
+        _mm256_unpacklo_epi64(u3, u7),
+        _mm256_unpackhi_epi64(u3, u7),
+    ];
+
+    // Pass 2: rows (`ROW_BITS = 18`, `more = 128 << 18`).
+    let o = idct_1d!(tr, 18, (128 << 18) + (1 << 17));
+
+    // Pack to u8 and transpose 2×8×8 bytes in 12 ops.
+    let p01 = _mm256_packus_epi16(o[0], o[1]);
+    let p23 = _mm256_packus_epi16(o[2], o[3]);
+    let p45 = _mm256_packus_epi16(o[4], o[5]);
+    let p67 = _mm256_packus_epi16(o[6], o[7]);
+
+    let b_t0 = _mm256_unpacklo_epi8(p01, p23);
+    let b_t1 = _mm256_unpackhi_epi8(p01, p23);
+    let b_t2 = _mm256_unpacklo_epi8(p45, p67);
+    let b_t3 = _mm256_unpackhi_epi8(p45, p67);
+
+    let b_u0 = _mm256_unpacklo_epi8(b_t0, b_t1);
+    let b_u1 = _mm256_unpackhi_epi8(b_t0, b_t1);
+    let b_u2 = _mm256_unpacklo_epi8(b_t2, b_t3);
+    let b_u3 = _mm256_unpackhi_epi8(b_t2, b_t3);
+
+    let w = [
+        _mm256_unpacklo_epi32(b_u0, b_u2),
+        _mm256_unpackhi_epi32(b_u0, b_u2),
+        _mm256_unpacklo_epi32(b_u1, b_u3),
+        _mm256_unpackhi_epi32(b_u1, b_u3),
+    ];
+
+    assert!(
+        samples.len()
+            >= at0
+                .max(at1)
+                .saturating_add(stride.saturating_mul(7))
+                .saturating_add(8)
+    );
+    let base = samples.as_mut_ptr();
+    // SAFETY: asserted above that both 8×8 blocks fit in `samples`.
+    unsafe {
+        let d0 = base.add(at0);
+        let d1 = base.add(at1);
+        let mut p = 0;
+        while p < 4 {
+            let v0 = _mm256_castsi256_si128(w[p]);
+            _mm_storel_epi64(d0.add((2 * p) * stride).cast(), v0);
+            _mm_storel_epi64(d0.add((2 * p + 1) * stride).cast(), _mm_srli_si128::<8>(v0));
+            let v1 = _mm256_extracti128_si256::<1>(w[p]);
+            _mm_storel_epi64(d1.add((2 * p) * stride).cast(), v1);
+            _mm_storel_epi64(d1.add((2 * p + 1) * stride).cast(), _mm_srli_si128::<8>(v1));
+            p += 1;
+        }
+    }
+    true
 }
 
 /// What [`widest`] does with [`Wide`] values.
