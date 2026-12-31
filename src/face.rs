@@ -1031,6 +1031,10 @@ impl Scratch {
         Vec<Command>,
         crate::raster::edges::trace::TraceArena,
     ) {
+        self.has_fast_glyf = false;
+        if let Some(f) = self.lazy_figure.take() {
+            self.figure = f;
+        }
         let trace = self.figure.take_trace();
         let mut commands = take(&mut self.commands);
         commands.clear();
@@ -1824,10 +1828,10 @@ impl FaceInstance {
         scratch: &mut Scratch,
     ) -> Option<Raster> {
         // Fused zero-IR `5A-1a-Glyf` fast path for certified-clean simple
-        // unvaried unfitted glyphs (`Mode::None`, `size <= 64 px`, `W, H <= 32`,
+        // unvaried unfitted glyphs (`Mode::None`, `size <= 48 px`, `W, H <= 32`,
         // `0 B` heap).
         let fast_eligible = mode == Mode::None
-            && size <= 64.0
+            && size <= 48.0
             && self.0.varied.is_none()
             && transform[1] == 0.0
             && transform[2] == 0.0

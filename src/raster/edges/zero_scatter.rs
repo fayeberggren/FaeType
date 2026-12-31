@@ -13,7 +13,7 @@
 //! `rcp14` — so `Scalar`, `Sse42`, `Avx2`, `Avx512`, and `Neon` produce
 //! byte-for-byte identical output.
 
-#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[cfg(target_arch = "x86_64")]
 use std::mem::MaybeUninit;
 
 #[cfg(target_arch = "x86_64")]
@@ -62,14 +62,14 @@ fn cov_to_u8_scalar(raw: f32, even_odd: bool) -> u8 {
     (cov * 255.0).round_ties_even() as i32 as u8
 }
 
-/// Dispatches `5A-1a` over pre-flattened SoA segment arrays (`n <= SMALL_SEG_CAP`).
+/// Dispatches `5A-1a` over pre-flattened SoA segment arrays.
 /// O(n + sum_i r_span_i + width × height).
 ///
 /// # Safety
 ///
 /// `px0`, `py0`, `px1`, `py1` must point to at least `n` initialized `f32`
-/// values; `1 <= width <= SMALL_SIDE`, `1 <= height <= SMALL_SIDE`, and
-/// `out.len() >= (height - 1) * stride + width`.
+/// values; `1 <= width <= SMALL_SIDE`, `1 <= height <= SMALL_SIDE`,
+/// `stride >= width`, and `out.len() >= (height - 1) * stride + width`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_small_soa(
@@ -115,11 +115,11 @@ pub(crate) unsafe fn draw_small_soa(
 }
 
 // =========================================================================
-// Scalar reference kernels (also used by SSE4.2 and NEON) — ZERO FMA!
+// Scalar reference kernel (also used on non-x86_64 targets) — ZERO FMA!
 // =========================================================================
 
 /// Prepares one raw segment for `5A-1a` using the exact same IEEE-754 non-FMA
-/// operations and thresholds as the AVX2 and AVX-512 prep paths. O(1).
+/// operations and thresholds as the SSE4.2, AVX2, and AVX-512 prep paths. O(1).
 #[inline(always)]
 #[allow(clippy::type_complexity)]
 fn prep_small_one(
@@ -179,6 +179,7 @@ fn prep_small_one(
 /// # Safety
 ///
 /// Same preconditions as [`draw_small_soa`].
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn small_scalar(
     px0: *const f32,
@@ -458,6 +459,10 @@ unsafe fn small_scalar(
 
 /// Writes `len` bytes from `src` to `dst` inline without calling glibc `memcpy`.
 /// O(len).
+///
+/// # Safety
+///
+/// `len <= 16` and `dst` must be valid for `len` writable bytes.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn store_prefix_u8(dst: *mut u8, src: __m128i, len: usize) {
@@ -494,10 +499,10 @@ unsafe fn store_prefix_u8(dst: *mut u8, src: __m128i, len: usize) {
 // =========================================================================
 
 /// SSE4.2 `5A-1a` zero-scatter `I(c)` kernel (`W <= 32, H <= 32`), pure
-/// IEEE-754 non-FMA, using the exact same 16-column tile boundary (`a0`, `a16`,
-/// `dy1`, `ldy`) as `small_scalar`, `small_avx2`, and `small_avx512` (four
-/// 4-wide vectors per 16-col tile). Uses inline macros so `x86-64-v2` builds
-/// emit zero out-of-line `_mm*` helper calls.
+/// IEEE-754 non-FMA, using 4-wide vectorised segment prep and the exact same
+/// 16-column tile boundary (`a0`, `a16`, `dy1`, `ldy`) as `small_scalar`,
+/// `small_avx2`, and `small_avx512` (four 4-wide vectors per 16-col tile).
+/// Uses inline macros so `x86-64-v2` builds emit zero out-of-line `_mm*` calls.
 /// O(n + sum_i r_span_i + width × height).
 ///
 /// # Safety
@@ -505,6 +510,7 @@ unsafe fn store_prefix_u8(dst: *mut u8, src: __m128i, len: usize) {
 /// CPU must support SSE4.2, plus preconditions of [`draw_small_soa`].
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn small_sse42(
     px0: *const f32,
@@ -520,13 +526,18 @@ unsafe fn small_sse42(
 ) {
     let hf = height as f32;
     let wf = width as f32;
-    let hmax = (height - 1) as i32;
     let two_tiles = width > 16;
     let v_zero = _mm_setzero_ps();
-    let v_one = _mm_set1_ps(1.0);
-    let v_255 = _mm_set1_ps(255.0);
+    let v_hf = _mm_set1_ps(hf);
+    let v_wf = _mm_set1_ps(wf);
+    let v_eps = _mm_set1_ps(1e-6);
+    let v_veps = _mm_set1_ps(1e-5);
     let v_half = _mm_set1_ps(0.5);
+    let v_one = _mm_set1_ps(1.0);
+    let v_neg1 = _mm_set1_ps(-1.0);
     let v_two = _mm_set1_ps(2.0);
+    let v_255 = _mm_set1_ps(255.0);
+    let v_hmax = _mm_set1_epi32((height - 1) as i32);
     let v_abs_mask = _mm_set1_epi32(0x7FFF_FFFF);
     let c0 = _mm_setr_ps(1.0, 2.0, 3.0, 4.0);
     let vc0 = [
@@ -544,12 +555,45 @@ unsafe fn small_sse42(
     let nq0 = width.min(16).div_ceil(4);
     let nq1 = width.saturating_sub(16).div_ceil(4);
 
-    let mut acc0 = [[v_zero; 4]; 32];
-    let mut acc1 = [[v_zero; 4]; 32];
-    let mut a0 = [0.0f32; 32];
-    let mut a16 = [0.0f32; 32];
-    let mut dy1 = [0.0f32; 32];
-    let mut ldy = [0.0f32; 32];
+    let mut acc0_u = MaybeUninit::<[[__m128; 4]; 32]>::uninit();
+    let mut a0_u = MaybeUninit::<[f32; 32]>::uninit();
+    let mut ldy_u = MaybeUninit::<[f32; 32]>::uninit();
+    let acc0 = acc0_u.as_mut_ptr().cast::<[__m128; 4]>();
+    let a0 = a0_u.as_mut_ptr().cast::<f32>();
+    let ldy = ldy_u.as_mut_ptr().cast::<f32>();
+    for r in 0..height {
+        // SAFETY: `r < height <= 32`.
+        unsafe {
+            let p = acc0.add(r).cast::<__m128>();
+            p.write(v_zero);
+            p.add(1).write(v_zero);
+            p.add(2).write(v_zero);
+            p.add(3).write(v_zero);
+            a0.add(r).write(0.0);
+            ldy.add(r).write(0.0);
+        }
+    }
+
+    let mut acc1_u = MaybeUninit::<[[__m128; 4]; 32]>::uninit();
+    let mut a16_u = MaybeUninit::<[f32; 32]>::uninit();
+    let mut dy1_u = MaybeUninit::<[f32; 32]>::uninit();
+    let acc1 = acc1_u.as_mut_ptr().cast::<[__m128; 4]>();
+    let a16 = a16_u.as_mut_ptr().cast::<f32>();
+    let dy1 = dy1_u.as_mut_ptr().cast::<f32>();
+    if two_tiles {
+        for r in 0..height {
+            // SAFETY: `r < height <= 32`.
+            unsafe {
+                let p = acc1.add(r).cast::<__m128>();
+                p.write(v_zero);
+                p.add(1).write(v_zero);
+                p.add(2).write(v_zero);
+                p.add(3).write(v_zero);
+                a16.add(r).write(0.0);
+                dy1.add(r).write(0.0);
+            }
+        }
+    }
 
     macro_rules! deposit_quad {
         ($acc:expr, $vc:expr, $vx0:expr, $vx1:expr, $vdy:expr, $vk:expr) => {{
@@ -562,18 +606,24 @@ unsafe fn small_sse42(
     }
 
     macro_rules! resolve_tile16 {
-        ($acc:expr, $vc_left:expr, $d:expr, $nq:expr, $dst:expr, $rem_w:expr) => {{
-            let left = _mm_set1_ps($d);
+        ($acc:expr, $vc_left:expr, $d_tile:expr, $l:expr, $has_d_tile:expr, $nq:expr, $dst:expr, $rem_w:expr) => {{
+            let v_l = _mm_set1_ps($l);
+            let v_d = _mm_set1_ps($d_tile);
             let mut carry = $vc_left;
             let mut tmp = [0u8; 16];
             for q in 0..$nq {
-                let a = $acc[q];
+                // SAFETY: caller guarantees `$acc` points to an initialized `[__m128; 4]` and `q < 4`.
+                let a = unsafe { *$acc.cast::<__m128>().add(q) };
                 let prev = _mm_castsi128_ps(_mm_alignr_epi8::<12>(
                     _mm_castps_si128(a),
                     _mm_castps_si128(_mm_set1_ps(carry)),
                 ));
                 carry = _mm_cvtss_f32(_mm_shuffle_ps::<0xFF>(a, a));
-                let raw = _mm_add_ps(_mm_sub_ps(a, prev), left);
+                let raw = if $has_d_tile {
+                    _mm_add_ps(_mm_add_ps(_mm_sub_ps(a, prev), v_d), v_l)
+                } else {
+                    _mm_add_ps(_mm_sub_ps(a, prev), v_l)
+                };
                 let cov = if !even_odd {
                     let av = _mm_castsi128_ps(_mm_and_si128(_mm_castps_si128(raw), v_abs_mask));
                     _mm_min_ps(av, v_one)
@@ -634,250 +684,447 @@ unsafe fn small_sse42(
         }};
     }
 
-    for i in 0..n_segs {
-        // SAFETY: `i < n_segs` is guaranteed by caller.
-        let (rx0, ry0, rx1, ry1) = unsafe { (*px0.add(i), *py0.add(i), *px1.add(i), *py1.add(i)) };
-        let Some((x0, y0, x1, y1, slope, k, sign, rs_i, re_i, is_vert)) =
-            prep_small_one(rx0, ry0, rx1, ry1, hf, hmax)
-        else {
-            continue;
+    let mut sx0 = [0.0f32; 4];
+    let mut sy0 = [0.0f32; 4];
+    let mut sx1 = [0.0f32; 4];
+    let mut sy1 = [0.0f32; 4];
+    let mut s_slope = [0.0f32; 4];
+    let mut s_k = [0.0f32; 4];
+    let mut s_sign = [0.0f32; 4];
+    let mut s_rs = [0i32; 4];
+    let mut s_re = [0i32; 4];
+    let mut s_xmin = [0.0f32; 4];
+
+    let mut base = 0usize;
+    while base < n_segs {
+        let cnt = (n_segs - base).min(4);
+        let valid_m: i32 = (1i32 << cnt) - 1;
+
+        let (rx0, ry0, rx1, ry1) = if cnt == 4 {
+            // SAFETY: `base + 4 <= n_segs`.
+            unsafe {
+                (
+                    _mm_loadu_ps(px0.add(base)),
+                    _mm_loadu_ps(py0.add(base)),
+                    _mm_loadu_ps(px1.add(base)),
+                    _mm_loadu_ps(py1.add(base)),
+                )
+            }
+        } else {
+            let mut tx0 = [0.0f32; 4];
+            let mut ty0 = [0.0f32; 4];
+            let mut tx1 = [0.0f32; 4];
+            let mut ty1 = [0.0f32; 4];
+            for l in 0..cnt {
+                // SAFETY: `base + l < n_segs`.
+                unsafe {
+                    tx0[l] = *px0.add(base + l);
+                    ty0[l] = *py0.add(base + l);
+                    tx1[l] = *px1.add(base + l);
+                    ty1[l] = *py1.add(base + l);
+                }
+            }
+            // SAFETY: local 4-element arrays are initialized.
+            unsafe {
+                (
+                    _mm_loadu_ps(tx0.as_ptr()),
+                    _mm_loadu_ps(ty0.as_ptr()),
+                    _mm_loadu_ps(tx1.as_ptr()),
+                    _mm_loadu_ps(ty1.as_ptr()),
+                )
+            }
         };
-        let rs = rs_i as usize;
-        let re = re_i as usize;
-        let x_min = x0.min(x1);
-        let x_max = x0.max(x1);
-        if x_min >= wf {
-            continue;
-        }
-        if x_max <= 0.0 {
-            if rs == re {
-                ldy[rs] += (y1 - y0) * sign;
-            } else {
-                ldy[rs] += ((rs + 1) as f32 - y0) * sign;
-                for dy_r in &mut ldy[rs + 1..re] {
-                    *dy_r += sign;
-                }
-                ldy[re] += (y1 - re as f32) * sign;
-            }
+
+        let k_swap = _mm_cmpgt_ps(ry0, ry1);
+        let vx0 = _mm_blendv_ps(rx0, rx1, k_swap);
+        let vy0 = _mm_blendv_ps(ry0, ry1, k_swap);
+        let vx1 = _mm_blendv_ps(rx1, rx0, k_swap);
+        let vy1 = _mm_blendv_ps(ry1, ry0, k_swap);
+        let vsign = _mm_blendv_ps(v_one, v_neg1, k_swap);
+
+        let vdy = _mm_sub_ps(vy1, vy0);
+        let vdx = _mm_sub_ps(vx1, vx0);
+        let vabs_dx = _mm_castsi128_ps(_mm_and_si128(_mm_castps_si128(vdx), v_abs_mask));
+
+        let v_fin_in = _mm_and_ps(
+            _mm_and_ps(
+                _mm_and_ps(_mm_cmpord_ps(rx0, ry0), _mm_cmpord_ps(rx1, ry1)),
+                _mm_and_ps(
+                    _mm_cmpord_ps(_mm_mul_ps(vdy, v_zero), v_zero),
+                    _mm_cmpord_ps(_mm_mul_ps(vdx, v_zero), v_zero),
+                ),
+            ),
+            _mm_and_ps(
+                _mm_and_ps(
+                    _mm_cmpord_ps(_mm_mul_ps(rx0, v_zero), v_zero),
+                    _mm_cmpord_ps(_mm_mul_ps(ry0, v_zero), v_zero),
+                ),
+                _mm_and_ps(
+                    _mm_cmpord_ps(_mm_mul_ps(rx1, v_zero), v_zero),
+                    _mm_cmpord_ps(_mm_mul_ps(ry1, v_zero), v_zero),
+                ),
+            ),
+        );
+        let v_act = _mm_and_ps(
+            v_fin_in,
+            _mm_and_ps(
+                _mm_cmpge_ps(vdy, v_eps),
+                _mm_and_ps(_mm_cmpgt_ps(vy1, v_zero), _mm_cmplt_ps(vy0, v_hf)),
+            ),
+        );
+        let mut act = valid_m & _mm_movemask_ps(v_act);
+        if act == 0 {
+            base += 4;
             continue;
         }
 
-        if is_vert {
-            let in_t0 = !two_tiles || x0 < 16.0;
-            let vx = _mm_set1_ps(x0);
-            let (vc, acc, nq) = if in_t0 {
-                (&vc0, &mut acc0, nq0)
-            } else {
-                (&vc1, &mut acc1, nq1)
-            };
-            let u = [
-                _mm_max_ps(_mm_sub_ps(vc[0], vx), v_zero),
-                _mm_max_ps(_mm_sub_ps(vc[1], vx), v_zero),
-                _mm_max_ps(_mm_sub_ps(vc[2], vx), v_zero),
-                _mm_max_ps(_mm_sub_ps(vc[3], vx), v_zero),
-            ];
-            if rs == re {
-                let dy = (y1 - y0) * sign;
-                let vdy = _mm_set1_ps(dy);
-                for q in 0..nq {
-                    acc[rs][q] = _mm_add_ps(_mm_mul_ps(u[q], vdy), acc[rs][q]);
-                }
-                if in_t0 {
-                    if x0 < 0.0 {
-                        a0[rs] += dy * (-x0);
+        // Exact IEEE-754 `f32` division (ZERO `rcp`, ZERO FMA).
+        let k_vert = _mm_cmplt_ps(vabs_dx, v_veps);
+        let safe_dy = _mm_max_ps(vdy, v_eps);
+        let safe_dx = _mm_max_ps(vabs_dx, v_veps);
+        let vslope = _mm_div_ps(vdx, safe_dy);
+        let vk = _mm_andnot_ps(
+            k_vert,
+            _mm_div_ps(_mm_mul_ps(_mm_mul_ps(v_half, vsign), vdy), safe_dx),
+        );
+
+        let k_top = _mm_cmplt_ps(vy0, v_zero);
+        let k_bot = _mm_cmpgt_ps(vy1, v_hf);
+        let vcx0 = _mm_blendv_ps(vx0, _mm_sub_ps(vx0, _mm_mul_ps(vy0, vslope)), k_top);
+        let vcy0 = _mm_blendv_ps(vy0, v_zero, k_top);
+        let vcx1 = _mm_blendv_ps(
+            vx1,
+            _mm_sub_ps(vx1, _mm_mul_ps(_mm_sub_ps(vy1, v_hf), vslope)),
+            k_bot,
+        );
+        let vcy1 = _mm_blendv_ps(vy1, v_hf, k_bot);
+
+        let v_fin_out = _mm_and_ps(
+            _mm_and_ps(
+                _mm_cmpord_ps(_mm_mul_ps(vslope, v_zero), v_zero),
+                _mm_cmpord_ps(_mm_mul_ps(vk, v_zero), v_zero),
+            ),
+            _mm_and_ps(
+                _mm_cmpord_ps(_mm_mul_ps(vcx0, v_zero), v_zero),
+                _mm_cmpord_ps(_mm_mul_ps(vcx1, v_zero), v_zero),
+            ),
+        );
+        let v_xmin = _mm_min_ps(vcx0, vcx1);
+        let v_xmax = _mm_max_ps(vcx0, vcx1);
+        act &= _mm_movemask_ps(_mm_and_ps(v_fin_out, _mm_cmplt_ps(v_xmin, v_wf)));
+        if act == 0 {
+            base += 4;
+            continue;
+        }
+
+        let v_rs = _mm_min_epi32(_mm_cvttps_epi32(vcy0), v_hmax);
+        let v_re = _mm_min_epi32(
+            _mm_cvttps_epi32(_mm_max_ps(_mm_sub_ps(vcy1, v_eps), vcy0)),
+            v_hmax,
+        );
+        let m_left = _mm_movemask_ps(_mm_cmple_ps(v_xmax, v_zero));
+        let m_vert = _mm_movemask_ps(k_vert);
+
+        // SAFETY: all destination arrays have length 4.
+        unsafe {
+            _mm_storeu_ps(sx0.as_mut_ptr(), vcx0);
+            _mm_storeu_ps(sy0.as_mut_ptr(), vcy0);
+            _mm_storeu_ps(sx1.as_mut_ptr(), vcx1);
+            _mm_storeu_ps(sy1.as_mut_ptr(), vcy1);
+            _mm_storeu_ps(s_slope.as_mut_ptr(), vslope);
+            _mm_storeu_ps(s_k.as_mut_ptr(), vk);
+            _mm_storeu_ps(s_sign.as_mut_ptr(), vsign);
+            _mm_storeu_si128(s_rs.as_mut_ptr().cast(), v_rs);
+            _mm_storeu_si128(s_re.as_mut_ptr().cast(), v_re);
+            _mm_storeu_ps(s_xmin.as_mut_ptr(), v_xmin);
+        }
+
+        // Process active lanes strictly in input order `0..cnt`.
+        while act != 0 {
+            let lane = act.trailing_zeros() as usize;
+            act &= act - 1;
+            let bit = 1i32 << lane;
+
+            let x0 = sx0[lane];
+            let y0 = sy0[lane];
+            let x1 = sx1[lane];
+            let y1 = sy1[lane];
+            let slope = s_slope[lane];
+            let k = s_k[lane];
+            let sign = s_sign[lane];
+            let rs_i = s_rs[lane];
+            let re_i = s_re[lane];
+            let rs = rs_i as usize;
+            let re = re_i as usize;
+            let x_min = s_xmin[lane];
+
+            if (m_left & bit) != 0 {
+                // SAFETY: `rs <= re < height <= 32`.
+                unsafe {
+                    if rs == re {
+                        *ldy.add(rs) += (y1 - y0) * sign;
+                    } else {
+                        *ldy.add(rs) += ((rs_i + 1) as f32 - y0) * sign;
+                        for r in (rs + 1)..re {
+                            *ldy.add(r) += sign;
+                        }
+                        *ldy.add(re) += (y1 - re_i as f32) * sign;
                     }
-                    if two_tiles {
-                        dy1[rs] += dy;
+                }
+                continue;
+            }
+
+            if (m_vert & bit) != 0 {
+                let in_t0 = !two_tiles || x0 < 16.0;
+                let vx = _mm_set1_ps(x0);
+                let (vc, acc, nq) = if in_t0 {
+                    (&vc0, acc0, nq0)
+                } else {
+                    (&vc1, acc1, nq1)
+                };
+                let u = [
+                    _mm_max_ps(_mm_sub_ps(vc[0], vx), v_zero),
+                    _mm_max_ps(_mm_sub_ps(vc[1], vx), v_zero),
+                    _mm_max_ps(_mm_sub_ps(vc[2], vx), v_zero),
+                    _mm_max_ps(_mm_sub_ps(vc[3], vx), v_zero),
+                ];
+                if rs == re {
+                    let dy = (y1 - y0) * sign;
+                    let vdy = _mm_set1_ps(dy);
+                    for (q, &uq) in u.iter().enumerate().take(nq) {
+                        // SAFETY: `rs < height`, `q < nq <= 4`.
+                        unsafe {
+                            let pa = acc.add(rs).cast::<__m128>().add(q);
+                            *pa = _mm_add_ps(_mm_mul_ps(uq, vdy), *pa);
+                        }
                     }
-                }
-            } else {
-                let dy_t = ((rs + 1) as f32 - y0) * sign;
-                let dy_b = (y1 - re as f32) * sign;
-                let vdyt = _mm_set1_ps(dy_t);
-                let vdyb = _mm_set1_ps(dy_b);
-                for q in 0..nq {
-                    acc[rs][q] = _mm_add_ps(_mm_mul_ps(u[q], vdyt), acc[rs][q]);
-                }
-                if rs + 1 < re {
+                    if in_t0 {
+                        // SAFETY: `rs < height`.
+                        unsafe {
+                            if x0 < 0.0 {
+                                *a0.add(rs) += dy * (-x0);
+                            }
+                            if two_tiles {
+                                *dy1.add(rs) += dy;
+                            }
+                        }
+                    }
+                } else {
+                    let dy_t = ((rs_i + 1) as f32 - y0) * sign;
+                    let dy_b = (y1 - re_i as f32) * sign;
+                    let vdyt = _mm_set1_ps(dy_t);
+                    let vdyb = _mm_set1_ps(dy_b);
                     let sign_pos = sign > 0.0;
-                    for row in &mut acc[rs + 1..re] {
-                        for q in 0..nq {
-                            row[q] = if sign_pos {
-                                _mm_add_ps(row[q], u[q])
-                            } else {
-                                _mm_sub_ps(row[q], u[q])
-                            };
+                    for (q, &uq) in u.iter().enumerate().take(nq) {
+                        // SAFETY: `rs <= re < height`, `q < nq <= 4`.
+                        unsafe {
+                            let ps = acc.add(rs).cast::<__m128>().add(q);
+                            *ps = _mm_add_ps(_mm_mul_ps(uq, vdyt), *ps);
+                            for r in (rs + 1)..re {
+                                let pr = acc.add(r).cast::<__m128>().add(q);
+                                *pr = if sign_pos {
+                                    _mm_add_ps(*pr, uq)
+                                } else {
+                                    _mm_sub_ps(*pr, uq)
+                                };
+                            }
+                            let pe = acc.add(re).cast::<__m128>().add(q);
+                            *pe = _mm_add_ps(_mm_mul_ps(uq, vdyb), *pe);
+                        }
+                    }
+                    if in_t0 {
+                        // SAFETY: `rs <= re < height`.
+                        unsafe {
+                            if x0 < 0.0 {
+                                let l0 = -x0;
+                                *a0.add(rs) += dy_t * l0;
+                                for r in (rs + 1)..re {
+                                    *a0.add(r) += sign * l0;
+                                }
+                                *a0.add(re) += dy_b * l0;
+                            }
+                            if two_tiles {
+                                *dy1.add(rs) += dy_t;
+                                for r in (rs + 1)..re {
+                                    *dy1.add(r) += sign;
+                                }
+                                *dy1.add(re) += dy_b;
+                            }
                         }
                     }
                 }
-                for q in 0..nq {
-                    acc[re][q] = _mm_add_ps(_mm_mul_ps(u[q], vdyb), acc[re][q]);
-                }
-                if in_t0 {
-                    if x0 < 0.0 {
-                        let l0 = -x0;
-                        a0[rs] += dy_t * l0;
-                        for a in &mut a0[rs + 1..re] {
-                            *a += sign * l0;
-                        }
-                        a0[re] += dy_b * l0;
-                    }
-                    if two_tiles {
-                        dy1[rs] += dy_t;
-                        for d in &mut dy1[rs + 1..re] {
-                            *d += sign;
-                        }
-                        dy1[re] += dy_b;
-                    }
-                }
+                continue;
             }
-            continue;
-        }
 
-        if !two_tiles {
-            let vk = _mm_set1_ps(k);
-            if rs == re {
-                let dy = (y1 - y0) * sign;
-                let vdy = _mm_set1_ps(dy);
-                let vx0 = _mm_set1_ps(x0);
-                let vx1 = _mm_set1_ps(x1);
-                for q in 0..nq0 {
-                    deposit_quad!(acc0[rs][q], vc0[q], vx0, vx1, vdy, vk);
-                }
-                if x_min < 0.0 {
-                    a0[rs] += eval_i_scalar(0.0, x0, x1, dy, k);
-                }
-            } else {
-                let ny0 = (rs + 1) as f32;
-                let nx0 = mul_add_ieee(ny0 - y0, slope, x0);
-                let dy0 = (ny0 - y0) * sign;
-                let vdy0 = _mm_set1_ps(dy0);
-                let vx0 = _mm_set1_ps(x0);
-                let vnx0 = _mm_set1_ps(nx0);
-                let mut u = [v_zero; 4];
-                let mut d = [v_zero; 4];
-                for q in 0..nq0 {
-                    let uq = _mm_max_ps(_mm_sub_ps(vc0[q], vx0), v_zero);
-                    let dq = _mm_sub_ps(vc0[q], vnx0);
-                    let unq = _mm_max_ps(dq, v_zero);
-                    let dt = _mm_sub_ps(uq, unq);
-                    let base = _mm_add_ps(_mm_mul_ps(_mm_min_ps(uq, unq), vdy0), acc0[rs][q]);
-                    acc0[rs][q] = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(dt, dt), vk), base);
-                    u[q] = unq;
-                    d[q] = dq;
-                }
-                let neg = x_min < 0.0;
-                if neg && (x0 < 0.0 || nx0 < 0.0) {
-                    a0[rs] += eval_i_scalar(0.0, x0, nx0, dy0, k);
-                }
-                let mut cx = nx0;
-                if rs + 1 < re {
+            if !two_tiles {
+                let vk_s = _mm_set1_ps(k);
+                if rs == re {
+                    let dy = (y1 - y0) * sign;
+                    let vdy = _mm_set1_ps(dy);
+                    let vx0 = _mm_set1_ps(x0);
+                    let vx1 = _mm_set1_ps(x1);
+                    for (q, &vcq) in vc0.iter().enumerate().take(nq0) {
+                        // SAFETY: `rs < height`, `q < nq0 <= 4`.
+                        unsafe {
+                            let pa = acc0.add(rs).cast::<__m128>().add(q);
+                            deposit_quad!(*pa, vcq, vx0, vx1, vdy, vk_s);
+                        }
+                    }
+                    if x_min < 0.0 {
+                        // SAFETY: `rs < height`.
+                        unsafe { *a0.add(rs) += eval_i_scalar(0.0, x0, x1, dy, k) };
+                    }
+                } else {
+                    let ny0 = (rs_i + 1) as f32;
+                    let nx0 = mul_add_ieee(ny0 - y0, slope, x0);
+                    let dy0 = (ny0 - y0) * sign;
+                    let dy_e = (y1 - re_i as f32) * sign;
+                    let vdy0 = _mm_set1_ps(dy0);
+                    let vdye = _mm_set1_ps(dy_e);
+                    let vx0 = _mm_set1_ps(x0);
+                    let vnx0 = _mm_set1_ps(nx0);
+                    let vx1 = _mm_set1_ps(x1);
                     let v_slope = _mm_set1_ps(slope);
                     let slope_pos = slope >= 0.0;
                     let sign_pos = sign > 0.0;
-                    for r in (rs + 1)..re {
-                        for q in 0..nq0 {
-                            let dq = _mm_sub_ps(d[q], v_slope);
-                            let unq = _mm_max_ps(dq, v_zero);
-                            let dt = _mm_sub_ps(u[q], unq);
-                            let um = if slope_pos { unq } else { u[q] };
-                            let ar = if sign_pos {
-                                _mm_add_ps(acc0[r][q], um)
-                            } else {
-                                _mm_sub_ps(acc0[r][q], um)
-                            };
-                            acc0[r][q] = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(dt, dt), vk), ar);
-                            u[q] = unq;
-                            d[q] = dq;
-                        }
-                        if neg {
-                            let nx = cx + slope;
-                            if cx < 0.0 || nx < 0.0 {
-                                a0[r] += eval_i_scalar(0.0, cx, nx, sign, k);
+
+                    // Loop `q` outside `r` so each quad stays in registers
+                    // across all interior rows.
+                    for (q, &vcq) in vc0.iter().enumerate().take(nq0) {
+                        let mut uq = _mm_max_ps(_mm_sub_ps(vcq, vx0), v_zero);
+                        let mut dq = _mm_sub_ps(vcq, vnx0);
+                        let mut unq = _mm_max_ps(dq, v_zero);
+                        let dt0 = _mm_sub_ps(uq, unq);
+                        // SAFETY: `rs <= re < height`, `q < nq0 <= 4`.
+                        unsafe {
+                            let ps = acc0.add(rs).cast::<__m128>().add(q);
+                            let base0 = _mm_add_ps(_mm_mul_ps(_mm_min_ps(uq, unq), vdy0), *ps);
+                            *ps = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(dt0, dt0), vk_s), base0);
+                            uq = unq;
+                            for r in (rs + 1)..re {
+                                dq = _mm_sub_ps(dq, v_slope);
+                                unq = _mm_max_ps(dq, v_zero);
+                                let dt = _mm_sub_ps(uq, unq);
+                                let um = if slope_pos { unq } else { uq };
+                                let pr = acc0.add(r).cast::<__m128>().add(q);
+                                let ar = if sign_pos {
+                                    _mm_add_ps(*pr, um)
+                                } else {
+                                    _mm_sub_ps(*pr, um)
+                                };
+                                *pr = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(dt, dt), vk_s), ar);
+                                uq = unq;
                             }
-                            cx = nx;
+                            let une = _mm_max_ps(_mm_sub_ps(vcq, vx1), v_zero);
+                            let dte = _mm_sub_ps(uq, une);
+                            let pe = acc0.add(re).cast::<__m128>().add(q);
+                            let ae = _mm_add_ps(_mm_mul_ps(_mm_min_ps(uq, une), vdye), *pe);
+                            *pe = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(dte, dte), vk_s), ae);
+                        }
+                    }
+
+                    if x_min < 0.0 {
+                        // SAFETY: `rs <= re < height`.
+                        unsafe {
+                            if x0 < 0.0 || nx0 < 0.0 {
+                                *a0.add(rs) += eval_i_scalar(0.0, x0, nx0, dy0, k);
+                            }
+                            let mut cx = nx0;
+                            for r in (rs + 1)..re {
+                                let nx = cx + slope;
+                                if cx < 0.0 || nx < 0.0 {
+                                    *a0.add(r) += eval_i_scalar(0.0, cx, nx, sign, k);
+                                }
+                                cx = nx;
+                            }
+                            if cx < 0.0 || x1 < 0.0 {
+                                *a0.add(re) += eval_i_scalar(0.0, cx, x1, dy_e, k);
+                            }
                         }
                     }
                 }
-                let dy_e = (y1 - re as f32) * sign;
-                let vdye = _mm_set1_ps(dy_e);
-                let vx1 = _mm_set1_ps(x1);
-                for q in 0..nq0 {
-                    let unq = _mm_max_ps(_mm_sub_ps(vc0[q], vx1), v_zero);
-                    let dt = _mm_sub_ps(u[q], unq);
-                    let ae = _mm_add_ps(_mm_mul_ps(_mm_min_ps(u[q], unq), vdye), acc0[re][q]);
-                    acc0[re][q] = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(dt, dt), vk), ae);
-                }
-                if neg && (cx < 0.0 || x1 < 0.0) {
-                    a0[re] += eval_i_scalar(0.0, cx, x1, dy_e, k);
-                }
-            }
-        } else {
-            let vk = _mm_set1_ps(k);
-            let mut cy = y0;
-            let mut cx = x0;
-            for r in rs..=re {
-                let ny = if r == re { y1 } else { (r + 1) as f32 };
-                let nx = if r == re {
-                    x1
-                } else {
-                    mul_add_ieee(ny - y0, slope, x0)
-                };
-                let dy = (ny - cy) * sign;
-                let rl = cx.min(nx);
-                let rh = cx.max(nx);
-                if rh <= 0.0 {
-                    ldy[r] += dy;
-                } else if rh <= 16.0 {
-                    let vdy = _mm_set1_ps(dy);
-                    let vx0 = _mm_set1_ps(cx);
-                    let vx1 = _mm_set1_ps(nx);
-                    for q in 0..4 {
-                        deposit_quad!(acc0[r][q], vc0[q], vx0, vx1, vdy, vk);
-                    }
-                    if rl < 0.0 {
-                        a0[r] += eval_i_scalar(0.0, cx, nx, dy, k);
-                    }
-                    dy1[r] += dy;
-                } else if rl >= 16.0 {
-                    if rl < wf {
-                        let vdy = _mm_set1_ps(dy);
-                        let vx0 = _mm_set1_ps(cx);
-                        let vx1 = _mm_set1_ps(nx);
-                        for q in 0..nq1 {
-                            deposit_quad!(acc1[r][q], vc1[q], vx0, vx1, vdy, vk);
+            } else {
+                let vk_s = _mm_set1_ps(k);
+                let mut cy = y0;
+                let mut cx = x0;
+                for r in rs..=re {
+                    let ny = if r == re { y1 } else { (r + 1) as f32 };
+                    let nx = if r == re {
+                        x1
+                    } else {
+                        mul_add_ieee(ny - y0, slope, x0)
+                    };
+                    let dy = (ny - cy) * sign;
+                    let rl = cx.min(nx);
+                    let rh = cx.max(nx);
+                    // SAFETY: `r < height` and `two_tiles` initialized `acc1`/`a16`/`dy1`.
+                    unsafe {
+                        if rh <= 0.0 {
+                            *ldy.add(r) += dy;
+                        } else if rh <= 16.0 {
+                            let vdy = _mm_set1_ps(dy);
+                            let vx0 = _mm_set1_ps(cx);
+                            let vx1 = _mm_set1_ps(nx);
+                            for (q, &vcq) in vc0.iter().enumerate() {
+                                let pa = acc0.add(r).cast::<__m128>().add(q);
+                                deposit_quad!(*pa, vcq, vx0, vx1, vdy, vk_s);
+                            }
+                            if rl < 0.0 {
+                                *a0.add(r) += eval_i_scalar(0.0, cx, nx, dy, k);
+                            }
+                            *dy1.add(r) += dy;
+                        } else if rl >= 16.0 {
+                            if rl < wf {
+                                let vdy = _mm_set1_ps(dy);
+                                let vx0 = _mm_set1_ps(cx);
+                                let vx1 = _mm_set1_ps(nx);
+                                for (q, &vcq) in vc1.iter().enumerate().take(nq1) {
+                                    let pa = acc1.add(r).cast::<__m128>().add(q);
+                                    deposit_quad!(*pa, vcq, vx0, vx1, vdy, vk_s);
+                                }
+                            }
+                        } else {
+                            let vdy = _mm_set1_ps(dy);
+                            let vx0 = _mm_set1_ps(cx);
+                            let vx1 = _mm_set1_ps(nx);
+                            for (q, &vcq) in vc0.iter().enumerate() {
+                                let pa = acc0.add(r).cast::<__m128>().add(q);
+                                deposit_quad!(*pa, vcq, vx0, vx1, vdy, vk_s);
+                            }
+                            for (q, &vcq) in vc1.iter().enumerate().take(nq1) {
+                                let pa = acc1.add(r).cast::<__m128>().add(q);
+                                deposit_quad!(*pa, vcq, vx0, vx1, vdy, vk_s);
+                            }
+                            if rl < 0.0 {
+                                *a0.add(r) += eval_i_scalar(0.0, cx, nx, dy, k);
+                            }
+                            *a16.add(r) += eval_i_scalar(16.0, cx, nx, dy, k);
                         }
                     }
-                } else {
-                    let vdy = _mm_set1_ps(dy);
-                    let vx0 = _mm_set1_ps(cx);
-                    let vx1 = _mm_set1_ps(nx);
-                    for q in 0..4 {
-                        deposit_quad!(acc0[r][q], vc0[q], vx0, vx1, vdy, vk);
-                    }
-                    for q in 0..nq1 {
-                        deposit_quad!(acc1[r][q], vc1[q], vx0, vx1, vdy, vk);
-                    }
-                    if rl < 0.0 {
-                        a0[r] += eval_i_scalar(0.0, cx, nx, dy, k);
-                    }
-                    a16[r] += eval_i_scalar(16.0, cx, nx, dy, k);
+                    cx = nx;
+                    cy = ny;
                 }
-                cx = nx;
-                cy = ny;
             }
         }
+        base += 4;
     }
 
     for r in 0..height {
-        let l = ldy[r];
         // SAFETY: `r < height` and caller guarantees `out.len() >= (height - 1) * stride + width`.
-        let row_ptr = unsafe { out.as_mut_ptr().add(r * stride) };
-        resolve_tile16!(acc0[r], a0[r], l, nq0, row_ptr, width.min(16));
+        let (l, a0_r, row_ptr, p_acc0) = unsafe {
+            (
+                *ldy.add(r),
+                *a0.add(r),
+                out.as_mut_ptr().add(r * stride),
+                acc0.add(r),
+            )
+        };
+        resolve_tile16!(p_acc0, a0_r, 0.0, l, false, nq0, row_ptr, width.min(16));
         if two_tiles {
-            // SAFETY: `two_tiles` guarantees `width > 16`.
-            let dst1 = unsafe { row_ptr.add(16) };
-            resolve_tile16!(acc1[r], a16[r], dy1[r] + l, nq1, dst1, width - 16);
+            // SAFETY: `two_tiles` guarantees `width > 16` and `acc1`/`a16`/`dy1` initialized.
+            let (d1, a16_r, dst1, p_acc1) =
+                unsafe { (*dy1.add(r), *a16.add(r), row_ptr.add(16), acc1.add(r)) };
+            resolve_tile16!(p_acc1, a16_r, d1, l, true, nq1, dst1, width - 16);
         }
     }
 }
@@ -886,6 +1133,12 @@ unsafe fn small_sse42(
 // AVX2 kernels (x86-64-v2/v3 & Rust 1.88!) — 8-wide IEEE-754, ZERO FMA!
 // =========================================================================
 
+/// Deposits one segment row piece into an 8-column AVX2 accumulator using
+/// pure IEEE-754 non-FMA arithmetic. O(1).
+///
+/// # Safety
+///
+/// CPU must support AVX2 and `acc` must point to a valid writable `__m256`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -907,6 +1160,11 @@ unsafe fn deposit_row_avx2(acc: *mut __m256, vc: __m256, x0: f32, x1: f32, dy: f
     }
 }
 
+/// Converts 8 accumulated AVX2 coverage values into packed `u8` bytes. O(1).
+///
+/// # Safety
+///
+/// CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -935,6 +1193,11 @@ unsafe fn cov_to_u8_avx2(raw: __m256, even_odd: bool) -> __m128i {
     _mm_packus_epi16(i16s, i16s)
 }
 
+/// Resolves an 8-column AVX2 cumulative integral tile via finite difference. O(1).
+///
+/// # Safety
+///
+/// CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -1303,6 +1566,11 @@ unsafe fn small_avx2(
 // AVX-512 kernels (`has_avx512`, `avx512f,avx512bw,avx512vl`) — ZERO FMA!
 // =========================================================================
 
+/// Returns the 16 column knot positions `base + [1..=16]`. O(1).
+///
+/// # Safety
+///
+/// CPU must support `avx512f`, `avx512bw`, and `avx512vl`.
 #[cfg(all(target_arch = "x86_64", has_avx512))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[allow(clippy::incompatible_msrv)]
@@ -1316,6 +1584,11 @@ unsafe fn load_vc16_avx512(base: f32) -> __m512 {
     )
 }
 
+/// Converts 16 accumulated AVX-512 coverage values into packed `u8` bytes. O(1).
+///
+/// # Safety
+///
+/// CPU must support `avx512f`, `avx512bw`, and `avx512vl`.
 #[cfg(all(target_arch = "x86_64", has_avx512))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[allow(clippy::incompatible_msrv)]
@@ -1341,6 +1614,13 @@ unsafe fn cov_to_u8_avx512(raw: __m512, even_odd: bool) -> __m128i {
     _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(cov, v_255)))
 }
 
+/// Deposits one segment row piece into a 16-column AVX-512 accumulator using
+/// pure IEEE-754 non-FMA arithmetic. O(1).
+///
+/// # Safety
+///
+/// CPU must support `avx512f`, `avx512bw`, and `avx512vl`, and `acc` must
+/// point to a valid writable `__m512`.
 #[cfg(all(target_arch = "x86_64", has_avx512))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[allow(clippy::incompatible_msrv)]
@@ -1915,9 +2195,15 @@ mod tests {
             (13.4, 21.8, -1.9, 17.1),
             (-1.9, 17.1, -3.37, -2.13),
         ];
+        // Exercises tile-1 resolve with both left-clipped `ldy` and tile-0 `dy1`.
+        let mut t1_left_and_t0 = Vec::new();
+        t1_left_and_t0.extend_from_slice(&segs_from_rect(-2.5, 1.25, 22.75, 22.5));
+        t1_left_and_t0.extend_from_slice(&segs_from_rect(3.1, 4.3, 11.7, 19.8));
+        t1_left_and_t0.extend_from_slice(&segs_from_rect(17.2, 6.4, 21.9, 17.6));
         let kernels = Kernel::supported();
         for (name, base, w, h) in [
             ("nested", nested.as_slice(), 24usize, 24usize),
+            ("t1_left_and_t0", t1_left_and_t0.as_slice(), 24, 24),
             ("diamond", diamond.as_slice(), 32, 32),
             ("clipped", clipped.as_slice(), 16, 16),
             ("narrow", diamond.as_slice(), 7, 15),

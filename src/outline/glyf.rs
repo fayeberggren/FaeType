@@ -444,7 +444,7 @@ pub(crate) fn outline_trace(
 /// `glyf` glyphs rendered unfitted at an axis-aligned positive scale
 /// (`[scale, 0, 0, -scale, phase_x, phase_y]`) within `32 × 32` pixels.
 /// Writes tightly packed `u8` coverage (`stride = width`) into `out` with
-/// `0 B` heap allocation and returns `Some(Ok(raster))` on hit, or `None` to
+/// `0 B` heap allocation and returns `Some(raster)` on hit, or `None` to
 /// fall back to the full outline pipeline.
 /// O(c + p + s + sum_i r_span_i + width × height).
 #[allow(clippy::too_many_arguments)]
@@ -524,13 +524,10 @@ pub(crate) fn try_raster_simple_small(
     // Compute exact quadratic extrema bounding box in font units (ignoring
     // off-curve control points that do not expand the curve's hull), then snap
     // through `Spot` so `Raster` matches `Form::make` bit-for-bit.
-    let [mut min_x, mut min_y, mut max_x, mut max_y] = [
-        f32::INFINITY,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-    ];
-    let quad_ext = |p0: f32, p1: f32, p2: f32, lo: &mut f32, hi: &mut f32| {
+    // `simd::glyf_points` already outputs finite `i32 as f32` coordinates
+    // bounded by `largest <= limit`.
+    #[inline(always)]
+    fn quad_ext(p0: f32, p1: f32, p2: f32, lo: &mut f32, hi: &mut f32) {
         *lo = lo.min(p0).min(p2);
         *hi = hi.max(p0).max(p2);
         if p1 < *lo || p1 > *hi {
@@ -545,7 +542,13 @@ pub(crate) fn try_raster_simple_small(
                 }
             }
         }
-    };
+    }
+    let [mut min_x, mut min_y, mut max_x, mut max_y] = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
     let mut b_start = 0usize;
     let mut has_bounds = false;
     for &c_end_excl in &ends[..nc] {
@@ -556,13 +559,6 @@ pub(crate) fn try_raster_simple_small(
         }
         let p_first = pts[b_start];
         let p_last = pts[c_end];
-        if !(p_first[0].is_finite()
-            && p_first[1].is_finite()
-            && p_last[0].is_finite()
-            && p_last[1].is_finite())
-        {
-            return None;
-        }
         let first_on = (flags[b_start] & ON_CURVE) != 0;
         let last_on = (flags[c_end] & ON_CURVE) != 0;
         let (start_pt, mut idx) = if first_on {
@@ -579,26 +575,20 @@ pub(crate) fn try_raster_simple_small(
             )
         };
         let mut pen = start_pt;
-        min_x = min_x.min(pen[0]);
-        max_x = max_x.max(pen[0]);
-        min_y = min_y.min(pen[1]);
-        max_y = max_y.max(pen[1]);
-        has_bounds = true;
         let mut pending_off: Option<Point> = None;
         while idx <= c_end {
             let p = pts[idx];
-            if !p[0].is_finite() || !p[1].is_finite() {
-                return None;
-            }
             if (flags[idx] & ON_CURVE) != 0 {
                 if let Some(off) = pending_off.take() {
                     quad_ext(pen[0], off[0], p[0], &mut min_x, &mut max_x);
                     quad_ext(pen[1], off[1], p[1], &mut min_y, &mut max_y);
-                } else {
-                    min_x = min_x.min(p[0]);
-                    max_x = max_x.max(p[0]);
-                    min_y = min_y.min(p[1]);
-                    max_y = max_y.max(p[1]);
+                    has_bounds = true;
+                } else if p != pen {
+                    min_x = min_x.min(pen[0]).min(p[0]);
+                    max_x = max_x.max(pen[0]).max(p[0]);
+                    min_y = min_y.min(pen[1]).min(p[1]);
+                    max_y = max_y.max(pen[1]).max(p[1]);
+                    has_bounds = true;
                 }
                 pen = p;
             } else {
@@ -606,6 +596,7 @@ pub(crate) fn try_raster_simple_small(
                     let mid = [0.5 * (off[0] + p[0]), 0.5 * (off[1] + p[1])];
                     quad_ext(pen[0], off[0], mid[0], &mut min_x, &mut max_x);
                     quad_ext(pen[1], off[1], mid[1], &mut min_y, &mut max_y);
+                    has_bounds = true;
                     pen = mid;
                 }
                 pending_off = Some(p);
@@ -615,6 +606,13 @@ pub(crate) fn try_raster_simple_small(
         if let Some(off) = pending_off {
             quad_ext(pen[0], off[0], start_pt[0], &mut min_x, &mut max_x);
             quad_ext(pen[1], off[1], start_pt[1], &mut min_y, &mut max_y);
+            has_bounds = true;
+        } else if pen != start_pt {
+            min_x = min_x.min(pen[0]).min(start_pt[0]);
+            max_x = max_x.max(pen[0]).max(start_pt[0]);
+            min_y = min_y.min(pen[1]).min(start_pt[1]);
+            max_y = max_y.max(pen[1]).max(start_pt[1]);
+            has_bounds = true;
         }
         b_start = c_end_excl;
     }
@@ -2783,5 +2781,50 @@ pub mod tests {
             .unwrap();
             assert_eq!(got.eights(), expected.eights(), "number = {number}");
         }
+    }
+
+    #[test]
+    fn degenerate_zero_length_contour_returns_none() {
+        // Simple glyph with a single degenerate contour `[(100, 100), (100, 100)]`,
+        // both on-curve, rendered at non-integer pixel coordinates.
+        let mut body = Vec::new();
+        body.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours = 1
+        body.extend_from_slice(&100i16.to_be_bytes()); // xMin
+        body.extend_from_slice(&100i16.to_be_bytes()); // yMin
+        body.extend_from_slice(&100i16.to_be_bytes()); // xMax
+        body.extend_from_slice(&100i16.to_be_bytes()); // yMax
+        body.extend_from_slice(&1u16.to_be_bytes()); // endPtsOfContours[0] = 1
+        body.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+        body.push(ON_CURVE); // pt 0 flag
+        body.push(ON_CURVE); // pt 1 flag
+        body.extend_from_slice(&100i16.to_be_bytes()); // pt 0 dx
+        body.extend_from_slice(&0i16.to_be_bytes()); // pt 1 dx
+        body.extend_from_slice(&100i16.to_be_bytes()); // pt 0 dy
+        body.extend_from_slice(&0i16.to_be_bytes()); // pt 1 dy
+        let loca_bytes = [0u8, 0, (body.len() / 2) as u8];
+        let _ = loca_bytes;
+        let loca_long: Vec<u8> = [0u32, body.len() as u32]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let loca = Loca::checked(&loca_long, true, 1);
+        let hmtx_bytes: Vec<u8> = [500u16, 100u16]
+            .into_iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        let hmtx = Metrics::checked(&hmtx_bytes, 1);
+        let mut out = [0u8; 32 * 32];
+        let res = try_raster_simple_small(
+            &body,
+            &loca,
+            &hmtx,
+            0,
+            1000,
+            16.0 / 1000.0,
+            [0.37, 0.63],
+            &mut Work::new(MAX_WORK),
+            &mut out,
+        );
+        assert!(res.is_none());
     }
 }
