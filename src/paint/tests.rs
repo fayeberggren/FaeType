@@ -3613,8 +3613,8 @@ fn simd_offset_colormatrix_and_arithmetic_match_exact_semantics() {
     );
     for px in pic.pixels.chunks_exact(4) {
         let a_lin = f64::from(px[3]) / 255.0;
-        let max_enc = ((crate::image::color::srgb_encode(a_lin) * 255.0).ceil() as u8)
-            .saturating_add(1);
+        let max_enc =
+            ((crate::image::color::srgb_encode(a_lin) * 255.0).ceil() as u8).saturating_add(1);
         assert!(
             px[0] <= max_enc && px[1] <= max_enc && px[2] <= max_enc,
             "px={px:?} max_enc={max_enc}"

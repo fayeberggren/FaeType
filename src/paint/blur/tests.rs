@@ -1,6 +1,7 @@
 //! Blurs against the Gaussian summed in `f64`, and against themselves over
 //! other pixels.
 
+use super::super::BAND;
 use super::super::tests::{pixel, set};
 use super::*;
 use crate::test_memory::peak_while;
