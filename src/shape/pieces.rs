@@ -62,12 +62,71 @@ const GAP: usize = 24;
 /// The work of a lesson beside what its text costs, in sixteenths of a unit.
 const ROUND: u64 = 400;
 
-/// Sentinel in [`Pieces::fast_links`] when neither a direct nor side link is cached.
-const FAST_UNKNOWN: u32 = u32::MAX;
+/// `u16` encoding in [`Pieces::fast_links`]:
+/// - `0x0000..=0x7FFF`: `Link::Apart { flag: bit 14, sum: sign-extended 14-bit (-8192..=8191) }`.
+/// - `0x8000..=0xFFFC`: `Link::Joined(v & 0x7FFF)`.
+/// - [`FAST_SPILL`]: direct link whose sum or joined number does not fit in the `u16` slot.
+/// - [`FAST_SIDE`]: `Apart { flag: false, sum: 0 }` derived from facing `SHUT` sides (`open = true`).
+/// - [`FAST_UNKNOWN`]: neither direct nor shut-side link cached (check `link_of_sides`).
+const FAST_SPILL: u16 = 0xFFFD;
+const FAST_SIDE: u16 = 0xFFFE;
+const FAST_UNKNOWN: u16 = 0xFFFF;
 
-/// Bit set in [`Pieces::fast_links`] when an entry comes from piece sides rather than a
-/// direct link (so `open` is true during learning, while read-only assembly may use it).
-const FAST_SIDE: u32 = 1 << 29;
+/// Encodes a direct `Link::value()` into a 16-bit [`Pieces::fast_links`] slot. O(1).
+#[inline(always)]
+fn pack_fast(value: u32) -> u16 {
+    if (value >> 30) == 1 {
+        let number = value as u16;
+        if number <= 0x7FFC {
+            0x8000 | number
+        } else {
+            FAST_SPILL
+        }
+    } else {
+        let flag = (value >> 16) & 1 != 0;
+        let sum = value as i16;
+        if (-8192..=8191).contains(&sum) {
+            (u16::from(flag) << 14) | ((sum as u16) & 0x3FFF)
+        } else {
+            FAST_SPILL
+        }
+    }
+}
+
+/// Decodes a `0x0000..=0x7FFF` [`Pieces::fast_links`] slot into `(flag, sum)`. O(1).
+#[inline(always)]
+fn unpack_fast_apart(v: u16) -> (bool, i16) {
+    debug_assert!(v < 0x8000);
+    let flag = (v & 0x4000) != 0;
+    let sum = ((v as i16) << 2) >> 2;
+    (flag, sum)
+}
+
+/// Resolves the link between unmasked pieces `prev` and `b` for read-only assembly, consulting
+/// `fast_links` when in bounds and falling back to `links` / `link_of_sides` otherwise. O(1).
+#[inline(always)]
+fn resolve_link_read(pieces: &Pieces, prev: usize, b: usize) -> Option<Link> {
+    let dim = usize::from(pieces.fast_dim);
+    if prev < dim && b < dim {
+        let v = pieces.fast_links[prev * dim + b];
+        return match v {
+            0x0000..=0x7FFF => {
+                let (flag, sum) = unpack_fast_apart(v);
+                Some(Link::Apart { flag, sum })
+            }
+            FAST_SIDE => Some(APART),
+            FAST_UNKNOWN => pieces.link_of_sides(prev as Number, b as Number),
+            FAST_SPILL => pieces
+                .links
+                .get(key(prev as Number, b as Number))
+                .map(Link::read),
+            v => Some(Link::Joined(v & 0x7FFF)),
+        };
+    }
+    pieces
+        .link_ledger(prev as Number, b as Number)
+        .or_else(|| pieces.link_of_sides(prev as Number, b as Number))
+}
 
 /// Fast read-only assembly of `asked` from already-known `pieces`. Returns `None` if any piece
 /// is missing, full, or cannot use pieces. Caller must ensure the recipe is piece-eligible and
@@ -89,7 +148,7 @@ pub(super) fn put_together_read(
     let rtl = dir == Direction::RightToLeft;
     let down = dir.is_vertical();
     let ends = asked.recipe.kern && rtl;
-    if pieces.fast_shift != 0 && !down && !has_forms(asked.recipe, run) {
+    if pieces.fast_dim != 0 && !down && !has_forms(asked.recipe, run) {
         if rtl && text.len() <= 64 {
             match put_read_rtl_stack(text, pieces, ends) {
                 FastRead::Done(glyphs) => return Some(glyphs),
@@ -97,11 +156,7 @@ pub(super) fn put_together_read(
                 FastRead::Fallback => {}
             }
         } else if !rtl {
-            match put_read_ltr_fast(text, pieces) {
-                FastRead::Done(glyphs) => return Some(glyphs),
-                FastRead::Miss => return None,
-                FastRead::Fallback => {}
-            }
+            return put_read_ltr_fast(text, pieces);
         }
     }
     let first = text.as_bytes()[0];
@@ -143,8 +198,7 @@ fn estimate_glyphs(len: usize, first: u8) -> usize {
 /// indirection for inline pieces, and the post-loop `glyphs.reverse()`. O(characters).
 fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
     const CAP: usize = 32;
-    let shift = pieces.fast_shift;
-    let dim = 1usize << shift;
+    let dim = usize::from(pieces.fast_dim);
     let fast = &pieces.fast_links;
     let list = &pieces.list;
     let mut buf: [MaybeUninit<ShapedGlyph>; CAP] = [const { MaybeUninit::uninit() }; CAP];
@@ -158,19 +212,29 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         if b == 0 {
             return FastRead::Miss;
         }
-        if (prev | b) >= dim {
+        let link = if prev < dim && b < dim {
+            match fast[prev * dim + b] {
+                0x0000..=0x7FFF => {
+                    let (flag, sum) = unpack_fast_apart(fast[prev * dim + b]);
+                    Link::Apart { flag, sum }
+                }
+                FAST_SIDE => APART,
+                FAST_UNKNOWN => match pieces.link_of_sides(prev as Number, b as Number) {
+                    Some(link) => link,
+                    None => return FastRead::Miss,
+                },
+                FAST_SPILL => match pieces.links.get(key(prev as Number, b as Number)) {
+                    Some(value) => Link::read(value),
+                    None => return FastRead::Miss,
+                },
+                _ => return FastRead::Fallback,
+            }
+        } else {
             return FastRead::Fallback;
-        }
-        let v = match fast[(prev << shift) | b] {
-            FAST_UNKNOWN => match pieces.link_of_sides(prev as Number, b as Number) {
-                Some(link) => FAST_SIDE | link.value(),
-                None => return FastRead::Miss,
-            },
-            hit => hit,
         };
-        if (v >> 30) == 1 {
+        let Link::Apart { flag, sum } = link else {
             return FastRead::Fallback;
-        }
+        };
         let piece = list[b];
         if !piece.is_known() {
             return FastRead::Miss;
@@ -178,9 +242,6 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         if !piece.is_inline() {
             return FastRead::Fallback;
         }
-        let lv = v & !FAST_SIDE;
-        let flag = (lv >> 16) & 1 != 0;
-        let sum = lv as i16;
         if sum != 0 && !first_glyph {
             // SAFETY: `!first_glyph` guarantees `cursor < CAP`, so `buf[cursor]` was initialized.
             unsafe {
@@ -205,28 +266,20 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         prev = b;
     }
 
-    if ends {
-        if prev >= dim {
-            return FastRead::Fallback;
-        }
-        let v = match fast[(prev << shift) | usize::from(EDGE)] {
-            FAST_UNKNOWN => match pieces.link_of_sides(prev as Number, EDGE) {
-                Some(link) => FAST_SIDE | link.value(),
-                None => return FastRead::Miss,
-            },
-            hit => hit,
-        };
-        if (v >> 30) == 1 {
-            return FastRead::Fallback;
-        }
-        let sum = (v & !FAST_SIDE) as i16;
-        if sum != 0 && !first_glyph {
+    // Always check `(prev, EDGE)` for `Link::Joined` at run end (e.g. `Row::note`, `shrink-last`,
+    // USE `fina`); apply end kerning only when `ends` is true.
+    let end_edge = usize::from(EDGE);
+    match resolve_link_read(pieces, prev, end_edge) {
+        Some(Link::Joined(_)) => return FastRead::Fallback,
+        None if ends => return FastRead::Miss,
+        Some(Link::Apart { sum, .. }) if ends && sum != 0 && !first_glyph => {
             // SAFETY: `!first_glyph` guarantees `cursor < CAP`, so `buf[cursor]` was initialized.
             unsafe {
                 let last = buf[cursor].assume_init_mut();
                 last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
             }
         }
+        _ => {}
     }
 
     if !first_glyph {
@@ -250,56 +303,98 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
     FastRead::Done(out)
 }
 
-/// Fast path for LTR settled non-joining horizontal runs using the L1d 2D `fast_links` matrix
-/// and inline single-glyph pieces, without the dummy `EDGE` step. O(characters).
-fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> FastRead {
-    let shift = pieces.fast_shift;
-    let dim = 1usize << shift;
-    let fast = &pieces.fast_links;
+/// 1-piece delayed-emit fast path for LTR settled non-joining horizontal runs.
+/// Handles `fast_links` hits in one 16-bit L1d load, out-of-bounds indices via `links`/sides,
+/// `Link::Joined` ligatures inline without discarding `out`, and `(cur, EDGE)` at run end.
+/// O(characters + glyphs).
+fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
     let list = &pieces.list;
     let first = text.as_bytes()[0];
     let mut out: Vec<ShapedGlyph> = Vec::with_capacity(estimate_glyphs(text.len(), first));
-    let mut prev = usize::from(EDGE);
+    let mut before = 0usize;
+    let mut cur = usize::from(EDGE);
+    let mut cur_at = 0usize;
+    let mut cur_grown = false;
+    let mut cur_link = Some(APART);
 
     for (at, ch) in text.char_indices() {
         let b_raw = pieces.letters.get(u32::from(ch));
         let b = usize::from(b_raw & !SHUT);
         if b == 0 {
-            return FastRead::Miss;
+            return None;
         }
-        if (prev | b) >= dim {
-            return FastRead::Fallback;
-        }
-        let v = match fast[(prev << shift) | b] {
-            FAST_UNKNOWN => match pieces.link_of_sides(prev as Number, b as Number) {
-                Some(link) => FAST_SIDE | link.value(),
-                None => return FastRead::Miss,
-            },
-            hit => hit,
+        let ahead = if !cur_grown || list[cur].leads() {
+            resolve_link_read(pieces, cur, b)
+        } else {
+            None
         };
-        if (v >> 30) == 1 {
-            return FastRead::Fallback;
+        if let Some(Link::Joined(joined)) = ahead {
+            cur = usize::from(joined);
+            cur_grown = true;
+            continue;
         }
-        let piece = list[b];
-        if !piece.is_known() {
-            return FastRead::Miss;
+        if cur != usize::from(EDGE) {
+            let piece = list[cur];
+            if !piece.is_known() {
+                return None;
+            }
+            let link = if cur_grown && before != 0 {
+                pieces
+                    .link_of_sides(before as Number, cur as Number)
+                    .or_else(|| resolve_link_read(pieces, before, cur))
+            } else {
+                cur_link.or_else(|| pieces.link_of_sides(before as Number, cur as Number))
+            };
+            let Some(Link::Apart { flag, sum }) = link else {
+                return None;
+            };
+            if sum != 0
+                && let Some(last) = out.last_mut()
+            {
+                last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
+            }
+            emit_piece(pieces, piece, cur_at as u32, flag, false, &mut out);
         }
-        let lv = v & !FAST_SIDE;
-        let flag = (lv >> 16) & 1 != 0;
-        let sum = lv as i16;
-        if sum != 0
-            && let Some(last) = out.last_mut()
-        {
-            last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
-        }
-        emit_piece(pieces, piece, at as u32, flag, false, &mut out);
-        prev = b;
+        before = cur;
+        cur = b;
+        cur_at = at;
+        cur_grown = false;
+        cur_link = ahead;
     }
 
-    if out.first().is_some_and(|first| first.cluster != 0) {
-        return FastRead::Miss;
+    // End of run: check `(cur, EDGE)` for `Link::Joined`.
+    let end_edge = usize::from(EDGE);
+    if (!cur_grown || list[cur].leads())
+        && let Some(Link::Joined(joined)) = resolve_link_read(pieces, cur, end_edge)
+    {
+        cur = usize::from(joined);
+        cur_grown = true;
     }
-    FastRead::Done(out)
+    let piece = list[cur];
+    if !piece.is_known() {
+        return None;
+    }
+    let link = if cur_grown && before != 0 {
+        pieces
+            .link_of_sides(before as Number, cur as Number)
+            .or_else(|| resolve_link_read(pieces, before, cur))
+    } else {
+        cur_link.or_else(|| pieces.link_of_sides(before as Number, cur as Number))
+    };
+    let Some(Link::Apart { flag, sum }) = link else {
+        return None;
+    };
+    if sum != 0
+        && let Some(last) = out.last_mut()
+    {
+        last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
+    }
+    emit_piece(pieces, piece, cur_at as u32, flag, false, &mut out);
+
+    if out.first().is_some_and(|first| first.cluster != 0) {
+        return None;
+    }
+    Some(out)
 }
 
 /// Whether `recipe` itself permits piece assembly (independent of run text or features). O(choices).
@@ -414,8 +509,9 @@ pub(super) fn put_together(
         if learnt.quiet >= 4 {
             if let Some(pieces) = learnt.pieces.as_deref_mut()
                 && (pieces.fast_dirty
-                    || pieces.fast_shift == 0
-                    || (pieces.fast_shift < 6 && pieces.list.len() > (1usize << pieces.fast_shift)))
+                    || pieces.fast_dim == 0
+                    || (pieces.fast_dim < 64 && pieces.list.len() > usize::from(pieces.fast_dim))
+                    || pieces.fast_built_len < pieces.list.len().min(usize::from(pieces.fast_dim)))
             {
                 pieces.rebuild_fast_links();
             }
@@ -651,22 +747,33 @@ fn emit_piece(
 #[derive(Debug)]
 struct Numbers {
     /// First block index covered by the flat `near` window (`near[i]` holds block `near_base + i`).
+    /// Always `0` when the first character is in `U+0000..=U+0FFF` (excluding formed scripts) so
+    /// Latin/Hebrew/Devanagari/Thai share a single zero-based prefix, and aligned to `at & !0xFF`
+    /// for higher ranges (Arabic formed, Japanese Kana+Kanji, Emoji).
     near_base: usize,
-    /// Inline slot for space (`U+0020`, plain `0x20` or formed `0x200`), which appears across
+    /// Inline slot for space (`U+0020`, plain `0x20` or formed `0x207`), which appears across
     /// every script's prose even when outside the script's `near` window.
     space_key: u32,
     space: Number,
-    /// Script-windowed flat array of up to [`NEAR_WINDOW`] blocks (at most 512 B);
-    /// keys outside this window live in `far`.
+    /// Script-windowed flat array of up to [`NEAR_WINDOW`] blocks, grown lazily to `idx + 1`.
+    /// Keys outside this window live in `far` stored as `at + 1` so block `0` is never rejected.
     near: Vec<u16>,
     far: Ledger,
     /// The first one is empty, and stands for those that aren't there.
     blocks: Vec<[Number; 16]>,
 }
 
-/// Maximum number of 16-key blocks kept in the flat `near` window (`256 * 2 = 512 B`).
-/// Covers 4.096 plain code points or 256 formed base characters in one script.
-const NEAR_WINDOW: usize = 256;
+/// Maximum number of 16-key blocks kept in the flat `near` window (`2048 * 2 = 4 KiB` max).
+/// Covers `0x8000` plain code points (all of Japanese Kana + Kanji when anchored at `0x300`,
+/// all of Emoji when anchored at `0x1F00`) or 2.048 formed base characters.
+const NEAR_WINDOW: usize = 2048;
+
+/// Maps a block index `at` into a non-zero `Ledger` key for [`Numbers::far`].
+/// `at` is at most `0x10_FFFF`, so `at + 1` is always in `1..=0x11_0000`. O(1).
+#[inline(always)]
+fn far_key(at: u32) -> u32 {
+    at + 1
+}
 
 impl Numbers {
     fn new(seed: Seed) -> Numbers {
@@ -692,10 +799,11 @@ impl Numbers {
         if key == self.space_key {
             return self.space;
         }
-        let idx = (key as usize >> 4).wrapping_sub(self.near_base);
+        let at = key as usize >> 4;
+        let idx = at.wrapping_sub(self.near_base);
         let block = match self.near.get(idx) {
             Some(&block) => block.into(),
-            None => self.far.get(key >> 4).unwrap_or(0) as usize,
+            None => self.far.get(far_key(key >> 4)).unwrap_or(0) as usize,
         };
         self.blocks[block][key as usize & 15]
     }
@@ -707,7 +815,7 @@ impl Numbers {
             self.space = number;
             return true;
         }
-        if self.space_key == u32::MAX && (key == 0x20 || key == 0x200) {
+        if self.space_key == u32::MAX && (key == 0x20 || key == 0x207) {
             let at = key as usize >> 4;
             let in_near = !self.near.is_empty() && at.wrapping_sub(self.near_base) < NEAR_WINDOW;
             if !in_near {
@@ -720,12 +828,12 @@ impl Numbers {
         let idx = at.wrapping_sub(self.near_base);
         let known = match self.near.get(idx) {
             Some(&block) => block.into(),
-            None => self.far.get(at as u32).unwrap_or(0) as usize,
+            None => self.far.get(far_key(at as u32)).unwrap_or(0) as usize,
         };
         let block = if known == 0 { self.blocks.len() } else { known };
         if known == 0 {
             if self.near.is_empty() {
-                self.near_base = at & !0x7F;
+                self.near_base = if at < 0x100 { 0 } else { at & !0xFF };
             }
             let idx = at.wrapping_sub(self.near_base);
             if idx < NEAR_WINDOW {
@@ -734,7 +842,7 @@ impl Numbers {
                     self.near.resize(idx + 1, 0);
                 }
                 self.near[idx] = block as u16;
-            } else if !self.far.put(at as u32, block as u32) {
+            } else if !self.far.put(far_key(at as u32), block as u32) {
                 return false;
             }
             make_room(&mut self.blocks, 1);
@@ -750,14 +858,16 @@ pub(super) struct Pieces {
     letters: Numbers,
     /// The [`Link`] of two pieces, by their numbers or by those of their sides.
     links: Ledger,
-    /// L1d-resident 2D transition matrix for piece pairs below `1 << fast_shift`
-    /// (`16×16`, `32×32`, or `64×64`), storing direct [`Link`] values, `FAST_SIDE | link`
-    /// for side-derived links, or [`FAST_UNKNOWN`].
-    fast_links: Box<[u32]>,
-    /// Log2 dimension of `fast_links` (`4`, `5`, or `6`), or `0` when inactive.
-    fast_shift: u8,
+    /// L1d-resident 2D transition matrix of `fast_dim × fast_dim` `u16` slots
+    /// (`fast_dim` in multiples of 8 up to 64).
+    fast_links: Box<[u16]>,
+    /// Side dimension of `fast_links` (`8, 16, 24, 32, 40, 48, 56, 64`), or `0` when inactive.
+    fast_dim: u8,
     /// True after any mutation that invalidates `fast_links` until rebuilt.
     fast_dirty: bool,
+    /// `self.list.len().min(fast_dim)` when `fast_links` was last built, so newly added pieces
+    /// inside `old_n..fast_dim` trigger a shut-pair rebuild at `quiet >= 4`.
+    fast_built_len: usize,
     /// What a lesson tells of each side, from the number behind [`EDGE`] on.
     sides: Sets,
     list: Vec<Piece>,
@@ -899,8 +1009,9 @@ impl Pieces {
             letters: Numbers::new(seed),
             links: Ledger::with_first(seed, 64),
             fast_links: Box::new([]),
-            fast_shift: 0,
+            fast_dim: 0,
             fast_dirty: false,
+            fast_built_len: 0,
             sides: Sets::new(seed),
             list: vec![Piece::default(), edge],
             glyphs: Vec::new(),
@@ -911,7 +1022,7 @@ impl Pieces {
     pub fn bytes(&self) -> usize {
         self.letters.bytes()
             + self.links.bytes()
-            + self.fast_links.len() * size_of::<u32>()
+            + self.fast_links.len() * size_of::<u16>()
             + self.sides.bytes()
             + self.list.capacity() * size_of::<Piece>()
             + self.glyphs.capacity() * size_of::<Packed>()
@@ -920,46 +1031,38 @@ impl Pieces {
     /// Marks the 2D `fast_links` matrix inactive after any mutation to `links` or `sides`. O(1).
     #[inline(always)]
     fn invalidate_fast(&mut self) {
-        self.fast_shift = 0;
+        self.fast_dim = 0;
         self.fast_dirty = true;
     }
 
     /// Writes a direct link into `fast_links` in O(1) when active and in bounds.
     #[inline(always)]
     fn fast_set_direct(&mut self, first: Number, second: Number, value: u32) {
-        let shift = self.fast_shift;
-        if shift == 0 {
+        let dim = usize::from(self.fast_dim);
+        if dim == 0 {
             return;
         }
-        let dim = 1usize << shift;
         let a = usize::from(first & !SHUT);
         let b = usize::from(second & !SHUT);
-        if (a | b) < dim {
-            self.fast_links[(a << shift) | b] = value;
+        if a < dim && b < dim {
+            self.fast_links[a * dim + b] = pack_fast(value);
         }
     }
 
-    /// Populates the L1d-resident 2D `fast_links` matrix for pieces `< dim` (`dim` in {16, 32, 64}).
-    /// Populates shut-pair links (pure bit checks, zero hashes) and scatters direct links from
-    /// `self.links` so rebuilds stay O(n² bit checks + |links|) with zero `Ledger::get` probing.
+    /// Populates the L1d-resident 2D `fast_links` matrix (`dim × dim` `u16` slots, `dim` rounded
+    /// up to a multiple of 8 up to 64). Populates shut-pair links (pure bit checks, zero hashes)
+    /// and scatters direct links from `self.links` so rebuilds stay O(n² bit checks + |links|).
     /// Side-keyed links remain [`FAST_UNKNOWN`] and fall through to `link_of_sides`.
     pub(super) fn rebuild_fast_links(&mut self) {
         let n = self.list.len().min(64);
         if n <= 2 {
             return;
         }
-        let shift: u8 = if n <= 16 {
-            4
-        } else if n <= 32 {
-            5
-        } else {
-            6
-        };
-        let dim = 1usize << shift;
+        let dim = ((n + 7) & !7).clamp(8, 64);
         let slots = dim * dim;
         if self.fast_links.len() != slots {
             let needed =
-                (slots * size_of::<u32>()).saturating_sub(self.fast_links.len() * size_of::<u32>());
+                (slots * size_of::<u16>()).saturating_sub(self.fast_links.len() * size_of::<u16>());
             if self.bytes().saturating_add(needed) > self.most {
                 return;
             }
@@ -974,12 +1077,12 @@ impl Pieces {
                 continue;
             }
             let a_shut_both = self.list[a].sides[0] & SHUT != 0;
-            let row = a << shift;
+            let row = a * dim;
             for b in 1..n {
                 let b_s0 = self.list[b].sides[0];
                 if b_s0 & SHUT != 0 {
                     let both_shut = a_shut_both && self.list[b].sides[1] & SHUT != 0;
-                    self.fast_links[row | b] = if both_shut { 0 } else { FAST_SIDE };
+                    self.fast_links[row + b] = if both_shut { 0 } else { FAST_SIDE };
                 }
             }
         }
@@ -988,27 +1091,27 @@ impl Pieces {
             if k & SIDES == 0 {
                 let a = (k >> 16) as usize;
                 let b = (k as u16) as usize;
-                if (a | b) < dim {
-                    self.fast_links[(a << shift) | b] = value;
+                if a < dim && b < dim {
+                    self.fast_links[a * dim + b] = pack_fast(value);
                 }
             }
         }
-        self.fast_shift = shift;
+        self.fast_dim = dim as u8;
         self.fast_dirty = false;
+        self.fast_built_len = n;
     }
 
     /// Raw entry from `fast_links` when active and in range, else `None`. O(1).
     #[inline(always)]
-    fn fast_get(&self, first: Number, second: Number) -> Option<u32> {
-        let shift = self.fast_shift;
-        if shift == 0 {
+    fn fast_get(&self, first: Number, second: Number) -> Option<u16> {
+        let dim = usize::from(self.fast_dim);
+        if dim == 0 {
             return None;
         }
-        let dim = 1usize << shift;
         let a = usize::from(first & !SHUT);
         let b = usize::from(second & !SHUT);
-        if (a | b) < dim {
-            self.fast_links.get((a << shift) | b).copied()
+        if a < dim && b < dim {
+            self.fast_links.get(a * dim + b).copied()
         } else {
             None
         }
@@ -1030,7 +1133,15 @@ impl Pieces {
             return Some(APART);
         }
         if let Some(v) = self.fast_get(first, second) {
-            return (v != FAST_UNKNOWN && v & FAST_SIDE == 0).then(|| Link::read(v));
+            return match v {
+                FAST_UNKNOWN | FAST_SIDE => None,
+                FAST_SPILL => self.links.get(key(first, second)).map(Link::read),
+                v if v >= 0x8000 => Some(Link::Joined(v & 0x7FFF)),
+                v => {
+                    let (flag, sum) = unpack_fast_apart(v);
+                    Some(Link::Apart { flag, sum })
+                }
+            };
         }
         self.links.get(key(first, second)).map(Link::read)
     }
@@ -1117,7 +1228,10 @@ impl Pieces {
             piece.sides[1] &= !SHUT;
             had_shut
         };
-        if cleared_shut {
+        if cleared_shut
+            && self.fast_dim != 0
+            && usize::from(first & !SHUT) < usize::from(self.fast_dim)
+        {
             self.invalidate_fast();
         }
         if first & SHUT != 0
@@ -1367,13 +1481,15 @@ impl<'a> Steps<'a> {
         out: &mut Vec<ShapedGlyph>,
         doubt: &mut Option<Point>,
     ) -> Result<(), Stop> {
-        if self.pieces.fast_shift != 0 {
+        if self.pieces.fast_dim != 0 {
             self.put_with::<true>(down, walk, out, doubt)
         } else {
             self.put_with::<false>(down, walk, out, doubt)
         }
     }
 
+    /// Inner loop of [`Steps::put`], specialised on whether `fast_links` is active.
+    /// O(letters + glyphs).
     #[inline(always)]
     fn put_with<const FAST: bool>(
         mut self,
@@ -1475,6 +1591,106 @@ impl<'a> Steps<'a> {
                 return parts;
             }
             (before, first, known) = (step.at, step.own, step.piece.is_known());
+        }
+    }
+}
+
+#[cfg(test)]
+mod fast_tests {
+    use super::*;
+    use crate::shape::{Direction, Run, shape, shape_holding};
+    use crate::unicode::props::Script;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    #[test]
+    fn numbers_far_keeps_block_zero_and_formed_space_distinct_from_u0200() {
+        let seed = Seed::fixed([1, 2]);
+        let mut numbers = Numbers::new(seed);
+        // Anchor `near_base` at `0x0600` (Arabic formed keys) so block `0` goes to `far`.
+        assert!(numbers.put(0x0628u32 << 4, 10));
+        assert_eq!(numbers.near_base, 0x0600);
+        // Bug #2: `\t`, `\n`, `\r` live in block 0, which previously failed `Ledger::put(0, ..)`.
+        assert!(numbers.put(u32::from('\t'), 11));
+        assert!(numbers.put(u32::from('\n'), 12));
+        assert!(numbers.put(u32::from('\r'), 13));
+        assert_eq!(numbers.get(u32::from('\t')), 11);
+        assert_eq!(numbers.get(u32::from('\n')), 12);
+        assert_eq!(numbers.get(u32::from('\r')), 13);
+        // Bug #3: formed space is `0x207` (`(0x20 << 4) | LetterForm::None`), never `0x200`.
+        assert!(numbers.put(0x207, 14));
+        assert!(numbers.put(0x200, 15));
+        assert_eq!(numbers.get(0x207), 14);
+        assert_eq!(numbers.get(0x200), 15);
+        assert_eq!(numbers.space_key, 0x207);
+        // Japanese Kana (`U+3042`) and Kanji (`U+9FA0`) both fit inside `near` (`NEAR_WINDOW = 2048`).
+        let mut ja = Numbers::new(seed);
+        assert!(ja.put(u32::from('\u{3042}'), 20));
+        assert!(ja.put(u32::from('\u{9FA0}'), 21));
+        assert_eq!(ja.get(u32::from('\u{3042}')), 20);
+        assert_eq!(ja.get(u32::from('\u{9FA0}')), 21);
+        assert_eq!(ja.far.bytes(), 0);
+    }
+
+    #[test]
+    fn fast_links_u16_packing_round_trips_and_spills_safely() {
+        for flag in [false, true] {
+            for sum in [-8192i16, -1, 0, 1, 8191] {
+                let raw = Link::Apart { flag, sum }.value();
+                let packed = pack_fast(raw);
+                assert!(packed < 0x8000);
+                assert_eq!(unpack_fast_apart(packed), (flag, sum));
+            }
+            for sum in [-8193i16, i16::MIN, 8192, i16::MAX] {
+                assert_eq!(pack_fast(Link::Apart { flag, sum }.value()), FAST_SPILL);
+            }
+        }
+        assert_eq!(pack_fast(Link::Joined(2).value()), 0x8002);
+        assert_eq!(pack_fast(Link::Joined(0x7FFC).value()), 0xFFFC);
+        assert_eq!(pack_fast(Link::Joined(0x7FFD).value()), FAST_SPILL);
+    }
+
+    #[test]
+    fn settled_fast_paths_check_end_of_run_edge_join() {
+        // Bug #1 (LTR): `shrink-last.ttf` joins the final piece with `EDGE`.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/shaping/engine/fonts/shrink-last.ttf");
+        let data = fs::read(&path).unwrap();
+        let face = Arc::new(crate::face::Face::parse(std::borrow::Cow::Owned(data), 0).unwrap());
+        let inst = crate::face::FaceInstance::new(face, &[]);
+        for text in ["abc", "ab", "a"] {
+            let run = Run {
+                text,
+                range: 0..text.len(),
+                script: Script::Latin,
+                language: "",
+                direction: Direction::LeftToRight,
+                size: 16,
+            };
+            let expected = shape_holding(0, &inst, &run, &[]).glyphs;
+            // Run enough times to settle (`quiet >= 4`) and exercise `put_read_ltr_fast`.
+            for _ in 0..8 {
+                assert_eq!(shape(&inst, &run, &[]).glyphs, expected, "LTR {text:?}");
+            }
+        }
+        // Bug #1 (RTL, `!ends` and `ends`): construct a settled RTL `Pieces` with `(a, EDGE)` Joined.
+        let mut pieces = Pieces::new(64 * 1024);
+        let a = pieces.letter(u32::from('a')).unwrap();
+        let a_end = pieces.joined(a, Some(u32::from('a')), EDGE).unwrap();
+        pieces.list[usize::from(a)].flags |= KNOWN | INLINE;
+        pieces.list[usize::from(a)].start = 1 | (500u32 << 16);
+        pieces.list[usize::from(a)].count = 1;
+        pieces.list[usize::from(a_end)].flags |= KNOWN | INLINE;
+        pieces.list[usize::from(a_end)].start = 2 | (300u32 << 16);
+        pieces.list[usize::from(a_end)].count = 1;
+        pieces.put_link([EDGE, a], APART, true, [0, 0]);
+        pieces.rebuild_fast_links();
+        for ends in [false, true] {
+            assert!(
+                matches!(put_read_rtl_stack("a", &pieces, ends), FastRead::Fallback),
+                "expected Fallback when (a, EDGE) is Joined (ends={ends})"
+            );
         }
     }
 }

@@ -226,10 +226,8 @@ impl Lesson {
             let first = job.run.text.as_bytes()[job.run.range.start];
             if first < 0x80 {
                 range_len + 1
-            } else if first < 0xE0 {
-                range_len / 2 + 2
             } else {
-                range_len / 3 + 2
+                range_len / 2 + 2
             }
         };
         let [mut keys, mut starts] = [(); 2].map(|()| Vec::with_capacity(most));

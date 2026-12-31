@@ -623,7 +623,8 @@ impl Kept {
         }
     }
 
-    /// Read-lock fast path for warm settled runs. O(characters + glyphs) on hit, O(1) on miss.
+    /// Read-lock fast path for warm settled runs. O(characters + glyphs) on hit,
+    /// O(features + coords + language) on miss.
     fn try_read_shape(
         &self,
         instance: &FaceInstance,
