@@ -18,16 +18,16 @@
 //! numbers; a string against a number is unequal and nothing else.
 //!
 //! Most rules start with a test that one family is there, and do nothing to
-//! a pattern without it. [`Rules`] finds those by the family's name, so a
-//! pattern costs what the rules of the names it holds do, not a test of
-//! every rule.
+//! a pattern without it. [`Rules`] stores all rules, steps, values, edit
+//! payloads, strings, and the family CSR index in flat arenas so loading
+//! allocates a handful of buffers rather than thousands of per-rule vectors
+//! and `Arc<str>` strings.
 
-use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 
-use super::matching::Name;
+use super::matching::{self, Name};
 use super::record::{FaceRecord, Interval, NamedStyle};
-use crate::lookup::Seed;
 use crate::unicode::case;
 
 /// A property a test reads.
@@ -40,6 +40,7 @@ pub(crate) enum TestProperty {
     Size,
 }
 
+/// A `<patelt>` value in `<selectfont>` filters.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Value {
     String(Name),
@@ -83,37 +84,61 @@ pub(crate) enum Mode {
     DeleteAll,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Test {
+/// Index into [`Rules::names`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NameId(pub u32);
+
+/// Contiguous slice `(start, len)` inside one of [`Rules`]'s arena vectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Span {
+    #[inline]
+    pub fn range(self) -> Range<usize> {
+        let start = self.start as usize;
+        start..start + self.len as usize
+    }
+}
+
+/// Interned exact string inside [`Rules::text`] with its cached family-key hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NameEntry {
+    pub start: u32,
+    pub len: u32,
+    pub hash: u64,
+}
+
+/// A compact value inside [`Rules::values`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RuleValue {
+    String(NameId),
+    Number(f64),
+    Bool(bool),
+}
+
+/// A compact test step inside [`Rules::steps`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FlatTest {
     /// In a font rule, the test reads the request pattern rather than the
     /// font (`target="pattern"`).
     pub request: bool,
+    pub ignore_blanks: bool,
     pub qual: Qual,
     pub property: TestProperty,
     pub compare: Compare,
-    pub ignore_blanks: bool,
-    pub values: Vec<Value>,
+    pub values: Span,
 }
 
-/// An edit of the property it names, with its values.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Edit {
-    Family(Mode, Vec<Name>),
-    HintStyle(Mode, Vec<f64>),
-    EmbeddedBitmap(Mode, Vec<bool>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Step {
-    Test(Test),
-    Edit(Edit),
-}
-
-/// A `<match>`, or an `<alias>` as `fonts-conf(5)` describes it: a family
-/// test, then `prepend`, `append`, and `append_last` edits.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Rule {
-    pub steps: Vec<Step>,
+/// A compact step inside [`Rules::steps`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FlatStep {
+    Test(FlatTest),
+    EditFamily { mode: Mode, names: Span },
+    EditHintStyle { mode: Mode, styles: Span },
+    EditEmbeddedBitmap { mode: Mode, values: Span },
 }
 
 /// A pattern's properties that rules read and write.
@@ -126,96 +151,32 @@ pub(crate) struct Pattern {
     pub embedded_bitmap: Vec<bool>,
 }
 
-impl Test {
-    /// Whether the test passes on `pattern`, and which of the property's
-    /// values it takes, which under `all` may not be there.
-    /// O(t × v) for t test values and v of the property, plus O(l) for each
-    /// family of l bytes whose key is the test's, or, for `contains`, for
-    /// each.
-    fn passes(&self, pattern: &Pattern) -> Option<usize> {
-        let number = |&left: &f64, right: &Value| self.compares_number(left, right);
-        match self.property {
-            TestProperty::Family => self.takes(&pattern.family, |left, right| {
-                self.compares_name(left, right)
-            }),
-            TestProperty::Weight => self.takes(pattern.weight.as_slice(), number),
-            TestProperty::Size => self.takes(pattern.size.as_slice(), number),
-        }
-    }
+/// Checkpoint of [`Rules`]'s arena lengths for O(1) rollback.
+#[derive(Clone, Copy)]
+pub(crate) struct RulesMark {
+    text: usize,
+    names: usize,
+    rules: usize,
+    steps: usize,
+    values: usize,
+    edit_names: usize,
+    edit_styles: usize,
+    edit_bools: usize,
+}
 
-    /// Which of `lefts` the test takes: under `all` the first, if all
-    /// compare with the last of the test's values; else the first that
-    /// compares with the first value any does, if the qualifier allows its
-    /// place. O(t × v) calls of `compares`.
-    fn takes<T>(&self, lefts: &[T], compares: impl Fn(&T, &Value) -> bool) -> Option<usize> {
-        let mut values = self.values.iter();
-        if self.qual == Qual::All {
-            let last = values.next_back()?;
-            return (lefts.iter().all(|left| compares(left, last))).then_some(0);
-        }
-        let first = values.find_map(|right| lefts.iter().position(|left| compares(left, right)))?;
-        let allowed = match self.qual {
-            Qual::First => first == 0,
-            Qual::NotFirst => first > 0,
-            Qual::Any | Qual::All => true,
-        };
-        allowed.then_some(first)
-    }
-
-    /// Whether the family `left` compares with the test's `right`. O(1),
-    /// or O(l) for names of l bytes with one key or for `contains`.
-    fn compares_name(&self, left: &Name, right: &Value) -> bool {
-        let Value::String(right) = right else {
-            return self.negative();
-        };
-        // `ignore-blanks` applies to `eq` and `not_eq` only.
-        let equal = || left == right && (self.ignore_blanks || folded(left, right, str::eq));
-        let contains = || folded(left, right, |left, right| left.contains(right));
-        match self.compare {
-            Compare::Eq => equal(),
-            Compare::NotEq => !equal(),
-            Compare::Contains => contains(),
-            Compare::NotContains => !contains(),
-            _ => false,
-        }
-    }
-
-    /// Whether the number `left` compares with the test's `right`. O(1).
-    fn compares_number(&self, left: f64, right: &Value) -> bool {
-        let &Value::Number(right) = right else {
-            return self.negative();
-        };
-        match self.compare {
-            Compare::Eq | Compare::Contains => left == right,
-            Compare::NotEq | Compare::NotContains => left != right,
-            Compare::Less => left < right,
-            Compare::LessEq => left <= right,
-            Compare::More => left > right,
-            Compare::MoreEq => left >= right,
-        }
-    }
-
-    /// Whether the comparison holds between values of two types. O(1).
-    fn negative(&self) -> bool {
-        matches!(self.compare, Compare::NotEq | Compare::NotContains)
-    }
-
-    /// Whether the test fails on every pattern without a family of its
-    /// values. O(1).
-    fn needs_family(&self) -> bool {
-        self.property == TestProperty::Family
-            && !self.request
-            && self.compare == Compare::Eq
-            && self.qual != Qual::All
-    }
+/// Flat CSR entry for one family key's dependent rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FamilyEntry {
+    name: NameId,
+    rules: Span,
 }
 
 /// Whether `left` and `right` are one text or `compares` holds of their case
 /// foldings, blanks kept. O(length), and as for `compares`. Kept out of line,
 /// as the caller tells most names apart by their hashes.
 #[inline(never)]
-fn folded(left: &Name, right: &Name, compares: fn(&str, &str) -> bool) -> bool {
-    left.text == right.text || compares(&case::fold(&left.text, ""), &case::fold(&right.text, ""))
+fn folded(left: &str, right: &str, compares: fn(&str, &str) -> bool) -> bool {
+    left == right || compares(&case::fold(left, ""), &case::fold(right, ""))
 }
 
 /// Edits `list` as `fonts-conf(5)`'s table of modes states: at `mark`, or at
@@ -251,120 +212,630 @@ fn splice<T>(
     }
 }
 
-impl Rule {
-    /// Applies the steps to `pattern` until a test fails; `request` as for
-    /// [`Rules::apply`]. Whether an edit was applied. O(as for
-    /// [`Test::passes`]) for each test, and O(v) for each edit of a list of
-    /// v values.
-    fn run(&self, pattern: &mut Pattern, request: Option<&Pattern>) -> bool {
-        let (mut mark, mut edited) = (None, false);
-        for step in &self.steps {
-            match step {
-                Step::Test(test) => {
-                    let read = request.filter(|_| test.request).unwrap_or(pattern);
-                    let Some(at) = test.passes(read) else {
-                        return edited;
-                    };
-                    let marks = test.property == TestProperty::Family && !test.request;
-                    if marks && at < pattern.family.len() {
-                        mark = mark.or(Some(at));
-                    }
-                    continue;
-                }
-                Step::Edit(Edit::Family(mode, names)) => {
-                    mark = splice(&mut pattern.family, mark, *mode, names.iter().cloned());
-                }
-                Step::Edit(Edit::HintStyle(mode, styles)) => {
-                    let styles = styles.iter().copied();
-                    splice(&mut pattern.hint_style, None, *mode, styles);
-                }
-                Step::Edit(Edit::EmbeddedBitmap(mode, values)) => {
-                    let values = values.iter().copied();
-                    splice(&mut pattern.embedded_bitmap, None, *mode, values);
-                }
-            }
-            edited = true;
-        }
-        edited
+impl FlatTest {
+    /// Whether the test fails on every pattern without a family of its
+    /// values. O(1).
+    #[inline]
+    fn needs_family(&self) -> bool {
+        self.property == TestProperty::Family
+            && !self.request
+            && self.compare == Compare::Eq
+            && self.qual != Qual::All
     }
 
-    /// The names the rule's edits add. O(names).
-    fn added(&self) -> impl Iterator<Item = &Name> {
-        let names = self.steps.iter().map(|step| match step {
-            Step::Edit(Edit::Family(_, names)) => names.as_slice(),
-            _ => &[],
-        });
-        names.flatten()
+    /// Whether the comparison holds between values of two types. O(1).
+    #[inline]
+    fn negative(&self) -> bool {
+        matches!(self.compare, Compare::NotEq | Compare::NotContains)
+    }
+
+    /// Whether the test passes on `pattern`, and which of the property's
+    /// values it takes, which under `all` may not be there.
+    /// O(t × v) for t test values and v of the property, plus O(l) for each
+    /// family of l bytes whose key is the test's, or, for `contains`, for
+    /// each.
+    fn passes(&self, rules: &Rules, pattern: &Pattern) -> Option<usize> {
+        let vals = &rules.values[self.values.range()];
+        match self.property {
+            TestProperty::Family => self.takes(vals, &pattern.family, |left, right| {
+                self.compares_name(rules, left, *right)
+            }),
+            TestProperty::Weight => self.takes(vals, pattern.weight.as_slice(), |&left, right| {
+                self.compares_number(left, *right)
+            }),
+            TestProperty::Size => self.takes(vals, pattern.size.as_slice(), |&left, right| {
+                self.compares_number(left, *right)
+            }),
+        }
+    }
+
+    /// Which of `lefts` the test takes: under `all` the first, if all
+    /// compare with the last of the test's values; else the first that
+    /// compares with the first value any does, if the qualifier allows its
+    /// place. O(t × v) calls of `compares`.
+    fn takes<T>(
+        &self,
+        values: &[RuleValue],
+        lefts: &[T],
+        compares: impl Fn(&T, &RuleValue) -> bool,
+    ) -> Option<usize> {
+        let mut iter = values.iter();
+        if self.qual == Qual::All {
+            let last = iter.next_back()?;
+            return (lefts.iter().all(|left| compares(left, last))).then_some(0);
+        }
+        let first = iter.find_map(|right| lefts.iter().position(|left| compares(left, right)))?;
+        let allowed = match self.qual {
+            Qual::First => first == 0,
+            Qual::NotFirst => first > 0,
+            Qual::Any | Qual::All => true,
+        };
+        allowed.then_some(first)
+    }
+
+    /// Whether the family `left` compares with the test's `right`. O(1),
+    /// or O(l) for names of l bytes with one key or for `contains`.
+    fn compares_name(&self, rules: &Rules, left: &Name, right: RuleValue) -> bool {
+        let RuleValue::String(right_id) = right else {
+            return self.negative();
+        };
+        let entry = rules.names[right_id.0 as usize];
+        let right_text = rules.entry_str(entry);
+        // `ignore-blanks` applies to `eq` and `not_eq` only.
+        let equal = || {
+            let same_key =
+                left.hash() == entry.hash && matching::keys_equal(&left.text, right_text);
+            same_key && (self.ignore_blanks || folded(&left.text, right_text, str::eq))
+        };
+        let contains = || folded(&left.text, right_text, |l, r| l.contains(r));
+        match self.compare {
+            Compare::Eq => equal(),
+            Compare::NotEq => !equal(),
+            Compare::Contains => contains(),
+            Compare::NotContains => !contains(),
+            _ => false,
+        }
+    }
+
+    /// Whether the number `left` compares with the test's `right`. O(1).
+    fn compares_number(&self, left: f64, right: RuleValue) -> bool {
+        let RuleValue::Number(right) = right else {
+            return self.negative();
+        };
+        match self.compare {
+            Compare::Eq | Compare::Contains => left == right,
+            Compare::NotEq | Compare::NotContains => left != right,
+            Compare::Less => left < right,
+            Compare::LessEq => left <= right,
+            Compare::More => left > right,
+            Compare::MoreEq => left >= right,
+        }
     }
 }
 
-/// Rules in document order, and which of them a family name calls for.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Flat-arena Fontconfig rules in document order, with a CSR family index
+/// for O(1) expected dispatch.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Rules {
-    rules: Vec<Rule>,
-    /// By a name, the rules that do nothing to a pattern without it, or
-    /// without one of several such names, by number.
-    by_family: HashMap<Name, Vec<u32>, Seed>,
-    /// The other rules.
-    always: Vec<u32>,
-    /// Whether any rule edits `hintstyle` or `embeddedbitmap`.
+    text: String,
+    names: Vec<NameEntry>,
+    rules: Vec<Span>,
+    steps: Vec<FlatStep>,
+    values: Vec<RuleValue>,
+    edit_names: Vec<NameId>,
+    edit_styles: Vec<f64>,
+    edit_bools: Vec<bool>,
     rendering_edits: bool,
-    /// Whether any rule has a test reading the request pattern.
     reads_request: bool,
-    /// Whether any rule tests `family` on the target pattern.
     reads_family: bool,
+    // CSR family index populated by `finish()`.
+    always: Vec<u32>,
+    family_rules: Vec<u32>,
+    family_entries: Vec<FamilyEntry>,
+    /// Open-addressed power-of-two table storing indices into `family_entries`
+    /// (`u32::MAX` marks empty).
+    family_slots: Vec<u32>,
+    /// Direct map `NameId -> family_entries` index (`u32::MAX` if no rule
+    /// requires that name).
+    name_to_entry: Vec<u32>,
+}
+
+impl PartialEq for Rules {
+    fn eq(&self, other: &Rules) -> bool {
+        self.rules == other.rules
+            && self.steps == other.steps
+            && self.values == other.values
+            && self.edit_names == other.edit_names
+            && self.edit_styles == other.edit_styles
+            && self.edit_bools == other.edit_bools
+            && self.text == other.text
+            && self.names == other.names
+            && self.rendering_edits == other.rendering_edits
+            && self.reads_request == other.reads_request
+            && self.reads_family == other.reads_family
+    }
+}
+
+/// Probes an open-addressed power-of-two table of `FamilyEntry` indices by
+/// family key `(text, hash)`. O(1) expected.
+#[inline]
+fn probe_family(
+    slots: &[u32],
+    entries: &[FamilyEntry],
+    names: &[NameEntry],
+    pool: &str,
+    text: &str,
+    hash: u64,
+) -> (usize, Option<u32>) {
+    let mask = slots.len() - 1;
+    let mut idx = (hash as usize) & mask;
+    loop {
+        let slot = slots[idx];
+        if slot == u32::MAX {
+            return (idx, None);
+        }
+        let entry = names[entries[slot as usize].name.0 as usize];
+        if entry.hash == hash {
+            let start = entry.start as usize;
+            let other = &pool[start..start + entry.len as usize];
+            if matching::keys_equal(text, other) {
+                return (idx, Some(slot));
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
 }
 
 impl Rules {
-    /// Adds `rule` after the others. O(its steps and values) expected.
-    pub fn push(&mut self, rule: Rule) {
-        let number = self.rules.len() as u32;
-        for step in &rule.steps {
+    /// Returns the string slice of `entry` inside `self.text`. O(1).
+    #[inline]
+    pub(crate) fn entry_str(&self, entry: NameEntry) -> &str {
+        let start = entry.start as usize;
+        &self.text[start..start + entry.len as usize]
+    }
+
+    /// Returns the string slice for `id`. O(1).
+    #[inline]
+    pub(crate) fn name_str(&self, id: NameId) -> &str {
+        self.entry_str(self.names[id.0 as usize])
+    }
+
+    /// Appends a raw exact string without deduplicating, using a precomputed
+    /// family-key `hash`. Returns `None` if offsets overflow `u32`. O(length).
+    pub(crate) fn push_raw_name_hashed(&mut self, text: &str, hash: u64) -> Option<NameId> {
+        let start = u32::try_from(self.text.len()).ok()?;
+        let len = u32::try_from(text.len()).ok()?;
+        let id = u32::try_from(self.names.len()).ok()?;
+        self.text.push_str(text);
+        self.names.push(NameEntry { start, len, hash });
+        Some(NameId(id))
+    }
+
+    /// Appends a raw exact string without deduplicating (used by staging).
+    /// Returns `None` if offsets overflow `u32`. O(length).
+    pub(crate) fn push_raw_name(&mut self, text: &str) -> Option<NameId> {
+        self.push_raw_name_hashed(text, matching::name_hash(text))
+    }
+
+    /// Appends a pre-validated UTF-8 text buffer and name spans during cache
+    /// decoding, computing each entry's family-key hash. O(bytes).
+    pub(crate) fn set_names_from_raw(&mut self, text: String, spans: &[(u32, u32)]) {
+        self.text = text;
+        self.names.clear();
+        self.names.reserve(spans.len());
+        for &(start, len) in spans {
+            let s = &self.text[start as usize..(start + len) as usize];
+            self.names.push(NameEntry {
+                start,
+                len,
+                hash: matching::name_hash(s),
+            });
+        }
+    }
+
+    /// Appends `value` to `self.values`. O(1) amortised.
+    #[inline]
+    pub(crate) fn push_value(&mut self, value: RuleValue) -> u32 {
+        let at = self.values.len() as u32;
+        self.values.push(value);
+        at
+    }
+
+    /// Appends `id` to `self.edit_names`. O(1) amortised.
+    #[inline]
+    pub(crate) fn push_edit_name(&mut self, id: NameId) {
+        self.edit_names.push(id);
+    }
+
+    /// Appends `style` to `self.edit_styles`. O(1) amortised.
+    #[inline]
+    pub(crate) fn push_edit_style(&mut self, style: f64) {
+        self.edit_styles.push(style);
+    }
+
+    /// Appends `b` to `self.edit_bools`. O(1) amortised.
+    #[inline]
+    pub(crate) fn push_edit_bool(&mut self, b: bool) {
+        self.edit_bools.push(b);
+    }
+
+    /// Appends `step` to `self.steps`. O(1) amortised.
+    #[inline]
+    pub(crate) fn push_step(&mut self, step: FlatStep) {
+        match step {
+            FlatStep::Test(test) => {
+                self.reads_request |= test.request;
+                if test.property == TestProperty::Family && !test.request {
+                    self.reads_family = true;
+                }
+            }
+            FlatStep::EditHintStyle { .. } | FlatStep::EditEmbeddedBitmap { .. } => {
+                self.rendering_edits = true;
+            }
+            FlatStep::EditFamily { .. } => {}
+        }
+        self.steps.push(step);
+    }
+
+    /// Commits steps `[steps_start..self.steps.len()]` as one rule and returns
+    /// its rule index. O(1) amortised.
+    #[inline]
+    pub(crate) fn commit_rule(&mut self, steps_start: usize) -> u32 {
+        let idx = self.rules.len() as u32;
+        self.rules.push(Span {
+            start: steps_start as u32,
+            len: (self.steps.len() - steps_start) as u32,
+        });
+        idx
+    }
+
+    /// Saves arena lengths for O(1) rollback via [`Rules::rollback`]. O(1).
+    #[inline]
+    pub(crate) fn mark(&self) -> RulesMark {
+        RulesMark {
+            text: self.text.len(),
+            names: self.names.len(),
+            rules: self.rules.len(),
+            steps: self.steps.len(),
+            values: self.values.len(),
+            edit_names: self.edit_names.len(),
+            edit_styles: self.edit_styles.len(),
+            edit_bools: self.edit_bools.len(),
+        }
+    }
+
+    /// Restores arena lengths to a prior [`RulesMark`]. O(1).
+    #[inline]
+    pub(crate) fn rollback(&mut self, mark: RulesMark) {
+        self.text.truncate(mark.text);
+        self.names.truncate(mark.names);
+        self.rules.truncate(mark.rules);
+        self.steps.truncate(mark.steps);
+        self.values.truncate(mark.values);
+        self.edit_names.truncate(mark.edit_names);
+        self.edit_styles.truncate(mark.edit_styles);
+        self.edit_bools.truncate(mark.edit_bools);
+    }
+
+    /// Arena slice accessors used by configuration caching.
+    #[inline]
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+    #[inline]
+    pub(crate) fn names(&self) -> &[NameEntry] {
+        &self.names
+    }
+    #[inline]
+    pub(crate) fn rule_spans(&self) -> &[Span] {
+        &self.rules
+    }
+    #[inline]
+    pub(crate) fn steps(&self) -> &[FlatStep] {
+        &self.steps
+    }
+    #[inline]
+    pub(crate) fn values(&self) -> &[RuleValue] {
+        &self.values
+    }
+    #[inline]
+    pub(crate) fn edit_names(&self) -> &[NameId] {
+        &self.edit_names
+    }
+    #[inline]
+    pub(crate) fn edit_styles(&self) -> &[f64] {
+        &self.edit_styles
+    }
+    #[inline]
+    pub(crate) fn edit_bools(&self) -> &[bool] {
+        &self.edit_bools
+    }
+
+    #[inline]
+    pub(crate) fn values_len(&self) -> usize {
+        self.values.len()
+    }
+    #[inline]
+    pub(crate) fn edit_names_len(&self) -> usize {
+        self.edit_names.len()
+    }
+    #[inline]
+    pub(crate) fn edit_styles_len(&self) -> usize {
+        self.edit_styles.len()
+    }
+    #[inline]
+    pub(crate) fn edit_bools_len(&self) -> usize {
+        self.edit_bools.len()
+    }
+    #[inline]
+    pub(crate) fn steps_len(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Recomputes flag bits from decoded `steps`. O(steps).
+    pub(crate) fn recompute_flags(&mut self) {
+        self.rendering_edits = false;
+        self.reads_request = false;
+        self.reads_family = false;
+        for step in &self.steps {
             match step {
-                Step::Test(test) => {
+                FlatStep::Test(test) => {
                     self.reads_request |= test.request;
                     if test.property == TestProperty::Family && !test.request {
                         self.reads_family = true;
                     }
                 }
-                Step::Edit(Edit::HintStyle(..) | Edit::EmbeddedBitmap(..)) => {
+                FlatStep::EditHintStyle { .. } | FlatStep::EditEmbeddedBitmap { .. } => {
                     self.rendering_edits = true;
                 }
-                Step::Edit(Edit::Family(..)) => {}
+                FlatStep::EditFamily { .. } => {}
             }
         }
-        let mut tests = rule.steps.iter().map_while(|step| match step {
-            Step::Test(test) => Some(test),
-            Step::Edit(_) => None,
-        });
-        match tests.find(|test| test.needs_family()) {
-            Some(test) => {
-                for value in &test.values {
-                    if let Value::String(name) = value {
-                        let rules = self.by_family.entry(name.clone()).or_default();
-                        rules.push(number);
+    }
+
+    /// Direct setters used when reconstructing `Rules` from a validated cache.
+    pub(crate) fn set_arenas(
+        &mut self,
+        rules: Vec<Span>,
+        steps: Vec<FlatStep>,
+        values: Vec<RuleValue>,
+        edit_names: Vec<NameId>,
+        edit_styles: Vec<f64>,
+        edit_bools: Vec<bool>,
+    ) {
+        self.rules = rules;
+        self.steps = steps;
+        self.values = values;
+        self.edit_names = edit_names;
+        self.edit_styles = edit_styles;
+        self.edit_bools = edit_bools;
+        self.recompute_flags();
+    }
+
+    /// Copies rule `src_idx` from `src` into `self`, interning each name with
+    /// `intern`. O(steps + values in rule).
+    pub(crate) fn copy_rule_from(
+        &mut self,
+        src: &Rules,
+        src_idx: u32,
+        intern: &mut impl FnMut(&mut Rules, &str, u64) -> NameId,
+    ) {
+        let steps_start = self.steps.len();
+        let span = src.rules[src_idx as usize];
+        for &step in &src.steps[span.range()] {
+            let copied = match step {
+                FlatStep::Test(mut test) => {
+                    let v_start = self.values.len() as u32;
+                    for &v in &src.values[test.values.range()] {
+                        let cv = match v {
+                            RuleValue::String(id) => {
+                                let entry = src.names[id.0 as usize];
+                                RuleValue::String(intern(self, src.entry_str(entry), entry.hash))
+                            }
+                            other => other,
+                        };
+                        self.values.push(cv);
+                    }
+                    test.values = Span {
+                        start: v_start,
+                        len: (self.values.len() as u32) - v_start,
+                    };
+                    FlatStep::Test(test)
+                }
+                FlatStep::EditFamily { mode, names } => {
+                    let n_start = self.edit_names.len() as u32;
+                    for &id in &src.edit_names[names.range()] {
+                        let entry = src.names[id.0 as usize];
+                        let new_id = intern(self, src.entry_str(entry), entry.hash);
+                        self.edit_names.push(new_id);
+                    }
+                    FlatStep::EditFamily {
+                        mode,
+                        names: Span {
+                            start: n_start,
+                            len: (self.edit_names.len() as u32) - n_start,
+                        },
                     }
                 }
+                FlatStep::EditHintStyle { mode, styles } => {
+                    let s_start = self.edit_styles.len() as u32;
+                    self.edit_styles
+                        .extend_from_slice(&src.edit_styles[styles.range()]);
+                    FlatStep::EditHintStyle {
+                        mode,
+                        styles: Span {
+                            start: s_start,
+                            len: (self.edit_styles.len() as u32) - s_start,
+                        },
+                    }
+                }
+                FlatStep::EditEmbeddedBitmap { mode, values } => {
+                    let b_start = self.edit_bools.len() as u32;
+                    self.edit_bools
+                        .extend_from_slice(&src.edit_bools[values.range()]);
+                    FlatStep::EditEmbeddedBitmap {
+                        mode,
+                        values: Span {
+                            start: b_start,
+                            len: (self.edit_bools.len() as u32) - b_start,
+                        },
+                    }
+                }
+            };
+            self.push_step(copied);
+        }
+        self.commit_rule(steps_start);
+    }
+
+    /// Builds the flat CSR family index (`always`, `family_entries`,
+    /// `family_rules`, `family_slots`, `name_to_entry`) and releases excess
+    /// arena capacity. O(r + s + n) expected for r rules, s steps, and n
+    /// unique names.
+    pub fn finish(&mut self) {
+        self.always.clear();
+        self.family_rules.clear();
+        self.family_entries.clear();
+        self.family_slots.clear();
+        self.name_to_entry.clear();
+        if self.rules.is_empty() {
+            self.shrink_all();
+            return;
+        }
+        let mut name_to_entry = vec![u32::MAX; self.names.len()];
+        let mut entries: Vec<FamilyEntry> = Vec::new();
+        let cap = (self.names.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(16);
+        let mut slots = vec![u32::MAX; cap];
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+
+        for (rule_num, &rule_span) in self.rules.iter().enumerate() {
+            let rule_num = rule_num as u32;
+            let mut tests = self.steps[rule_span.range()]
+                .iter()
+                .map_while(|step| match step {
+                    FlatStep::Test(test) => Some(test),
+                    _ => None,
+                });
+            match tests.find(|test| test.needs_family()) {
+                Some(test) => {
+                    for &value in &self.values[test.values.range()] {
+                        if let RuleValue::String(name_id) = value {
+                            let existing = name_to_entry[name_id.0 as usize];
+                            let entry_id = if existing != u32::MAX {
+                                existing
+                            } else {
+                                if entries.len() * 2 >= slots.len() {
+                                    grow_family_slots(&mut slots, &entries, &self.names);
+                                }
+                                let entry = self.names[name_id.0 as usize];
+                                let text = &self.text
+                                    [entry.start as usize..(entry.start + entry.len) as usize];
+                                let (slot_idx, found) = probe_family(
+                                    &slots,
+                                    &entries,
+                                    &self.names,
+                                    &self.text,
+                                    text,
+                                    entry.hash,
+                                );
+                                let id = match found {
+                                    Some(id) => id,
+                                    None => {
+                                        let id = entries.len() as u32;
+                                        entries.push(FamilyEntry {
+                                            name: name_id,
+                                            rules: Span::default(),
+                                        });
+                                        slots[slot_idx] = id;
+                                        id
+                                    }
+                                };
+                                name_to_entry[name_id.0 as usize] = id;
+                                id
+                            };
+                            pairs.push((entry_id, rule_num));
+                        }
+                    }
+                }
+                None => self.always.push(rule_num),
             }
-            None => self.always.push(number),
         }
-        self.rules.push(rule);
+
+        // Pre-populate `name_to_entry` for family names inserted by edits so
+        // `apply()` propagates dependent rules via a single array index.
+        for &name_id in &self.edit_names {
+            if name_to_entry[name_id.0 as usize] == u32::MAX && !entries.is_empty() {
+                let entry = self.names[name_id.0 as usize];
+                let text = &self.text[entry.start as usize..(entry.start + entry.len) as usize];
+                let (_, found) =
+                    probe_family(&slots, &entries, &self.names, &self.text, text, entry.hash);
+                if let Some(id) = found {
+                    name_to_entry[name_id.0 as usize] = id;
+                }
+            }
+        }
+
+        // Build CSR `family_rules` by 2-pass counting sort (preserving ascending rule order).
+        for &(entry_id, _) in &pairs {
+            entries[entry_id as usize].rules.len += 1;
+        }
+        let mut total = 0u32;
+        for entry in &mut entries {
+            entry.rules.start = total;
+            total += entry.rules.len;
+            entry.rules.len = 0;
+        }
+        let mut family_rules = vec![0u32; total as usize];
+        for (entry_id, rule_num) in pairs {
+            let entry = &mut entries[entry_id as usize];
+            let at = (entry.rules.start + entry.rules.len) as usize;
+            family_rules[at] = rule_num;
+            entry.rules.len += 1;
+        }
+
+        // Deduplicate rule numbers within each family's slice (slices are sorted ascending).
+        let mut write = 0u32;
+        for entry in &mut entries {
+            let start = write;
+            let range = entry.rules.range();
+            let mut prev = None;
+            for read in range {
+                let rule_num = family_rules[read];
+                if prev != Some(rule_num) {
+                    family_rules[write as usize] = rule_num;
+                    write += 1;
+                    prev = Some(rule_num);
+                }
+            }
+            entry.rules = Span {
+                start,
+                len: write - start,
+            };
+        }
+        family_rules.truncate(write as usize);
+
+        self.family_rules = family_rules;
+        self.family_entries = entries;
+        self.family_slots = slots;
+        self.name_to_entry = name_to_entry;
+        self.shrink_all();
     }
 
-    /// The rules in document order. O(1).
-    pub fn slice(&self) -> &[Rule] {
-        &self.rules
-    }
-
-    /// Releases excess capacity after loading. O(r + f) for r rules and f
-    /// indexed family names.
-    pub fn compact(&mut self) {
+    fn shrink_all(&mut self) {
+        self.text.shrink_to_fit();
+        self.names.shrink_to_fit();
         self.rules.shrink_to_fit();
+        self.steps.shrink_to_fit();
+        self.values.shrink_to_fit();
+        self.edit_names.shrink_to_fit();
+        self.edit_styles.shrink_to_fit();
+        self.edit_bools.shrink_to_fit();
         self.always.shrink_to_fit();
-        self.by_family.shrink_to_fit();
-        for list in self.by_family.values_mut() {
-            list.shrink_to_fit();
-        }
+        self.family_rules.shrink_to_fit();
+        self.family_entries.shrink_to_fit();
+        self.family_slots.shrink_to_fit();
+        self.name_to_entry.shrink_to_fit();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -389,12 +860,72 @@ impl Rules {
         self.rules.len()
     }
 
-    /// Tries every rule on `pattern` in order. O(r × t) for r rules of cost
-    /// t.
+    /// Runs rule `rule_num` against `pattern` until a test fails; returns
+    /// whether any edit fired. O(steps + edits).
+    fn run_rule(&self, rule_num: usize, pattern: &mut Pattern, request: Option<&Pattern>) -> bool {
+        let (mut mark, mut edited) = (None, false);
+        let rule_span = self.rules[rule_num];
+        for &step in &self.steps[rule_span.range()] {
+            match step {
+                FlatStep::Test(test) => {
+                    let read = request.filter(|_| test.request).unwrap_or(pattern);
+                    let Some(at) = test.passes(self, read) else {
+                        return edited;
+                    };
+                    let marks = test.property == TestProperty::Family && !test.request;
+                    if marks && at < pattern.family.len() {
+                        mark = mark.or(Some(at));
+                    }
+                    continue;
+                }
+                FlatStep::EditFamily { mode, names } => {
+                    let iter = self.edit_names[names.range()].iter().map(|&id| {
+                        let entry = self.names[id.0 as usize];
+                        Name::with_hash(self.entry_str(entry), entry.hash)
+                    });
+                    mark = splice(&mut pattern.family, mark, mode, iter);
+                }
+                FlatStep::EditHintStyle { mode, styles } => {
+                    let iter = self.edit_styles[styles.range()].iter().copied();
+                    splice(&mut pattern.hint_style, None, mode, iter);
+                }
+                FlatStep::EditEmbeddedBitmap { mode, values } => {
+                    let iter = self.edit_bools[values.range()].iter().copied();
+                    splice(&mut pattern.embedded_bitmap, None, mode, iter);
+                }
+            }
+            edited = true;
+        }
+        edited
+    }
+
+    /// Tries every rule on `pattern` in order. O(r × t) for r rules of cost t.
     #[cfg(test)]
     pub fn try_every(&self, pattern: &mut Pattern, request: Option<&Pattern>) {
-        for rule in &self.rules {
-            rule.run(pattern, request);
+        for rule_num in 0..self.rules.len() {
+            self.run_rule(rule_num, pattern, request);
+        }
+    }
+
+    /// Rules triggered by `name` via the open-addressed family table. O(1) expected.
+    #[inline]
+    fn rules_for_name(&self, name: &Name) -> &[u32] {
+        if self.family_slots.is_empty() {
+            return &[];
+        }
+        let (_, found) = probe_family(
+            &self.family_slots,
+            &self.family_entries,
+            &self.names,
+            &self.text,
+            &name.text,
+            name.hash(),
+        );
+        match found {
+            Some(entry_id) => {
+                &self.family_rules[self.family_entries[entry_id as usize].rules.range()]
+            }
+            None => &[],
         }
     }
 
@@ -404,7 +935,7 @@ impl Rules {
     /// passed over if its turn comes before, when its test would fail; so
     /// the edits are those of trying every rule. O(r / 64 + v + c × t)
     /// expected for r rules, v families the pattern ever holds, and c rules
-    /// that are due, each with tests and edits of cost t ([`Rule::run`]).
+    /// that are due, each with tests and edits of cost t.
     pub fn apply(&self, pattern: &mut Pattern, request: Option<&Pattern>) {
         if self.rules.is_empty() {
             return;
@@ -418,13 +949,18 @@ impl Rules {
             heap.resize(words, 0);
             &mut heap
         };
-        let needing = |name: &Name| self.by_family.get(name).into_iter().flatten();
         let mut any = false;
-        let present = pattern.family.iter().flat_map(needing);
-        for &rule in self.always.iter().chain(present) {
+        for &rule in &self.always {
             let rule = rule as usize;
             due[rule / 64] |= 1 << (rule % 64);
             any = true;
+        }
+        for name in &pattern.family {
+            for &rule in self.rules_for_name(name) {
+                let rule = rule as usize;
+                due[rule / 64] |= 1 << (rule % 64);
+                any = true;
+            }
         }
         if !any {
             return;
@@ -433,17 +969,47 @@ impl Rules {
             while due[word] != 0 {
                 let number = 64 * word + due[word].trailing_zeros() as usize;
                 due[word] &= due[word] - 1;
-                let rule = &self.rules[number];
-                if rule.run(pattern, request) {
-                    let added = rule.added().flat_map(needing);
-                    for &later in added.filter(|&&later| later as usize > number) {
-                        let later = later as usize;
-                        due[later / 64] |= 1 << (later % 64);
+                if self.run_rule(number, pattern, request) {
+                    let rule_span = self.rules[number];
+                    for &step in &self.steps[rule_span.range()] {
+                        if let FlatStep::EditFamily { names, .. } = step {
+                            for &id in &self.edit_names[names.range()] {
+                                let entry_id = self.name_to_entry[id.0 as usize];
+                                if entry_id != u32::MAX {
+                                    for &later in &self.family_rules
+                                        [self.family_entries[entry_id as usize].rules.range()]
+                                    {
+                                        let later = later as usize;
+                                        if later > number {
+                                            due[later / 64] |= 1 << (later % 64);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/// Doubles the open-addressed `slots` table in [`Rules::finish`]. O(entries).
+fn grow_family_slots(slots: &mut Vec<u32>, entries: &[FamilyEntry], names: &[NameEntry]) {
+    let cap = (slots.len() * 2).max(16);
+    let mut next = vec![u32::MAX; cap];
+    let mask = cap - 1;
+    for &id in slots.iter() {
+        if id != u32::MAX {
+            let entry = names[entries[id as usize].name.0 as usize];
+            let mut idx = (entry.hash as usize) & mask;
+            while next[idx] != u32::MAX {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = id;
+        }
+    }
+    *slots = next;
 }
 
 /// `<selectfont>`'s filters: globs over file and directory paths, and

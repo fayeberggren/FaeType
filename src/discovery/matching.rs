@@ -487,6 +487,12 @@ fn key_hash(source: &[u8]) -> u64 {
     hash
 }
 
+/// Whether `a` and `b` have equal family keys (ASCII lowercased, spaces
+/// stripped, Unicode case-folded for non-ASCII). O(length).
+pub(crate) fn keys_equal(a: &str, b: &str) -> bool {
+    a == b || key_bytes(&key_source(a)).eq(key_bytes(&key_source(b)))
+}
+
 /// The [`key_hash`] of `name`. O(length).
 pub(crate) fn name_hash(name: &str) -> u64 {
     key_hash(&key_source(name))
@@ -510,10 +516,18 @@ impl Name {
         }
     }
 
-    /// Creates a [`Name`] from an already-interned `Arc<str>` and its
-    /// [`name_hash`]. O(1).
-    pub fn from_arc(text: Arc<str>, hash: u64) -> Name {
-        Name { text, hash }
+    /// Creates a [`Name`] with a precomputed [`name_hash`]. O(length).
+    pub fn with_hash(text: &str, hash: u64) -> Name {
+        Name {
+            text: text.into(),
+            hash,
+        }
+    }
+
+    /// Returns the precomputed [`name_hash`] of this name. O(1).
+    #[inline]
+    pub fn hash(&self) -> u64 {
+        self.hash
     }
 }
 
@@ -1294,11 +1308,19 @@ impl List {
     /// text, a face of an earlier step left out of later ones; and in each of
     /// `query`'s families after the pattern rules. Every face loads: one that does
     /// not is passed over, as CSS treats a face whose font data is invalid as
-    /// absent. O(r + f × (l + log n + g)) expected for the rules' cost r
-    /// ([`rules::Rules::apply`]) for the query and for each face, and f families
-    /// of l bytes and at most g faces, looked up among n names, plus a face load
-    /// for each, again for each that fails to load.
-    pub(super) fn look(&self, config: &Config, files: &Files, query: &Query) -> Look {
+    /// absent. When `rest_unused` is `true`, opened faces are rested before
+    /// returning; active query callers pass `false` and rest them after
+    /// extracting the faces they keep. O(r + f × (l + log n + g)) expected for
+    /// the rules' cost r ([`rules::Rules::apply`]) for the query and for each
+    /// face, and f families of l bytes and at most g faces, looked up among n
+    /// names, plus a face load for each, again for each that fails to load.
+    pub(super) fn look(
+        &self,
+        config: &Config,
+        files: &Files,
+        query: &Query,
+        rest_unused: bool,
+    ) -> Look {
         let pattern = edited(config, query.names(), query);
         let rendering = |face: &_, weight| rendering(config, &pattern, face, weight);
         let mut found = Found::default();
@@ -1316,8 +1338,10 @@ impl List {
         let mut seen = HashSet::new();
         matched.retain(|&place| seen.insert(place));
         lists.push(matched);
-        // Most of them no text comes to.
-        found.picks.iter().for_each(|pick| pick.file.rest());
+        if rest_unused {
+            // Most of them no text comes to.
+            found.picks.iter().for_each(|pick| pick.file.rest());
+        }
         for steps in lists.chunks_exact_mut(STEPS) {
             let mut seen = HashSet::new();
             for step in steps {
@@ -1573,7 +1597,13 @@ impl FontCollection {
     /// `List::match_one`), and a face load.
     pub fn match_face(&self, query: &Query) -> Option<Match> {
         self.match_cached(query, |key| match self.look_for_match(query, key) {
-            Some(look) => look.list(MATCHED).find_map(Pick::found),
+            Some((look, needs_rest)) => {
+                let found = look.list(MATCHED).find_map(Pick::found);
+                if needs_rest {
+                    look.picks.iter().for_each(|pick| pick.file.rest());
+                }
+                found
+            }
             None => self.list().match_one(self.config(), &self.files, query),
         })
     }
@@ -1613,22 +1643,29 @@ impl FontCollection {
     ) -> Option<Match> {
         self.fallback_cached(query, cluster, script, language, emoji, || {
             let kind = self.run_kind(script, language, emoji);
-            let look = self.look(query);
+            let (look, needs_rest) = self.look_with(query, false);
             let sort = kind.sort();
+            let mut found = None;
             for step in 0..STEPS {
                 let mut check = |pick: &Pick| -> Option<Match> {
                     let face = pick.file.face(pick.index)?;
                     covers(|c| face.glyph(c).is_some(), cluster).then(|| pick.found_with_face(face))
                 };
                 if kind.tags.as_slice().is_none() {
-                    if let Some(found) = look.list(sort * STEPS + step).find_map(&mut check) {
-                        return Some(found);
+                    if let Some(m) = look.list(sort * STEPS + step).find_map(&mut check) {
+                        found = Some(m);
+                        break;
                     }
-                } else if let Some(found) =
-                    kind.ranked(&look, step).into_iter().find_map(&mut check)
-                {
-                    return Some(found);
+                } else if let Some(m) = kind.ranked(&look, step).into_iter().find_map(&mut check) {
+                    found = Some(m);
+                    break;
                 }
+            }
+            if needs_rest {
+                look.picks.iter().for_each(|pick| pick.file.rest());
+            }
+            if let Some(m) = found {
+                return Some(m);
             }
             let list = self.list();
             let mut pattern: Option<Pattern> = None;
@@ -1671,11 +1708,15 @@ impl FontCollection {
         emoji: bool,
     ) -> [Vec<Match>; STEPS] {
         let kind = self.run_kind(script, language, emoji);
-        let look = self.look(query);
-        std::array::from_fn(|step| {
+        let (look, needs_rest) = self.look_with(query, false);
+        let out = std::array::from_fn(|step| {
             let picks = kind.ranked(&look, step).into_iter();
             picks.filter_map(Pick::found).collect()
-        })
+        });
+        if needs_rest {
+            look.picks.iter().for_each(|pick| pick.file.rest());
+        }
+        out
     }
 
     /// What of a run of `script` in `language`, shown as emoji when

@@ -418,51 +418,74 @@ impl FontCollection {
     /// written there. O(k) expected for a key of k bytes, the first time O(b)
     /// for a look of b bytes in the cache, and else O(as for [`List::look`](super::list::List::look)).
     pub(super) fn look(&self, query: &Query) -> Arc<Look> {
-        self.keep(
+        self.look_with(query, true).0
+    }
+
+    /// Like [`FontCollection::look`], skipping immediate `pick.file.rest()`
+    /// when `rest_unused` is `false` and returning whether the look was freshly
+    /// built so the caller rests unused picks after opening the ones it wants.
+    pub(super) fn look_with(&self, query: &Query, rest_unused: bool) -> (Arc<Look>, bool) {
+        let mut built_fresh = false;
+        let look = self.keep(
             |kept| &mut kept.looks,
             CHAINS,
             query_key(query),
             |key| {
-                let stored = || {
-                    let (basis, store) = (self.basis()?, self.store.as_ref()?);
-                    let stored = store.read(LOOK, key).ok()??;
-                    Look::read(stored.body(), basis, &self.files).ok()
+                let (stored, trust_basis) = match (self.basis(), self.store.as_ref()) {
+                    (Some(basis), Some(store)) => match store.read(LOOK, key) {
+                        Ok(Some(stored)) => match Look::read(stored.body(), basis, &self.files) {
+                            Ok(look) => (Some(look), false),
+                            Err(_) => (None, false),
+                        },
+                        Ok(None) => (None, true),
+                        Err(_) => (None, false),
+                    },
+                    _ => (None, false),
                 };
-                Arc::new(stored().unwrap_or_else(|| {
-                    let look = self.list().look(self.config(), &self.files, query);
+                Arc::new(stored.unwrap_or_else(|| {
+                    built_fresh = true;
+                    let list = self.list_for(trust_basis);
+                    let look = list.look(self.config(), &self.files, query, rest_unused);
                     // Without it, the next program makes it again.
                     let _ = self.write(key, &look);
                     look
                 }))
             },
-        )
+        );
+        (look, built_fresh && !rest_unused)
     }
 
     /// The look of `query` (encoded as `key`) for [`FontCollection::match_face`]:
     /// from memory, else from the disk cache, else built and written while
     /// [`WRITTEN`] has not been reached (without keeping unused fallback lists
-    /// in memory when only matching was asked). O(k) expected on hit, else O(b)
-    /// or O(as for [`List::look`](super::list::List::look)).
-    pub(super) fn look_for_match(&self, query: &Query, key: &[u8]) -> Option<Arc<Look>> {
+    /// in memory when only matching was asked). Returns `(look, needs_rest)`.
+    /// O(k) expected on hit, else O(b) or O(as for [`List::look`](super::list::List::look)).
+    pub(super) fn look_for_match(&self, query: &Query, key: &[u8]) -> Option<(Arc<Look>, bool)> {
         {
             let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(known) = kept.looks.get(key) {
-                return Some(known.clone());
+                return Some((known.clone(), false));
             }
         }
         let basis = self.basis()?;
-        if let Some(store) = self.store.as_ref()
-            && let Ok(Some(stored)) = store.read(LOOK, key)
-            && let Ok(look) = Look::read(stored.body(), basis, &self.files)
-        {
-            return Some(Arc::new(look));
+        let mut trust_basis = true;
+        if let Some(store) = self.store.as_ref() {
+            match store.read(LOOK, key) {
+                Ok(Some(stored)) => match Look::read(stored.body(), basis, &self.files) {
+                    Ok(look) => return Some((Arc::new(look), false)),
+                    Err(_) => trust_basis = false,
+                },
+                Ok(None) => {}
+                Err(_) => trust_basis = false,
+            }
         }
         if self.written.load(Ordering::Relaxed) >= WRITTEN {
             return None;
         }
-        let look = self.list().look(self.config(), &self.files, query);
+        let list = self.list_for(trust_basis);
+        let look = list.look(self.config(), &self.files, query, false);
         let _ = self.write(key, &look);
-        Some(Arc::new(look))
+        Some((Arc::new(look), true))
     }
 
     /// Writes `look`, of the query of `key`, to the cache, unless [`WRITTEN`]

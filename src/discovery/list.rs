@@ -4,19 +4,28 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::basis::{self, Basis};
+use super::basis::{self, Basis, Stamp};
 use super::config::{self, Config};
 use super::files;
 use super::matching::{Families, Pages};
 use super::record::FaceRecord;
-use super::scan::{self, Index};
-use super::store::{BASIS, FACES, Store};
+use super::scan::{self, FileEntry, Index};
+use super::store::{BASIS, FACES, Reader, Store};
 use super::watch::Watches;
 use super::{CacheState, Options, ScanReport, cache};
+
+/// Complete, readable, non-relative configuration stamps carried on [`List`]
+/// so `rescan()` can skip reading and decoding `.config` when nothing moved.
+#[derive(Clone)]
+pub(super) struct ConfigStamps {
+    pub stamps: Arc<[(PathBuf, Stamp)]>,
+    pub sum: u64,
+}
 
 /// The faces of an index that `<selectfont>` keeps.
 pub(super) struct List {
@@ -27,6 +36,8 @@ pub(super) struct List {
     pub basis: Option<u64>,
     /// The checksum of the cached configuration file tied to `basis`, or 0.
     pub basis_config: u64,
+    /// Stamps from the last clean configuration load, when available.
+    pub config_stamps: Option<ConfigStamps>,
     /// The index's faces that are kept, when any is rejected; else all are.
     selected: Option<Vec<FaceRecord>>,
     config: OnceLock<Arc<Config>>,
@@ -50,6 +61,7 @@ impl List {
             sum: None,
             basis: None,
             basis_config: 0,
+            config_stamps: None,
             selected,
             config: OnceLock::new(),
             families: OnceLock::new(),
@@ -73,8 +85,28 @@ impl List {
     /// Whether no file of its index changed, of which some a basis has no stamp
     /// of. O(l) for the l bytes of their paths, and a stat of each.
     pub fn holds(&self) -> bool {
-        let mut files = self.index.files.iter();
-        files.all(|file| files::holds(file.path(), file.size, file.mtime))
+        self.holds_with(None)
+    }
+
+    /// Like [`List::holds`], skipping `stat` calls for files whose exact
+    /// `(path, size, mtime, ctime)` stamp was already verified by `basis` on a
+    /// clean look miss. Walks `basis.body()` in lockstep with `index.files`
+    /// (zero allocations, zero hashing), falling back to `files::holds` for
+    /// any file not matched near the cursor. O(b + f) for b basis bytes and f
+    /// files, plus a stat for each unverified file.
+    pub fn holds_with(&self, basis: Option<&Basis>) -> bool {
+        if self.index.files.is_empty() {
+            return true;
+        }
+        let mut cursor = basis.and_then(|basis| BasisCursor::new(basis.body()));
+        self.index.files.iter().all(|file| {
+            if let Some(ref mut c) = cursor
+                && c.matches(file)
+            {
+                return true;
+            }
+            files::holds(file.path(), file.size, file.mtime)
+        })
     }
 
     /// Every face kept, in collection order.
@@ -119,11 +151,93 @@ pub(super) struct Before<'a> {
     pub rests: Rests<'a>,
 }
 
+/// Zero-allocation lockstep cursor over verified `(path, stamp)` entries in
+/// [`Basis::body`]. Avoids hashing and heap allocation on `discovery-new`.
+struct BasisCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    in_files: bool,
+    prefix_misses: u8,
+}
+
+impl<'a> BasisCursor<'a> {
+    /// Positions the cursor after the basis header and rejected-face list.
+    /// O(rejected).
+    fn new(body: &'a [u8]) -> Option<BasisCursor<'a>> {
+        let mut reader = Reader::new(body);
+        let _index = reader.u64().ok()?;
+        let _config = reader.u64().ok()?;
+        let count = reader.count(4, scan::MAX_INDEX_FACES).ok()?;
+        let _ = reader.take(count * 4).ok()?;
+        Some(BasisCursor {
+            data: body,
+            pos: body.len() - reader.left(),
+            in_files: false,
+            prefix_misses: 0,
+        })
+    }
+
+    /// Reads the next `(path_bytes, stamp)` at `at`, advancing `at`. O(1).
+    #[inline]
+    fn next_at(&self, at: &mut usize) -> Option<(&'a [u8], Stamp)> {
+        let bytes = self.data.get(*at..)?;
+        if bytes.len() < 4 {
+            return None;
+        }
+        let len = u32::from_le_bytes(bytes[..4].try_into().ok()?) as usize;
+        let end = 4usize.checked_add(len)?.checked_add(24)?;
+        let entry = bytes.get(..end)?;
+        let path = &entry[4..4 + len];
+        let s = &entry[4 + len..end];
+        let stamp = [
+            i64::from_le_bytes(s[0..8].try_into().ok()?),
+            i64::from_le_bytes(s[8..16].try_into().ok()?),
+            i64::from_le_bytes(s[16..24].try_into().ok()?),
+        ];
+        *at += end;
+        Some((path, stamp))
+    }
+
+    /// Checks whether `file`'s exact stamp is verified near `self.pos`.
+    /// Skips the config/root/dir prefix on the first match, peeks at most 8
+    /// entries ahead thereafter, and gives up on the prefix after 4 misses so
+    /// all-managed `/usr/share` collections stay linear. O(1) amortised.
+    fn matches(&mut self, file: &FileEntry) -> bool {
+        if !self.in_files && self.prefix_misses >= 4 {
+            return false;
+        }
+        let target = file.path().as_os_str().as_bytes();
+        let mut probe = self.pos;
+        let limit = if self.in_files { 8 } else { usize::MAX };
+        for _ in 0..limit {
+            let Some((path, stamp)) = self.next_at(&mut probe) else {
+                break;
+            };
+            if path == target {
+                self.pos = probe;
+                self.in_files = true;
+                return stamp[0] >= 0
+                    && stamp[0] as u64 == file.size
+                    && stamp[1] == file.mtime
+                    && (scan::is_constant(file.ctime) || stamp[2] == file.ctime);
+            }
+        }
+        if !self.in_files {
+            self.prefix_misses += 1;
+        }
+        false
+    }
+}
+
 /// What a collection rests on.
 pub(super) enum Rests<'a> {
     /// There is none, or it does not stand.
     Nothing,
-    Config(&'a Arc<Config>),
+    Config {
+        config: &'a Arc<Config>,
+        stamps: Option<&'a ConfigStamps>,
+        has_basis: bool,
+    },
     Basis(&'a Basis),
 }
 
@@ -186,8 +300,20 @@ pub(super) fn look(
     let told = watches.as_ref().is_some_and(|watches| !watches.everything);
     let (config, config_stamps, config_sum, config_stamps_complete) =
         match (&before.rests, &options.config) {
-            (Rests::Config(config), _) if told => (Arc::clone(config), Vec::new(), 0, false),
-            (_, None) => (Arc::default(), Vec::new(), 0, true),
+            (Rests::Config { config, .. }, _) if told => (Arc::clone(config), None, 0, false),
+            (_, None) => (Arc::default(), None, 0, true),
+            (
+                Rests::Config {
+                    config,
+                    stamps: Some(saved),
+                    ..
+                },
+                Some(root),
+            ) if watches.is_none()
+                && config::stamps_hold(&config::absolute(root), &saved.stamps, trusted) =>
+            {
+                (Arc::clone(config), Some((*saved).clone()), saved.sum, true)
+            }
             (_, Some(root)) => {
                 let loaded = Config::load_cached(
                     root,
@@ -196,9 +322,17 @@ pub(super) fn look(
                     trusted,
                     watches.as_deref_mut(),
                 );
+                let stamps = (loaded.stamps_complete
+                    && loaded.config.diagnostics.unreadable == 0
+                    && !loaded.config.relative
+                    && !loaded.stamps.is_empty())
+                .then(|| ConfigStamps {
+                    stamps: Arc::from(loaded.stamps),
+                    sum: loaded.sum.unwrap_or(0),
+                });
                 (
                     loaded.config,
-                    loaded.stamps,
+                    stamps,
                     loaded.sum.unwrap_or(0),
                     loaded.stamps_complete,
                 )
@@ -218,6 +352,19 @@ pub(super) fn look(
 
     let mut sum = before.sum.filter(|_| index.is_none());
     let changed = index.is_some();
+    // Skip `basis::body`, `.basis` write, and `store.clean()` when neither
+    // fonts nor config changed (same `Arc`) and no new basis is needed.
+    if !changed
+        && let Rests::Config {
+            config: own,
+            has_basis,
+            ..
+        } = before.rests
+        && Arc::ptr_eq(own, &config)
+        && (has_basis || !whole || store.is_none())
+    {
+        return None;
+    }
     let index = index.map_or(before.index, Cow::Owned);
     let faces = (0..).zip(&index.faces);
     let rejected = faces.filter(|(_, face)| !config.select.accepts_face(face));
@@ -229,6 +376,10 @@ pub(super) fn look(
         cache_error: None,
         rejected_faces: rejected.len(),
     };
+    let empty_stamps: &[(PathBuf, Stamp)] = &[];
+    let stamps_slice = config_stamps
+        .as_ref()
+        .map_or(empty_stamps, |saved| &saved.stamps);
     let basis = |sum| {
         whole.then(|| {
             basis::body(
@@ -237,7 +388,7 @@ pub(super) fn look(
                 config_sum,
                 &rejected,
                 &roots,
-                &config_stamps,
+                stamps_slice,
                 trusted,
             )
         })?
@@ -246,13 +397,13 @@ pub(super) fn look(
     let stands = !changed
         && match before.rests {
             Rests::Nothing => false,
-            Rests::Config(own) => Arc::ptr_eq(own, &config) || *own == config,
+            Rests::Config { config: own, .. } => Arc::ptr_eq(own, &config) || *own == config,
             Rests::Basis(own) => new.as_deref() == Some(own.body()),
         };
     let mut written = None;
     if let Some(store) = store {
         if sum.is_none() && !stands {
-            let file = store.write_with(FACES, b"", |out| cache::encode_into(&index, out));
+            let file = store.write_stream(FACES, b"", |out| cache::encode_stream(&index, out));
             report.cache_written = file.is_ok();
             report.cache_error = file.as_ref().err().map(ToString::to_string);
             sum = file.ok();
@@ -270,6 +421,8 @@ pub(super) fn look(
     let list = List {
         sum,
         basis: written,
+        basis_config: if written.is_some() { config_sum } else { 0 },
+        config_stamps,
         config: OnceLock::from(config),
         ..List::new(index.into_owned(), &rejected)
     };

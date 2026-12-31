@@ -58,7 +58,7 @@ pub(crate) const FACE: usize = 4 + 6 * 6 + 2 + 4 * 8 + 3 + 2 + 2 + 4;
 /// read was refused, else 0.
 const FILE: usize = 4 + 8 + 8 + 8 + 4 + 1;
 
-/// Internal byte sink shared by [`encode_into`] (exact-size `Vec<u8>`) and
+/// Internal byte sink shared by `encode_into` (exact-size `Vec<u8>`) and
 /// [`encode_stream`] (64 KiB streaming [`StreamWriter`]).
 trait Sink {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
@@ -81,10 +81,47 @@ impl Sink for Writer {
     }
 }
 
-impl Sink for StreamWriter {
+/// Fixed 16 KiB batching sink over [`StreamWriter`] so small record writes are
+/// coalesced before entering `StreamWriter::write_all` and its incremental
+/// hasher.
+struct BufSink<'a> {
+    inner: &'a mut StreamWriter,
+    buf: Vec<u8>,
+}
+
+const SINK_BUF: usize = 16 << 10;
+
+impl<'a> BufSink<'a> {
+    fn new(inner: &'a mut StreamWriter) -> BufSink<'a> {
+        BufSink {
+            inner,
+            buf: Vec::with_capacity(SINK_BUF),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.inner.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+impl Sink for BufSink<'_> {
     #[inline]
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        StreamWriter::write_all(self, bytes)
+        if self.buf.len() + bytes.len() <= self.buf.capacity() {
+            self.buf.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.flush()?;
+        if bytes.len() >= self.buf.capacity() {
+            self.inner.write_all(bytes)
+        } else {
+            self.buf.extend_from_slice(bytes);
+            Ok(())
+        }
     }
 }
 
@@ -247,7 +284,7 @@ impl CoveragePool {
     }
 }
 
-/// Precomputed encoding pools and exact sizes shared by [`encode_into`] and
+/// Precomputed encoding pools and exact sizes shared by `encode_into` and
 /// [`encode_stream`].
 struct EncodedPools {
     text: TextPool,
@@ -255,6 +292,7 @@ struct EncodedPools {
     cov: CoveragePool,
     cov_ids: Vec<u32>,
     data_len: usize,
+    #[cfg(test)]
     total_len: usize,
 }
 
@@ -266,7 +304,9 @@ fn build_pools_and_sizes(index: &Index) -> EncodedPools {
     let mut interned = Vec::with_capacity(index.faces.len() * 8);
     let mut cov = CoveragePool::with_faces(index.faces.len());
     let mut cov_ids = Vec::with_capacity(index.faces.len());
+    #[cfg(test)]
     let mut dir_bytes = 4usize;
+    #[cfg(test)]
     for dir in &index.directories {
         dir_bytes += 4 + dir.path.as_os_str().as_bytes().len() + 8 + 8 + 8 + 1 + 4 + 4;
         dir_bytes += 4 + dir.entries.names.len() + 3 * dir.entries.ends.len();
@@ -300,16 +340,20 @@ fn build_pools_and_sizes(index: &Index) -> EncodedPools {
         cov_ids.push(cov.intern(face.coverage().block()));
     }
     data_bytes += cov.bytes.len();
-    let text_bytes = 4 + text.text.len();
-    let tables_bytes =
-        4 + cov.entries.len() * 4 + 4 + index.files.len() * FILE + index.faces.len() * FACE;
-    let total_len = dir_bytes + text_bytes + 4 + data_bytes + tables_bytes;
+    #[cfg(test)]
+    let total_len = {
+        let text_bytes = 4 + text.text.len();
+        let tables_bytes =
+            4 + cov.entries.len() * 4 + 4 + index.files.len() * FILE + index.faces.len() * FACE;
+        dir_bytes + text_bytes + 4 + data_bytes + tables_bytes
+    };
     EncodedPools {
         text,
         interned,
         cov,
         cov_ids,
         data_len: data_bytes,
+        #[cfg(test)]
         total_len,
     }
 }
@@ -453,6 +497,7 @@ pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
 /// Appends the encoded body of `index` directly into `payload` using a single
 /// exact-sized reservation (zero `Vec` doubling, zero intermediate `Records` or
 /// `tables` buffer). O(n).
+#[cfg(test)]
 pub(crate) fn encode_into(index: &Index, payload: &mut Writer) -> io::Result<()> {
     let pools = build_pools_and_sizes(index);
     payload.0.reserve_exact(pools.total_len);
@@ -460,12 +505,13 @@ pub(crate) fn encode_into(index: &Index, payload: &mut Writer) -> io::Result<()>
 }
 
 /// Streams the encoded body of `index` directly to `stream` with only the
-/// deduplicated text and coverage pools and `stream`'s 64 KiB buffer
-/// allocated. O(n).
-#[allow(dead_code)]
+/// deduplicated text and coverage pools, a 16 KiB coalescing buffer, and
+/// `stream`'s 64 KiB buffer allocated. O(n).
 pub(crate) fn encode_stream(index: &Index, stream: &mut StreamWriter) -> io::Result<()> {
     let pools = build_pools_and_sizes(index);
-    encode_to(index, stream, &pools)
+    let mut sink = BufSink::new(stream);
+    encode_to(index, &mut sink, &pools)?;
+    sink.flush()
 }
 
 /// The index of a cache file's bytes, every field checked. O(n) for n

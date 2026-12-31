@@ -370,7 +370,11 @@ impl FontCollection {
             // The looks may be older than the list.
             Some(basis) if list.basis != Some(basis.sum()) => Rests::Nothing,
             Some(basis) if !told => Rests::Basis(basis),
-            _ => Rests::Config(self.config()),
+            _ => Rests::Config {
+                config: list.config(&self.options, self.store.as_ref()),
+                stamps: list.config_stamps.as_ref(),
+                has_basis: list.basis.is_some(),
+            },
         };
         let before = Before {
             index: Cow::Borrowed(&list.index),
@@ -396,6 +400,16 @@ impl FontCollection {
     /// for [`list::look`]).
     fn list(&self) -> &List {
         self.list.get_or_init(|| self.read_list(List::holds))
+    }
+
+    /// Like [`FontCollection::list`], skipping `stat` calls in
+    /// [`List::holds_with`] for files already verified by `self.basis` only
+    /// when `trust_basis` is `true` (a clean cache miss with no stale look).
+    fn list_for(&self, trust_basis: bool) -> &List {
+        self.list.get_or_init(|| {
+            let basis = trust_basis.then_some(self.basis.as_ref()).flatten();
+            self.read_list(|list| list.holds_with(basis))
+        })
     }
 
     /// The list that the cache keeps for the basis, where it `fits`, else that of a
