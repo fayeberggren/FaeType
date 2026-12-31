@@ -28,7 +28,7 @@ use super::record::{
     OBLIQUE_RANGE, Parts, Records, Span, Str, TAG_ENTRY, WEIGHT_RANGE, WIDTH_RANGE, name_entry,
 };
 use super::scan::{Directory, Entries, FileEntry, Index, Kind, MAX_INDEX_FACES, Totals};
-use super::store::{Corrupt, Reader, Stored, TRUNCATED, Writer, is_path};
+use super::store::{Corrupt, Reader, Stored, StreamWriter, TRUNCATED, Writer, is_path};
 
 /// The most directory entries a cache file holds.
 pub const MAX_ENTRIES: usize = 1 << 18;
@@ -53,9 +53,285 @@ pub(crate) const FACE: usize = 4 + 6 * 6 + 2 + 4 * 8 + 3 + 2 + 2 + 4;
 /// read was refused, else 0.
 const FILE: usize = 4 + 8 + 8 + 8 + 4 + 1;
 
+/// Internal byte sink shared by [`encode_into`] (exact-size `Vec<u8>`) and
+/// [`encode_stream`] (64 KiB streaming [`StreamWriter`]).
+trait Sink {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
+    #[inline]
+    fn u32(&mut self, value: u32) -> io::Result<()> {
+        self.write_all(&value.to_le_bytes())
+    }
+    #[inline]
+    fn bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.u32(bytes.len() as u32)?;
+        self.write_all(bytes)
+    }
+}
+
+impl Sink for Writer {
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+impl Sink for StreamWriter {
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        StreamWriter::write_all(self, bytes)
+    }
+}
+
+/// Compact open-addressed string interner used during index encoding to
+/// globally deduplicate `Records::text` in deterministic insertion order.
+#[derive(Default)]
+struct TextPool {
+    text: String,
+    /// Power-of-two slots storing `(hash, Str)`. `Str::NONE` marks empty.
+    slots: Vec<(u64, Str)>,
+    len: usize,
+}
+
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut state = 0x243f_6a88_85a3_08d3u64 ^ (bytes.len() as u64);
+    let mix = |st: u64, word: u64| {
+        let product = u128::from(st ^ word) * 0x9e37_79b9_7f4a_7c15;
+        product as u64 ^ (product >> 64) as u64
+    };
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        state = mix(state, u64::from_le_bytes(chunk.try_into().expect("8")));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        state = mix(state, u64::from_le_bytes(tail));
+    }
+    state
+}
+
+impl TextPool {
+    /// Interns `s`, returning its canonical [`Str`] inside `self.text`.
+    /// O(s.len()) expected amortised.
+    fn intern(&mut self, s: &str) -> Str {
+        if self.len * 2 >= self.slots.len() {
+            let cap = (self.slots.len() * 2).max(256);
+            let mut next = vec![(0u64, Str::NONE); cap];
+            let mask = cap - 1;
+            for &(h, at) in &self.slots {
+                if at.len != u16::MAX {
+                    let mut idx = (h as usize) & mask;
+                    while next[idx].1.len != u16::MAX {
+                        idx = (idx + 1) & mask;
+                    }
+                    next[idx] = (h, at);
+                }
+            }
+            self.slots = next;
+        }
+        let h = hash_str(s);
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let (slot_h, slot_at) = self.slots[idx];
+            if slot_at.len == u16::MAX {
+                let start = self.text.len() as u32;
+                let len = s.len() as u16;
+                self.text.push_str(s);
+                let at = Str { start, len };
+                self.slots[idx] = (h, at);
+                self.len += 1;
+                return at;
+            }
+            if slot_h == h {
+                let start = slot_at.start as usize;
+                let end = start + usize::from(slot_at.len);
+                if self.text.as_bytes().get(start..end) == Some(s.as_bytes()) {
+                    return slot_at;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+/// Builds the globally deduplicated text pool once, records every interned
+/// [`Str`] in sequential face order (eliminating a second hash/probe pass in
+/// [`encode_to`]), and computes exact `data` and total payload byte lengths.
+/// O(n) for n bytes.
+fn build_pool_and_sizes(index: &Index) -> (TextPool, Vec<Str>, usize, usize) {
+    let mut pool = TextPool::default();
+    let mut interned = Vec::with_capacity(index.faces.len() * 8);
+    let mut dir_bytes = 4usize;
+    for dir in &index.directories {
+        dir_bytes += 4 + dir.path.as_os_str().as_bytes().len() + 8 + 8 + 8 + 1 + 4 + 4;
+        dir_bytes += 4 + dir.entries.names.len() + 3 * dir.entries.ends.len();
+    }
+    let mut data_bytes = 0usize;
+    for file in &index.files {
+        data_bytes += file.path().as_os_str().as_bytes().len();
+    }
+    for face in &index.faces {
+        for name in [
+            face.family(),
+            face.subfamily(),
+            face.typographic_family(),
+            face.typographic_subfamily(),
+            face.wws_family(),
+            face.wws_subfamily(),
+        ] {
+            interned.push(name.map_or(Str::NONE, |s| pool.intern(s)));
+        }
+        let fam_names = face.family_names();
+        data_bytes += fam_names.len() * NAME_ENTRY;
+        for name in fam_names {
+            interned.push(pool.intern(name));
+        }
+        let instances = face.named_instances();
+        data_bytes += instances.len() * INSTANCE_ENTRY;
+        for instance in instances {
+            interned.push(instance.name.map_or(Str::NONE, |s| pool.intern(s)));
+        }
+        data_bytes +=
+            face.records.bytes(face.parts.scripts_span()).len() + face.coverage().block().len();
+    }
+    let text_bytes = 4 + pool.text.len();
+    let tables_bytes = 4 + index.files.len() * FILE + index.faces.len() * FACE;
+    let total = dir_bytes + text_bytes + 4 + data_bytes + tables_bytes;
+    (pool, interned, data_bytes, total)
+}
+
+/// Encodes `index` into any [`Sink`] using only the deduplicated [`TextPool`]
+/// and pre-interned `Str` table with zero intermediate `Records` or `tables`
+/// copy and zero re-hashing. O(n) for n bytes.
+fn encode_to<S: Sink>(
+    index: &Index,
+    sink: &mut S,
+    pool: &TextPool,
+    interned: &[Str],
+    data_len: usize,
+) -> io::Result<()> {
+    let entries: usize = index.directories.iter().map(|d| d.entries.ends.len()).sum();
+    if entries > MAX_ENTRIES {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+    }
+    // 1. Directories.
+    sink.u32(index.directories.len() as u32)?;
+    for dir in &index.directories {
+        sink.bytes(dir.path.as_os_str().as_bytes())?;
+        let mut hdr = [0u8; 33];
+        hdr[0..8].copy_from_slice(&dir.size.to_le_bytes());
+        hdr[8..16].copy_from_slice(&dir.mtime.to_le_bytes());
+        hdr[16..24].copy_from_slice(&dir.ctime.to_le_bytes());
+        hdr[24] = u8::from(dir.is_link);
+        hdr[25..29].copy_from_slice(&dir.files.to_le_bytes());
+        hdr[29..33].copy_from_slice(&(dir.entries.ends.len() as u32).to_le_bytes());
+        sink.write_all(&hdr)?;
+        sink.bytes(&dir.entries.names)?;
+        for (name, kind) in dir.entries.iter() {
+            let len = (name.len() as u16).to_le_bytes();
+            let k = match kind {
+                Kind::Directory => 0,
+                Kind::File => 1,
+                Kind::Other => 2,
+                Kind::Link => 3,
+            };
+            sink.write_all(&[k, len[0], len[1]])?;
+        }
+    }
+    // 2. Globally deduplicated text block.
+    sink.bytes(pool.text.as_bytes())?;
+    // 3. Data block (streamed directly, exact length precomputed).
+    sink.u32(data_len as u32)?;
+    for file in &index.files {
+        sink.write_all(file.path().as_os_str().as_bytes())?;
+    }
+    let mut cursor = 0usize;
+    for face in &index.faces {
+        // Skip the 6 fixed name slots (written in section 4).
+        cursor += 6;
+        let fam_len = face.family_names().len();
+        for &at in &interned[cursor..cursor + fam_len] {
+            let mut e = [0u8; NAME_ENTRY];
+            e[0..4].copy_from_slice(&at.start.to_le_bytes());
+            e[4..6].copy_from_slice(&at.len.to_le_bytes());
+            sink.write_all(&e)?;
+        }
+        cursor += fam_len;
+        for instance in face.named_instances() {
+            let at = interned[cursor];
+            cursor += 1;
+            let mut e = [0u8; INSTANCE_ENTRY];
+            e[0..4].copy_from_slice(&at.start.to_le_bytes());
+            e[4..6].copy_from_slice(&at.len.to_le_bytes());
+            e[6..10].copy_from_slice(&instance.weight.to_bits().to_le_bytes());
+            e[10..14].copy_from_slice(&instance.width.to_bits().to_le_bytes());
+            e[14..18].copy_from_slice(&instance.italic.to_bits().to_le_bytes());
+            e[18..22].copy_from_slice(&instance.oblique.to_bits().to_le_bytes());
+            sink.write_all(&e)?;
+        }
+        sink.write_all(face.records.bytes(face.parts.scripts_span()))?;
+        sink.write_all(face.coverage().block())?;
+    }
+    // 4. Fixed-size file and face tables.
+    sink.u32(index.files.len() as u32)?;
+    for file in &index.files {
+        let mut e = [0u8; FILE];
+        e[0..4].copy_from_slice(&(file.path().as_os_str().as_bytes().len() as u32).to_le_bytes());
+        e[4..12].copy_from_slice(&file.size.to_le_bytes());
+        e[12..20].copy_from_slice(&file.mtime.to_le_bytes());
+        e[20..28].copy_from_slice(&file.ctime.to_le_bytes());
+        e[28..32].copy_from_slice(&file.faces.to_le_bytes());
+        e[32] = u8::from(file.unreadable);
+        sink.write_all(&e)?;
+    }
+    cursor = 0;
+    for face in &index.faces {
+        let mut e = [0u8; FACE];
+        e[0..4].copy_from_slice(&face.index.to_le_bytes());
+        for i in 0..6 {
+            let at = interned[cursor + i];
+            e[4 + 6 * i..8 + 6 * i].copy_from_slice(&at.start.to_le_bytes());
+            e[8 + 6 * i..10 + 6 * i].copy_from_slice(&at.len.to_le_bytes());
+        }
+        let fam_len = face.family_names().len();
+        let inst_len = face.named_instances().len();
+        cursor += 6 + fam_len + inst_len;
+        e[40..42].copy_from_slice(&(fam_len as u16).to_le_bytes());
+        let mut off = 42usize;
+        for interval in [
+            Some(face.weight),
+            Some(face.width),
+            face.italic,
+            face.oblique,
+        ] {
+            let interval = interval.unwrap_or(Interval { min: 0.0, max: 0.0 });
+            e[off..off + 4].copy_from_slice(&interval.min.to_bits().to_le_bytes());
+            e[off + 4..off + 8].copy_from_slice(&interval.max.to_bits().to_le_bytes());
+            off += 8;
+        }
+        e[74] = u8::from(face.italic.is_some())
+            | u8::from(face.oblique.is_some()) << 1
+            | u8::from(face.morx_only) << 2
+            | u8::from(face.outlines) << 3
+            | u8::from(face.bold) << 4;
+        e[75] = face.axes.0;
+        e[76] = face.color.0;
+        e[77..79].copy_from_slice(&(inst_len as u16).to_le_bytes());
+        e[79..81].copy_from_slice(&(face.scripts().len() as u16).to_le_bytes());
+        e[81..85].copy_from_slice(&(face.coverage().block().len() as u32).to_le_bytes());
+        sink.write_all(&e)?;
+    }
+    Ok(())
+}
+
 /// The body of the file of `index`: what its records hold, wherever it
-/// lies, copied into one text and one data, so equal indexes encode
-/// equally; an error for one past what [`decode`] accepts. O(n).
+/// lies, copied into one deduplicated text and one data, so equal indexes
+/// encode equally; an error for one past what [`decode`] accepts. O(n).
 #[cfg(test)]
 pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
     let mut payload = Writer::default();
@@ -63,129 +339,21 @@ pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
     Ok(payload.0)
 }
 
-/// Appends the encoded body of `index` directly into `payload`. O(n).
+/// Appends the encoded body of `index` directly into `payload` using a single
+/// exact-sized reservation (zero `Vec` doubling, zero intermediate `Records` or
+/// `tables` buffer). O(n).
 pub(crate) fn encode_into(index: &Index, payload: &mut Writer) -> io::Result<()> {
-    let entries: usize = index.directories.iter().map(|d| d.entries.ends.len()).sum();
-    if entries > MAX_ENTRIES {
-        return Err(io::Error::from(io::ErrorKind::FileTooLarge));
-    }
-    payload.u32(index.directories.len() as u32);
-    for dir in &index.directories {
-        payload.bytes(dir.path.as_os_str().as_bytes());
-        payload.i64(dir.mtime);
-        payload.i64(dir.ctime);
-        payload.u32(dir.files);
-        payload.u32(dir.entries.ends.len() as u32);
-        payload.bytes(&dir.entries.names);
-        for (name, kind) in dir.entries.iter() {
-            payload.u8(match kind {
-                Kind::Directory => 0,
-                Kind::File => 1,
-                Kind::Other => 2,
-                Kind::Link => 3,
-            });
-            payload.u16(name.len() as u16);
-        }
-    }
-    let mut records = Records::default();
-    let mut tables = Writer(Vec::with_capacity(
-        4 + index.files.len() * FILE + index.faces.len() * FACE,
-    ));
-    tables.u32(index.files.len() as u32);
-    for file in &index.files {
-        let path = records.push_bytes(file.path().as_os_str().as_bytes());
-        tables.u32(path.len);
-        tables.u64(file.size);
-        tables.i64(file.mtime);
-        tables.i64(file.ctime);
-        tables.u32(file.faces);
-        tables.u8(u8::from(file.unreadable));
-    }
-    let mut scratch = Vec::new();
-    for face in &index.faces {
-        record(&mut tables, &mut records, face, &mut scratch);
-    }
-    payload.bytes(records.text.as_bytes());
-    payload.bytes(records.data_slice());
-    payload.0.extend_from_slice(&tables.0);
-    Ok(())
+    let (pool, interned, data_len, total) = build_pool_and_sizes(index);
+    payload.0.reserve_exact(total);
+    encode_to(index, payload, &pool, &interned, data_len)
 }
 
-/// Writes `face`'s [`FACE`] bytes to `out`, its parts copied to `records`;
-/// a family name equal to one of its names takes that name's string. Its
-/// path is its file's. O(its parts' bytes).
-fn record(out: &mut Writer, records: &mut Records, face: &FaceRecord, entries: &mut Vec<u8>) {
-    let str = |out: &mut Writer, at: Str| {
-        out.u32(at.start);
-        out.u16(at.len);
-    };
-    let count = |out: &mut Writer, list: Span, entry: usize| {
-        out.u16((list.len as usize / entry) as u16);
-    };
-    out.u32(face.index);
-    let names = [
-        face.family(),
-        face.subfamily(),
-        face.typographic_family(),
-        face.typographic_subfamily(),
-        face.wws_family(),
-        face.wws_subfamily(),
-    ];
-    let names = names.map(|name| name.map_or(Str::NONE, |name| records.push_str(name)));
-    for at in names {
-        str(out, at);
-    }
-    entries.clear();
-    for name in face.family_names() {
-        let same = names.iter().find(|&&at| records.str(at) == Some(name));
-        let at = match same {
-            Some(&at) => at,
-            None => records.push_str(name),
-        };
-        entries.extend_from_slice(&at.start.to_le_bytes());
-        entries.extend_from_slice(&at.len.to_le_bytes());
-    }
-    let family_names = records.push_bytes(entries);
-    count(out, family_names, NAME_ENTRY);
-    for interval in [
-        Some(face.weight),
-        Some(face.width),
-        face.italic,
-        face.oblique,
-    ] {
-        let interval = interval.unwrap_or(Interval { min: 0.0, max: 0.0 });
-        out.f32(interval.min);
-        out.f32(interval.max);
-    }
-    out.u8(u8::from(face.italic.is_some())
-        | u8::from(face.oblique.is_some()) << 1
-        | u8::from(face.morx_only) << 2
-        | u8::from(face.outlines) << 3
-        | u8::from(face.bold) << 4);
-    out.u8(face.axes.0);
-    out.u8(face.color.0);
-    entries.clear();
-    for instance in face.named_instances() {
-        let name = instance
-            .name
-            .map_or(Str::NONE, |name| records.push_str(name));
-        entries.extend_from_slice(&name.start.to_le_bytes());
-        entries.extend_from_slice(&name.len.to_le_bytes());
-        for value in [
-            instance.weight,
-            instance.width,
-            instance.italic,
-            instance.oblique,
-        ] {
-            entries.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    let instances = records.push_bytes(entries);
-    count(out, instances, INSTANCE_ENTRY);
-    let scripts = records.push_bytes(face.records.bytes(face.parts.scripts));
-    count(out, scripts, TAG_ENTRY);
-    let coverage = records.push_bytes(face.coverage().block());
-    out.u32(coverage.len);
+/// Streams the encoded body of `index` directly to `stream` with only the
+/// deduplicated [`TextPool`] and `stream`'s 64 KiB buffer allocated. O(n).
+#[allow(dead_code)]
+pub(crate) fn encode_stream(index: &Index, stream: &mut StreamWriter) -> io::Result<()> {
+    let (pool, interned, data_len, _) = build_pool_and_sizes(index);
+    encode_to(index, stream, &pool, &interned, data_len)
 }
 
 /// The index of a cache file's bytes, every field checked. O(n) for n
@@ -203,9 +371,11 @@ pub(crate) fn decode_stored(stored: Stored) -> Result<(Index, u64), Corrupt> {
     decode_owned(raw, body_start).map(|index| (index, sum))
 }
 
-/// Decodes `raw[body_start..]` reusing `raw` zero-copy for `Records::data`.
+/// Decodes `raw[body_start..]` in place by copying only the smaller `tail`
+/// (~470 KB on 4.000 faces) and compacting `raw` down to `data` with
+/// `shrink_to_fit`, avoiding a simultaneous duplicate `data` buffer on peak.
 /// O(n) for n bytes.
-fn decode_owned(raw: Vec<u8>, body_start: usize) -> Result<Index, Corrupt> {
+fn decode_owned(mut raw: Vec<u8>, body_start: usize) -> Result<Index, Corrupt> {
     let (mut index, text, data_start, data_len, rest_start) = {
         let body = &raw[body_start..];
         let mut reader = Reader::new(body);
@@ -223,7 +393,10 @@ fn decode_owned(raw: Vec<u8>, body_start: usize) -> Result<Index, Corrupt> {
         )
     };
     let tail = raw[rest_start..].to_vec();
-    let records = Arc::new(Records::from_backed(text, raw, data_start, data_len));
+    raw.copy_within(data_start..data_start + data_len, 0);
+    raw.truncate(data_len);
+    raw.shrink_to_fit();
+    let records = Arc::new(Records::from_backed(text, raw, 0, data_len));
     decode_tables(&tail, records, &mut index)?;
     Ok(index)
 }
@@ -244,16 +417,22 @@ fn decode_impl(data: &[u8]) -> Result<Index, Corrupt> {
 /// bytes read.
 fn decode_header(reader: &mut Reader<'_>) -> Result<(Index, String), Corrupt> {
     let mut index = Index::default();
-    // A directory takes at least its path's length, two times, two counts, and
-    // its names' length.
-    let count = reader.count(4 + 8 + 8 + 4 + 4 + 4, usize::MAX)?;
+    // A directory takes at least its path's length, size, two times, link flag,
+    // two counts, and its names' length.
+    let count = reader.count(4 + 8 + 8 + 8 + 1 + 4 + 4 + 4, usize::MAX)?;
     index.directories.reserve(count.min(RESERVE));
     let mut entries_left = MAX_ENTRIES;
     let mut first_file = 0_u32;
     for _ in 0..count {
         let path = reader.path()?.to_owned();
+        let size = reader.u64()?;
         let mtime = reader.i64()?;
         let ctime = reader.i64()?;
+        let is_link = match reader.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(Corrupt("directory link flag")),
+        };
         let files = reader.u32()?;
         // An entry takes at least a name byte, its kind, and its length.
         let entries = reader.count(1 + 1 + 2, entries_left)?;
@@ -291,8 +470,10 @@ fn decode_header(reader: &mut Reader<'_>) -> Result<(Index, String), Corrupt> {
         let names = names.to_vec();
         index.directories.push(Directory {
             path,
+            size,
             mtime,
             ctime,
+            is_link,
             entries: Entries { names, ends },
             first_file,
             files,
@@ -374,7 +555,7 @@ fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Resul
         for _ in 0..file.faces {
             let bytes = reader.take(FACE)?.try_into().expect("FACE bytes");
             let face = read_record(bytes, &records, parts_end, file)?;
-            parts_end = face.parts.coverage.range().end as u32;
+            parts_end = face.parts.data_end();
             // As a file's faces come: in ascending order, within the
             // collection limit, and within the index's limits.
             if last.is_some_and(|last| last >= face.index)
@@ -538,14 +719,15 @@ fn read_record(
         morx_only: flags & 4 != 0,
         outlines: flags & 8 != 0,
         records: Arc::clone(&file.records),
-        parts: Parts {
-            path: file.path_at,
+        parts: Parts::from_spans(
+            file.path_at,
             names,
-            family_names,
-            instances,
-            scripts,
+            family_names.len,
+            instances.len,
+            scripts.len,
             coverage,
-        },
+            start,
+        ),
     })
 }
 
@@ -578,4 +760,112 @@ fn valid_name(records: &Records, at: Str) -> bool {
         && end <= text.len() as u64
         && boundary(at.start as usize)
         && boundary(end as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::store::{self, FACES, Store};
+
+    #[test]
+    fn encode_stream_matches_encode_into_and_decode_owned_has_zero_bloat() {
+        let dir = std::env::temp_dir().join(format!("faetype-cache-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = crate::discovery::Options {
+            cache: Some(dir.clone()),
+            config: None,
+            ..Default::default()
+        };
+        let store = Store::new(&options).unwrap();
+        let mut records = Records::default();
+        let path_at = records.push_bytes(b"/tmp/a.ttf");
+        let name = records.push_str("Alpha");
+        let sub = records.push_str("Regular");
+        let mut fam_buf = Vec::new();
+        fam_buf.extend_from_slice(&name.start.to_le_bytes());
+        fam_buf.extend_from_slice(&name.len.to_le_bytes());
+        let fam = records.push_bytes(&fam_buf);
+        let inst = records.push_bytes(&[]);
+        let scr = records.push_bytes(b"latn");
+        let cov = records.push_bytes(&[]);
+        let shared = Arc::new(records);
+        let index = Index {
+            directories: vec![Directory {
+                path: "/tmp".into(),
+                size: 4096,
+                mtime: 100,
+                ctime: 200,
+                is_link: false,
+                entries: Entries {
+                    names: b"a.ttf".to_vec(),
+                    ends: vec![(5, Kind::File)],
+                },
+                first_file: 0,
+                files: 1,
+            }],
+            files: vec![FileEntry {
+                records: Arc::clone(&shared),
+                path_at,
+                size: 1234,
+                mtime: 100,
+                ctime: 200,
+                first_face: 0,
+                faces: 1,
+                unreadable: false,
+            }],
+            faces: vec![FaceRecord {
+                index: 0,
+                size: 1234,
+                mtime: 100,
+                weight: Interval::point(400.0),
+                width: Interval::point(100.0),
+                italic: Some(Interval::point(0.0)),
+                oblique: Some(Interval::point(0.0)),
+                bold: false,
+                axes: Axes::default(),
+                color: ColorFormats::default(),
+                morx_only: false,
+                outlines: true,
+                records: shared,
+                parts: Parts::from_spans(
+                    path_at,
+                    [name, sub, Str::NONE, Str::NONE, Str::NONE, Str::NONE],
+                    fam.len,
+                    inst.len,
+                    scr.len,
+                    cov,
+                    fam.start,
+                ),
+            }],
+        };
+
+        let into_bytes = encode(&index).unwrap();
+        let sum_into = store
+            .write_with(FACES, b"", |out| encode_into(&index, out))
+            .unwrap();
+        let sum_stream = store
+            .write_stream(FACES, b"s", |out| encode_stream(&index, out))
+            .unwrap();
+        let stored_into = store.read(FACES, b"").unwrap().unwrap();
+        let stored_stream = store.read(FACES, b"s").unwrap().unwrap();
+        assert_eq!(stored_into.body(), into_bytes.as_slice());
+        assert_eq!(stored_stream.body(), into_bytes.as_slice());
+        assert_ne!(sum_into, 0);
+        assert_ne!(sum_stream, 0);
+
+        let (decoded, _) = decode_stored(stored_stream).unwrap();
+        assert_eq!(decoded, index);
+        assert_eq!(
+            decoded.files[0].records.data.len(),
+            decoded.files[0].records.data.capacity()
+        );
+
+        // Corrupt `is_link` flag is rejected.
+        let mut bad = into_bytes;
+        let is_link_off = 4 + 4 + 4 + 8 + 8 + 8;
+        bad[is_link_off] = 2;
+        assert_eq!(decode(&bad).err(), Some(Corrupt("directory link flag")));
+        assert!(store::check(&[0u8; 4]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

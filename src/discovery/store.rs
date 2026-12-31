@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,7 +27,7 @@ use super::{Environment, Options, config, watch};
 
 /// The format of the files, in their names and headers; a change to what one
 /// holds, or to what makes it, increments it.
-pub(super) const FORMAT: u32 = 17;
+pub(super) const FORMAT: u32 = 18;
 
 const MAGIC: &[u8; 4] = b"FTfi";
 
@@ -134,7 +134,7 @@ impl Store {
     /// when it cannot be read or fails a check. O(n) for n bytes.
     pub fn read(&self, kind: &str, query: &[u8]) -> Result<Option<Stored>, Corrupt> {
         let (path, key) = self.place(kind, query);
-        let (file, meta) = match open(&path) {
+        let (file, meta) = match open_cache(&path) {
             Ok(opened) => opened,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Corrupt("unreadable")),
@@ -192,20 +192,64 @@ impl Store {
         let sum = checksum(&out.0[HEADER..]);
         out.0[8..16].copy_from_slice(&(length as u64).to_le_bytes());
         out.0[16..24].copy_from_slice(&sum.to_le_bytes());
-        fs::create_dir_all(&self.dir)?;
+        let (temporary, mut file) = self.create_temp()?;
+        let written = file.write_all(&out.0);
+        let renamed = written.and_then(|()| fs::rename(&temporary, &path));
+        renamed.inspect_err(|_| drop(fs::remove_file(&temporary)))?;
+        Ok(sum)
+    }
+
+    /// Writes a framed file of `kind` about `query` by streaming its body
+    /// through a fixed 64 KiB buffer with an incremental [`Hasher`], then
+    /// patching `(length, checksum)` at offset 8 with `pwrite` before atomic
+    /// rename. Avoids holding the whole file in memory. O(n) for n bytes.
+    #[allow(dead_code)]
+    pub fn write_stream(
+        &self,
+        kind: &str,
+        query: &[u8],
+        write_body: impl FnOnce(&mut StreamWriter) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let (path, key) = self.place(kind, query);
+        let (temporary, file) = self.create_temp()?;
+        let result = (|| -> io::Result<u64> {
+            let mut stream = StreamWriter::new(file)?;
+            stream.write_all(&key)?;
+            write_body(&mut stream)?;
+            let (file, length, sum) = stream.finish()?;
+            let mut patch = [0u8; 16];
+            patch[..8].copy_from_slice(&length.to_le_bytes());
+            patch[8..16].copy_from_slice(&sum.to_le_bytes());
+            file.write_all_at(&patch, 8)?;
+            fs::rename(&temporary, &path)?;
+            Ok(sum)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+
+    /// Creates a unique temporary file in `self.dir`, creating `self.dir` only
+    /// if missing so warm writes avoid a `statx`/`mkdir`. O(path length).
+    fn create_temp(&self) -> io::Result<(PathBuf, File)> {
         static WRITES: AtomicU64 = AtomicU64::new(0);
         let write = WRITES.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH);
         let nanos = nanos.map_or(0, |since| since.as_nanos());
         let process = std::process::id();
-        let temporary = format!("{NAME}{process}-{write}-{nanos}.tmp");
-        let temporary = self.dir.join(temporary);
-        let written = File::create_new(&temporary).and_then(|mut file| {
-            let written = file.write_all(&out.0);
-            let renamed = written.and_then(|()| fs::rename(&temporary, &path));
-            renamed.inspect_err(|_| drop(fs::remove_file(&temporary)))
-        });
-        written.map(|()| sum)
+        let temporary = self
+            .dir
+            .join(format!("{NAME}{process}-{write}-{nanos}.tmp"));
+        match File::create_new(&temporary) {
+            Ok(file) => Ok((temporary, file)),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(&self.dir)?;
+                let file = File::create_new(&temporary)?;
+                Ok((temporary, file))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Removes from the directory each file of a store that nothing wrote for
@@ -266,6 +310,13 @@ pub(super) fn open(path: &Path) -> io::Result<(File, Metadata)> {
     open_regular(path)
 }
 
+/// [`open`] for FæType's own cache files: skips the pre-`open` `stat` and
+/// relies on `O_NONBLOCK` + `fstat` so pipes and directories are still rejected
+/// without blocking, saving one syscall per cache read.
+fn open_cache(path: &Path) -> io::Result<(File, Metadata)> {
+    open_regular(path)
+}
+
 /// [`open`] for a path where a stat just told of a regular file. What was opened
 /// is asked again: where a pipe took its place meanwhile, it doesn't block.
 pub(super) fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
@@ -307,6 +358,146 @@ pub(super) fn check(data: &[u8]) -> Result<u64, Corrupt> {
     Ok(sum)
 }
 
+const CHECKSUM_INIT: u64 = 0x243f_6a88_85a3_08d3;
+const CHECKSUM_MUL: u128 = 0x9e37_79b9_7f4a_7c15;
+
+#[inline]
+fn checksum_step(state: u64, word: u64) -> u64 {
+    let product = u128::from(state ^ word) * CHECKSUM_MUL;
+    product as u64 ^ (product >> 64) as u64
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes.try_into().expect("8 bytes"))
+}
+
+/// Streaming implementation of [`checksum`]: feeding any sequence of slices
+/// yields the exact same `u64` as calling [`checksum`] on their concatenation.
+pub(super) struct Hasher {
+    state: u64,
+    tail: [u8; 8],
+    tail_len: usize,
+}
+
+impl Default for Hasher {
+    fn default() -> Hasher {
+        Hasher {
+            state: CHECKSUM_INIT,
+            tail: [0; 8],
+            tail_len: 0,
+        }
+    }
+}
+
+impl Hasher {
+    /// Feeds `bytes` into the hash state. O(bytes.len()).
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        if self.tail_len > 0 {
+            let need = 8 - self.tail_len;
+            let take = bytes.len().min(need);
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&bytes[..take]);
+            self.tail_len += take;
+            bytes = &bytes[take..];
+            if self.tail_len == 8 {
+                self.state = checksum_step(self.state, u64::from_le_bytes(self.tail));
+                self.tail_len = 0;
+            }
+        }
+        let mut blocks = bytes.chunks_exact(32);
+        for block in &mut blocks {
+            self.state = checksum_step(self.state, read_u64_le(&block[..8]));
+            self.state = checksum_step(self.state, read_u64_le(&block[8..16]));
+            self.state = checksum_step(self.state, read_u64_le(&block[16..24]));
+            self.state = checksum_step(self.state, read_u64_le(&block[24..]));
+        }
+        let mut words = blocks.remainder().chunks_exact(8);
+        for chunk in &mut words {
+            self.state = checksum_step(self.state, read_u64_le(chunk));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            self.tail[..rest.len()].copy_from_slice(rest);
+            self.tail_len = rest.len();
+        }
+    }
+
+    /// Finalises and returns the checksum. O(1).
+    pub fn finish(self) -> u64 {
+        if self.tail_len == 0 {
+            return self.state;
+        }
+        let mut last = [0u8; 8];
+        last[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+        checksum_step(self.state, u64::from_le_bytes(last))
+    }
+}
+
+/// Fixed 64 KiB buffered writer that tracks payload length and incremental
+/// [`Hasher`] checksum after the 24-byte cache header.
+pub(super) struct StreamWriter {
+    file: File,
+    buf: Vec<u8>,
+    hasher: Hasher,
+    payload_len: u64,
+}
+
+const STREAM_BUF: usize = 64 << 10;
+
+impl StreamWriter {
+    /// Creates a writer with the 24-byte header placeholder written to `buf`.
+    fn new(file: File) -> io::Result<StreamWriter> {
+        let mut buf = Vec::with_capacity(STREAM_BUF);
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&FORMAT.to_le_bytes());
+        buf.extend_from_slice(&[0; 16]);
+        Ok(StreamWriter {
+            file,
+            buf,
+            hasher: Hasher::default(),
+            payload_len: 0,
+        })
+    }
+
+    /// Appends payload `bytes`, flushing chunks once the buffer fills. O(bytes.len()).
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let total = self
+            .payload_len
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::from(ErrorKind::FileTooLarge))?;
+        if total + HEADER as u64 > MAX_SIZE {
+            return Err(io::Error::from(ErrorKind::FileTooLarge));
+        }
+        self.payload_len = total;
+        self.hasher.update(bytes);
+        if self.buf.len() + bytes.len() <= self.buf.capacity() {
+            self.buf.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.flush()?;
+        if bytes.len() >= self.buf.capacity() {
+            self.file.write_all(bytes)
+        } else {
+            self.buf.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    /// Flushes remaining bytes and returns `(file, payload_len, checksum)`. O(buffered).
+    fn finish(mut self) -> io::Result<(File, u64, u64)> {
+        self.flush()?;
+        Ok((self.file, self.payload_len, self.hasher.finish()))
+    }
+}
+
 /// The payload's checksum: each 8-byte little-endian word, the last padded
 /// with zeros, is xored into the state, and the 128-bit product of that
 /// and an odd constant becomes the state, its high half xored onto its low
@@ -317,30 +508,9 @@ pub(super) fn check(data: &[u8]) -> Result<u64, Corrupt> {
 /// about four instructions per 8 bytes, at x86-64-v2 and at x86-64-v3.
 /// O(n) for n bytes.
 pub(super) fn checksum(payload: &[u8]) -> u64 {
-    let step = |state: u64, word: u64| {
-        let product = u128::from(state ^ word) * 0x9e37_79b9_7f4a_7c15;
-        product as u64 ^ (product >> 64) as u64
-    };
-    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-    let mut state = 0x243f_6a88_85a3_08d3;
-    let mut blocks = payload.chunks_exact(32);
-    for block in &mut blocks {
-        state = step(state, word(&block[..8]));
-        state = step(state, word(&block[8..16]));
-        state = step(state, word(&block[16..24]));
-        state = step(state, word(&block[24..]));
-    }
-    let mut words = blocks.remainder().chunks_exact(8);
-    for chunk in &mut words {
-        state = step(state, word(chunk));
-    }
-    let rest = words.remainder();
-    if !rest.is_empty() {
-        let mut last = [0; 8];
-        last[..rest.len()].copy_from_slice(rest);
-        state = step(state, u64::from_le_bytes(last));
-    }
-    state
+    let mut hasher = Hasher::default();
+    hasher.update(payload);
+    hasher.finish()
 }
 
 /// Little-endian bytes, field by field.
@@ -469,4 +639,78 @@ impl<'a> Reader<'a> {
 /// zero byte. O(1).
 pub(super) fn is_path(bytes: &[u8]) -> bool {
     bytes.first() == Some(&b'/') && bytes.len() < MAX_PATH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_hasher_matches_checksum_across_splits() {
+        let data: Vec<u8> = (0..1000).map(|i| (i * 37 + 13) as u8).collect();
+        for len in [0, 1, 7, 8, 9, 31, 32, 33, 100, 1000] {
+            let expected = checksum(&data[..len]);
+            for chunk in [1, 2, 3, 5, 7, 8, 13, 32, 64] {
+                let mut h = Hasher::default();
+                for part in data[..len].chunks(chunk) {
+                    h.update(part);
+                }
+                assert_eq!(h.finish(), expected, "len={len} chunk={chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn write_stream_round_trips_and_cleans_up_on_error() {
+        let dir = std::env::temp_dir().join(format!("faetype-stream-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store {
+            dir: dir.clone(),
+            key: Writer::default(),
+        };
+        let body: Vec<u8> = (0..150_000).map(|i| (i * 19 + 7) as u8).collect();
+        let sum = store
+            .write_stream(FACES, b"k", |out| {
+                out.write_all(&body[..17])?;
+                out.write_all(&body[17..70_000])?;
+                out.write_all(&body[70_000..])
+            })
+            .unwrap();
+        let stored = store.read(FACES, b"k").unwrap().unwrap();
+        assert_eq!(stored.sum, sum);
+        assert_eq!(stored.body(), body.as_slice());
+
+        // Returning an error cleans up the temporary file.
+        assert!(
+            store
+                .write_stream(FACES, b"err", |out| {
+                    out.write_all(b"partial")?;
+                    Err(io::Error::other("boom"))
+                })
+                .is_err()
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().as_bytes().ends_with(b".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_cache_rejects_fifo_and_dir_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("faetype-cache-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("pipe");
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        assert!(open_cache(&pipe).is_err());
+        assert!(open_cache(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

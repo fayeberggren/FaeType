@@ -172,8 +172,15 @@ pub(super) fn body(
     trusted: i64,
 ) -> Option<Vec<u8>> {
     let trusted = effective_trusted(trusted);
-    let mut files = index.files.iter();
-    if files.any(|file| file.mtime == scan::UNVERIFIED) {
+    if index
+        .files
+        .iter()
+        .any(|file| file.mtime == scan::UNVERIFIED)
+        || index
+            .directories
+            .iter()
+            .any(|dir| dir.mtime == scan::UNVERIFIED)
+    {
         return None;
     }
     let mut body = Writer::default();
@@ -195,10 +202,14 @@ pub(super) fn body(
         .iter()
         .map(|(path, s)| (path.as_os_str(), false, Some(*s)));
     let looked = looked.iter().map(|path| (path.as_os_str(), false, None));
-    let directories = index
-        .directories
-        .iter()
-        .map(|directory| (directory.path.as_os_str(), true, None));
+    let directories = index.directories.iter().map(|directory| {
+        let known = (!scan::is_constant(directory.ctime)).then_some([
+            directory.size as i64,
+            directory.mtime,
+            directory.ctime,
+        ]);
+        (directory.path.as_os_str(), true, known)
+    });
     let mut paths: Vec<_> = known.chain(looked).chain(directories).collect();
     paths.sort_unstable_by(|a, b| {
         a.0.cmp(b.0)
@@ -218,8 +229,7 @@ pub(super) fn body(
     for directory in &index.directories {
         let managed = if let Some(parent) = directory.path.parent()
             && managed_dirs.get(parent) == Some(&true)
-            && fs::symlink_metadata(&directory.path)
-                .is_ok_and(|meta| !meta.file_type().is_symlink())
+            && !directory.is_link
         {
             true
         } else {

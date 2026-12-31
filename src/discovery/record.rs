@@ -39,7 +39,6 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::store;
 use crate::compress::Limits;
 use crate::container::{self, Format};
 use crate::outline::glyf;
@@ -279,20 +278,214 @@ impl Records {
 }
 
 /// Where a face record's variable-length parts lie in its [`Records`].
+///
+/// The four per-face byte runs (`family_names`, `instances`, `scripts`, and
+/// `coverage`) sit contiguously in `Records::data` starting at `data_start` in
+/// that exact order, so one `u32` offset plus packed lengths replaces four
+/// `Span`s (saving 20 B per face). Name starts sit in `[u32; 6]` and the six
+/// 10-bit lengths (`0..=1022`, `0x3ff` for none) pack into `[u32; 2]`. Total
+/// size: 52 B (down from 88 B), keeping `FaceRecord` at 128 B (down from 168 B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Parts {
-    /// Its file's path.
-    pub path: Span,
-    /// Name IDs 1, 2, 16, 17, 21, and 22.
-    pub names: [Str; 6],
-    /// [`NAME_ENTRY`]s.
-    pub family_names: Span,
-    /// [`INSTANCE_ENTRY`]s.
-    pub instances: Span,
-    /// [`TAG_ENTRY`]s, sorted and distinct.
-    pub scripts: Span,
-    /// A [`Coverage`] block.
-    pub coverage: Span,
+    /// Start offsets in `Records::text` for name IDs 1, 2, 16, 17, 21, and 22.
+    name_starts: [u32; 6],
+    /// Six 10-bit byte lengths in `Records::text` (names 0..3 in word 0,
+    /// names 3..6 in word 1; `NAME_LEN_NONE` = `0x3ff` for none).
+    name_lens: [u32; 2],
+    /// Start offset of the file's path in `Records::data`.
+    path_start: u32,
+    /// Start offset of `[family_names, instances, scripts, coverage]` in `Records::data`.
+    data_start: u32,
+    /// Length in bytes of the coverage block.
+    coverage_len: u32,
+    /// Packed byte lengths: `family_names` (bits 0..7, max 127), `instances`
+    /// (bits 7..20, max 8191), and `scripts` (bits 20..32, max 4095).
+    lens_packed: u32,
+    /// Length in bytes of the file's path.
+    path_len: u16,
+}
+
+const NAME_LEN_NONE: u32 = 0x3ff;
+const FAM_MASK: u32 = (1 << 7) - 1;
+const INST_SHIFT: u32 = 7;
+const INST_MASK: u32 = (1 << 13) - 1;
+const SCRIPT_SHIFT: u32 = 20;
+
+#[inline]
+fn encode_name_len(len: u16) -> u32 {
+    if len == u16::MAX {
+        NAME_LEN_NONE
+    } else {
+        debug_assert!(u32::from(len) < NAME_LEN_NONE);
+        u32::from(len).min(NAME_LEN_NONE - 1)
+    }
+}
+
+#[inline]
+fn decode_name_len(bits: u32) -> u16 {
+    if bits == NAME_LEN_NONE {
+        u16::MAX
+    } else {
+        bits as u16
+    }
+}
+
+impl Parts {
+    /// Packs the six names, path span, and four contiguous per-face data spans.
+    /// O(1).
+    #[inline]
+    pub fn from_spans(
+        path: Span,
+        names: [Str; 6],
+        family_names_len: u32,
+        instances_len: u32,
+        scripts_len: u32,
+        coverage: Span,
+        data_start: u32,
+    ) -> Parts {
+        debug_assert!(family_names_len <= FAM_MASK);
+        debug_assert!(instances_len <= INST_MASK);
+        debug_assert!(scripts_len < (1 << 12));
+        debug_assert!(path.len <= u32::from(u16::MAX));
+        let w0 = encode_name_len(names[0].len)
+            | (encode_name_len(names[1].len) << 10)
+            | (encode_name_len(names[2].len) << 20);
+        let w1 = encode_name_len(names[3].len)
+            | (encode_name_len(names[4].len) << 10)
+            | (encode_name_len(names[5].len) << 20);
+        Parts {
+            name_starts: names.map(|s| s.start),
+            name_lens: [w0, w1],
+            path_start: path.start,
+            data_start,
+            coverage_len: coverage.len,
+            lens_packed: family_names_len
+                | (instances_len << INST_SHIFT)
+                | (scripts_len << SCRIPT_SHIFT),
+            path_len: path.len as u16,
+        }
+    }
+
+    #[inline]
+    pub fn name(&self, i: usize) -> Str {
+        let word = self.name_lens[i / 3];
+        let shift = (i % 3) * 10;
+        Str {
+            start: self.name_starts[i],
+            len: decode_name_len((word >> shift) & NAME_LEN_NONE),
+        }
+    }
+
+    #[inline]
+    pub fn path_span(&self) -> Span {
+        Span {
+            start: self.path_start,
+            len: u32::from(self.path_len),
+        }
+    }
+
+    #[inline]
+    pub fn family_names_len(&self) -> u32 {
+        self.lens_packed & FAM_MASK
+    }
+
+    #[inline]
+    pub fn instances_len(&self) -> u32 {
+        (self.lens_packed >> INST_SHIFT) & INST_MASK
+    }
+
+    #[inline]
+    pub fn scripts_len(&self) -> u32 {
+        self.lens_packed >> SCRIPT_SHIFT
+    }
+
+    #[inline]
+    pub fn family_names_span(&self) -> Span {
+        Span {
+            start: self.data_start,
+            len: self.family_names_len(),
+        }
+    }
+
+    #[inline]
+    pub fn instances_span(&self) -> Span {
+        Span {
+            start: self.data_start + self.family_names_len(),
+            len: self.instances_len(),
+        }
+    }
+
+    #[inline]
+    pub fn scripts_span(&self) -> Span {
+        Span {
+            start: self.data_start + self.family_names_len() + self.instances_len(),
+            len: self.scripts_len(),
+        }
+    }
+
+    #[inline]
+    pub fn coverage_span(&self) -> Span {
+        Span {
+            start: self.data_start
+                + self.family_names_len()
+                + self.instances_len()
+                + self.scripts_len(),
+            len: self.coverage_len,
+        }
+    }
+
+    /// End offset of the face's contiguous data run in `Records::data`. O(1).
+    #[inline]
+    pub fn data_end(&self) -> u32 {
+        self.data_start
+            + self.family_names_len()
+            + self.instances_len()
+            + self.scripts_len()
+            + self.coverage_len
+    }
+
+    /// Test helper: replaces one name slot. O(1).
+    #[cfg(test)]
+    pub fn set_name(&mut self, i: usize, at: Str) {
+        self.name_starts[i] = at.start;
+        let word = &mut self.name_lens[i / 3];
+        let shift = (i % 3) * 10;
+        *word = (*word & !(NAME_LEN_NONE << shift)) | (encode_name_len(at.len) << shift);
+    }
+
+    /// Test helper: replaces one of the four contiguous data runs by
+    /// re-appending all four runs to `records`. O(data bytes).
+    #[cfg(test)]
+    pub fn replace_runs(
+        &mut self,
+        records: &mut Records,
+        family_names: Option<&[u8]>,
+        instances: Option<&[u8]>,
+        scripts: Option<&[u8]>,
+        coverage: Option<&[u8]>,
+    ) {
+        let fam = family_names
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| records.bytes(self.family_names_span()).to_vec());
+        let inst = instances
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| records.bytes(self.instances_span()).to_vec());
+        let scr = scripts
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| records.bytes(self.scripts_span()).to_vec());
+        let cov = coverage
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| records.bytes(self.coverage_span()).to_vec());
+        let start = records.push_bytes(&fam).start;
+        let _ = records.push_bytes(&inst);
+        let _ = records.push_bytes(&scr);
+        let _ = records.push_bytes(&cov);
+        self.data_start = start;
+        self.coverage_len = cov.len() as u32;
+        self.lens_packed = (fam.len() as u32)
+            | ((inst.len() as u32) << INST_SHIFT)
+            | ((scr.len() as u32) << SCRIPT_SHIFT);
+    }
 }
 
 /// What discovery keeps of a face: its fixed-size fields, and where the
@@ -332,39 +525,41 @@ pub struct FaceRecord {
 impl FaceRecord {
     #[inline]
     pub fn path(&self) -> &Path {
-        Path::new(OsStr::from_bytes(self.records.bytes(self.parts.path)))
+        Path::new(OsStr::from_bytes(
+            self.records.bytes(self.parts.path_span()),
+        ))
     }
 
     /// Name IDs 1, 2, 16, 17, 21, and 22 in the record [`name::name`]
     /// prefers.
     #[inline]
     pub fn family(&self) -> Option<&str> {
-        self.records.str(self.parts.names[0])
+        self.records.str(self.parts.name(0))
     }
 
     #[inline]
     pub fn subfamily(&self) -> Option<&str> {
-        self.records.str(self.parts.names[1])
+        self.records.str(self.parts.name(1))
     }
 
     #[inline]
     pub fn typographic_family(&self) -> Option<&str> {
-        self.records.str(self.parts.names[2])
+        self.records.str(self.parts.name(2))
     }
 
     #[inline]
     pub fn typographic_subfamily(&self) -> Option<&str> {
-        self.records.str(self.parts.names[3])
+        self.records.str(self.parts.name(3))
     }
 
     #[inline]
     pub fn wws_family(&self) -> Option<&str> {
-        self.records.str(self.parts.names[4])
+        self.records.str(self.parts.name(4))
     }
 
     #[inline]
     pub fn wws_subfamily(&self) -> Option<&str> {
-        self.records.str(self.parts.names[5])
+        self.records.str(self.parts.name(5))
     }
 
     /// Every distinct string of name IDs 16, 21, and 1 in any language,
@@ -373,7 +568,7 @@ impl FaceRecord {
     pub fn family_names(&self) -> impl ExactSizeIterator<Item = &str> + Clone {
         let records = &*self.records;
         records
-            .bytes(self.parts.family_names)
+            .bytes(self.parts.family_names_span())
             .chunks_exact(NAME_ENTRY)
             .map(|entry| records.str(name_entry(entry)).unwrap_or_default())
     }
@@ -382,7 +577,7 @@ impl FaceRecord {
     pub fn named_instances(&self) -> impl ExactSizeIterator<Item = NamedStyle<'_>> + Clone {
         let records = &*self.records;
         records
-            .bytes(self.parts.instances)
+            .bytes(self.parts.instances_span())
             .chunks_exact(INSTANCE_ENTRY)
             .map(|entry| {
                 let value = |at: usize| f32::from_le_bytes(array(&entry[at..]));
@@ -399,14 +594,14 @@ impl FaceRecord {
     /// The script tags `GSUB` and `GPOS` list, sorted and distinct.
     pub fn scripts(&self) -> impl ExactSizeIterator<Item = Tag> + Clone {
         self.records
-            .bytes(self.parts.scripts)
+            .bytes(self.parts.scripts_span())
             .chunks_exact(TAG_ENTRY)
             .map(|tag| Tag(array(tag)))
     }
 
     /// Whether `GSUB` or `GPOS` lists script `tag`. O(log s) for s tags.
     pub fn has_script(&self, tag: Tag) -> bool {
-        let tags = self.records.bytes(self.parts.scripts);
+        let tags = self.records.bytes(self.parts.scripts_span());
         let (mut low, mut high) = (0, tags.len() / TAG_ENTRY);
         while low < high {
             let middle = (low + high) / 2;
@@ -422,7 +617,7 @@ impl FaceRecord {
     #[inline]
     pub fn coverage(&self) -> Coverage<'_> {
         Coverage {
-            block: self.records.bytes(self.parts.coverage),
+            block: self.records.bytes(self.parts.coverage_span()),
         }
     }
 }
@@ -463,7 +658,7 @@ impl PartialEq for FaceRecord {
             && self.outlines == other.outlines
             && self.path() == other.path()
             && (0..6).all(|i| {
-                self.records.str(self.parts.names[i]) == other.records.str(other.parts.names[i])
+                self.records.str(self.parts.name(i)) == other.records.str(other.parts.name(i))
             })
             && self.family_names().eq(other.family_names())
             && self.named_instances().eq(other.named_instances())
@@ -511,14 +706,43 @@ const PAGES: usize = 0x11_0000 / 256;
 /// 64-bit words of the page presence bitset.
 const WORDS: usize = PAGES / 64;
 
-/// Code point coverage as 256-code-point pages, read in place from a block
-/// of little-endian fields: the count W of the words of the page presence
-/// bitset up to its last non-empty one (a byte), the count P of present
-/// pages (16 bits), the W words, W words marking the present pages that
-/// hold every code point, the count of the other present pages before
-/// each word (16 bits each), and the 256 bits of each of those other pages
-/// in page order. No coverage is an empty block. A test reads a fixed
-/// number of fields.
+/// Counts set bits across `bytes` using 64-bit `POPCNT`. O(bytes.len()).
+#[inline]
+fn popcnt_bytes(bytes: &[u8]) -> usize {
+    let mut total = 0usize;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        total += u64::from_le_bytes(chunk.try_into().expect("8 bytes")).count_ones() as usize;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut last = [0u8; 8];
+        last[..rem.len()].copy_from_slice(rem);
+        total += u64::from_le_bytes(last).count_ones() as usize;
+    }
+    total
+}
+
+/// Code point coverage as 256-code-point pages with two-tier 32-cp sub-block
+/// compression, read in place from a block of little-endian fields:
+///
+/// - `words: u8` (`W`, `1..=68`), `pages: u16` (`P`, `1..=4352`)
+/// - `presence: [u64; W]` — pages with ≥ 1 covered code point
+/// - `full: [u64; W]` — pages holding all 256 code points (0 B payload)
+/// - `sparse: [u64; W]` — partial pages with `1..=7` non-zero `u32` sub-blocks
+/// - `dense_ranks: [u16; W]` — dense partial pages before each word
+/// - `sparse_ranks: [u16; W]` — sparse partial pages before each word
+/// - `sparse_u32_ranks: [u16; W]` — non-zero `u32` sub-blocks in sparse pages
+///   before each word
+/// - `masks: [u8; sparse_total]` — 8-bit sub-block presence mask per sparse
+///   page (`0 < mask < 0xff`)
+/// - `sparse_words: [u32; total_sparse_u32s]` — non-zero sub-block words in
+///   page and sub-block order
+/// - `dense_bits: [[u32; 8]; dense_total]` — raw 32 B pages for dense partial
+///   pages (all 8 sub-blocks non-zero, not all `u32::MAX`)
+///
+/// No coverage is an empty block. Sparse pages take `5..=29` B instead of 32 B
+/// with O(1) lookup (at most 8 `POPCNT` instructions over ≤ 63 mask bytes).
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Coverage<'a> {
     block: &'a [u8],
@@ -540,6 +764,11 @@ impl<'a> Coverage<'a> {
     }
 
     #[inline]
+    fn u32(&self, at: usize) -> u32 {
+        u32::from_le_bytes(array(self.block.get(at..).unwrap_or_default()))
+    }
+
+    #[inline]
     fn u64(&self, at: usize) -> u64 {
         u64::from_le_bytes(array(self.block.get(at..).unwrap_or_default()))
     }
@@ -547,6 +776,20 @@ impl<'a> Coverage<'a> {
     #[inline]
     fn words(&self) -> usize {
         usize::from(self.block.first().copied().unwrap_or(0))
+    }
+
+    /// Total number of sparse pages and dense pages in a valid block. O(1).
+    #[inline]
+    fn totals(&self, words: usize) -> (usize, usize) {
+        let last = words - 1;
+        let present = self.u64(3 + 8 * last);
+        let full = self.u64(3 + 8 * words + 8 * last);
+        let sparse = self.u64(3 + 16 * words + 8 * last);
+        let dense_total = usize::from(self.u16(3 + 24 * words + 2 * last))
+            + (present & !full & !sparse).count_ones() as usize;
+        let sparse_total =
+            usize::from(self.u16(3 + 26 * words + 2 * last)) + sparse.count_ones() as usize;
+        (sparse_total, dense_total)
     }
 
     /// Whether `c` is covered. O(1).
@@ -557,34 +800,64 @@ impl<'a> Coverage<'a> {
         if word >= words {
             return false;
         }
-        let bit = page % 64;
+        let bit = page & 63;
         let present = self.u64(3 + 8 * word);
-        let full = self.u64(3 + 8 * words + 8 * word);
         if present >> bit & 1 == 0 {
             return false;
         }
+        let full = self.u64(3 + 8 * words + 8 * word);
         if full >> bit & 1 != 0 {
             return true;
         }
-        let before = (present & !full & ((1u64 << bit) - 1)).count_ones() as usize;
-        let rank = usize::from(self.u16(3 + 16 * words + 2 * word)) + before;
-        let at = 3 + 18 * words + 32 * rank + 8 * ((c & 0xff) >> 6);
+        let below = (1u64 << bit) - 1;
+        let sparse = self.u64(3 + 16 * words + 8 * word);
+        let (sparse_total, dense_total) = self.totals(words);
+        let masks_base = 3 + 30 * words;
+        if sparse >> bit & 1 != 0 {
+            let local_rank = (sparse & below).count_ones() as usize;
+            let mask_start = masks_base + usize::from(self.u16(3 + 26 * words + 2 * word));
+            let Some(&my_mask) = self.block.get(mask_start + local_rank) else {
+                return false;
+            };
+            let sub = (c & 0xff) >> 5;
+            if (my_mask >> sub) & 1 == 0 {
+                return false;
+            }
+            let prev_masks = self
+                .block
+                .get(mask_start..mask_start + local_rank)
+                .unwrap_or_default();
+            let u32_index = usize::from(self.u16(3 + 28 * words + 2 * word))
+                + popcnt_bytes(prev_masks)
+                + (my_mask & ((1u8 << sub) - 1)).count_ones() as usize;
+            let words_base = masks_base + sparse_total;
+            return (self.u32(words_base + 4 * u32_index) >> (c & 31)) & 1 != 0;
+        }
+        let dense_rank = usize::from(self.u16(3 + 24 * words + 2 * word))
+            + (present & !full & !sparse & below).count_ones() as usize;
+        let Some(dense_base) = self.block.len().checked_sub(32 * dense_total) else {
+            return false;
+        };
+        let at = dense_base + 32 * dense_rank + 8 * ((c & 0xff) >> 6);
         self.u64(at) >> (c & 63) & 1 != 0
     }
 
     /// The number of covered code points. O(w + b) for w presence words
-    /// and b pages that do not hold every code point.
+    /// and b payload bytes.
     pub fn len(&self) -> usize {
         let words = self.words();
+        if words == 0 {
+            return 0;
+        }
         let full: usize = (0..words)
             .map(|word| self.u64(3 + 8 * words + 8 * word).count_ones() as usize)
             .sum();
-        let bits = self.block.get(3 + 18 * words..).unwrap_or_default();
-        256 * full
-            + bits
-                .chunks_exact(8)
-                .map(|word| u64::from_le_bytes(array(word)).count_ones() as usize)
-                .sum::<usize>()
+        let (sparse_total, _) = self.totals(words);
+        let payload = self
+            .block
+            .get(3 + 30 * words + sparse_total..)
+            .unwrap_or_default();
+        256 * full + popcnt_bytes(payload)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -617,8 +890,8 @@ impl<'a> Coverage<'a> {
         self.block
     }
 
-    /// Whether `block` is a coverage block as [`CoverageBuilder::finish`] writes
-    /// it. O(W + B) for its W words and B pages of bits.
+    /// Whether `block` is a valid coverage block as [`CoverageBuilder::finish`]
+    /// writes it. O(W + B) for its W words and B payload bytes.
     pub(crate) fn valid(block: &[u8]) -> bool {
         let [words, low, high, rest @ ..] = block else {
             return block.is_empty();
@@ -627,37 +900,87 @@ impl<'a> Coverage<'a> {
             usize::from(*words),
             usize::from(u16::from_le_bytes([*low, *high])),
         );
-        if words == 0 || words > WORDS || rest.len() < 18 * words {
+        if words == 0 || words > WORDS || pages == 0 || pages > PAGES || rest.len() < 30 * words {
             return false;
         }
         let (presence, rest) = rest.split_at(8 * words);
         let (fulls, rest) = rest.split_at(8 * words);
-        let (ranks, bits) = rest.split_at(2 * words);
-        let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-        let (mut total, mut partial, mut last) = (0, 0, 0);
-        for ((present, full), rank) in presence
-            .chunks_exact(8)
-            .zip(fulls.chunks_exact(8))
-            .zip(ranks.chunks_exact(2))
-        {
-            let (present, full) = (word(present), word(full));
-            if full & !present != 0
-                || usize::from(u16::from_le_bytes([rank[0], rank[1]])) != partial
+        let (sparses, rest) = rest.split_at(8 * words);
+        let (dense_ranks, rest) = rest.split_at(2 * words);
+        let (sparse_ranks, rest) = rest.split_at(2 * words);
+        let (sparse_u32_ranks, rest) = rest.split_at(2 * words);
+        let u64_at = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+        let u32_at_le = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+        let u16_at_le = |bytes: &[u8]| u16::from_le_bytes(bytes.try_into().expect("2 bytes"));
+        let (mut total, mut dense_total, mut sparse_total, mut last) =
+            (0usize, 0usize, 0usize, 0u64);
+        for w in 0..words {
+            let present = u64_at(&presence[8 * w..8 * w + 8]);
+            let full = u64_at(&fulls[8 * w..8 * w + 8]);
+            let sparse = u64_at(&sparses[8 * w..8 * w + 8]);
+            let dr = usize::from(u16_at_le(&dense_ranks[2 * w..2 * w + 2]));
+            let sr = usize::from(u16_at_le(&sparse_ranks[2 * w..2 * w + 2]));
+            if (full | sparse) & !present != 0
+                || full & sparse != 0
+                || dr != dense_total
+                || sr != sparse_total
             {
                 return false;
             }
+            let dense = present & !full & !sparse;
             total += present.count_ones() as usize;
-            partial += (present & !full).count_ones() as usize;
+            dense_total += dense.count_ones() as usize;
+            sparse_total += sparse.count_ones() as usize;
             last = present;
         }
-        last != 0
-            && total == pages
-            && bits.len() == 32 * partial
-            && bits.chunks_exact(32).all(|page| {
-                let (a, b) = (word(&page[..8]), word(&page[8..16]));
-                let (c, d) = (word(&page[16..24]), word(&page[24..]));
-                a | b | c | d != 0 && a & b & c & d != u64::MAX
-            })
+        if last == 0 || total != pages || rest.len() < sparse_total {
+            return false;
+        }
+        let (masks, payload) = rest.split_at(sparse_total);
+        let mut running_u32s = 0usize;
+        let mut mask_pos = 0usize;
+        for w in 0..words {
+            let expected = usize::from(u16_at_le(&sparse_u32_ranks[2 * w..2 * w + 2]));
+            if expected != running_u32s {
+                return false;
+            }
+            let sparse_in_word = u64_at(&sparses[8 * w..8 * w + 8]).count_ones() as usize;
+            let end = mask_pos + sparse_in_word;
+            for &m in &masks[mask_pos..end] {
+                if m == 0 || m == 0xff {
+                    return false;
+                }
+                running_u32s += m.count_ones() as usize;
+            }
+            mask_pos = end;
+        }
+        let Some(sparse_bytes) = running_u32s.checked_mul(4) else {
+            return false;
+        };
+        let Some(dense_bytes) = dense_total.checked_mul(32) else {
+            return false;
+        };
+        let Some(expected_payload) = sparse_bytes.checked_add(dense_bytes) else {
+            return false;
+        };
+        if payload.len() != expected_payload {
+            return false;
+        }
+        let (sparse_words, dense_bits) = payload.split_at(sparse_bytes);
+        if !sparse_words
+            .chunks_exact(4)
+            .all(|chunk| u32_at_le(chunk) != 0)
+        {
+            return false;
+        }
+        dense_bits.chunks_exact(32).all(|page| {
+            let a = u64_at(&page[..8]);
+            let b = u64_at(&page[8..16]);
+            let c = u64_at(&page[16..24]);
+            let d = u64_at(&page[24..]);
+            let zero_u32 = |w: u64| (w as u32 == 0) | ((w >> 32) as u32 == 0);
+            a & b & c & d != u64::MAX && !(zero_u32(a) | zero_u32(b) | zero_u32(c) | zero_u32(d))
+        })
     }
 }
 
@@ -666,6 +989,8 @@ impl<'a> Coverage<'a> {
 struct CoverageBuilder {
     index: Box<[u16; PAGES]>,
     pages: Vec<(u16, [u64; 4])>,
+    /// Cached per-page 32-cp sub-block masks during [`Self::finish`].
+    masks: Vec<u8>,
 }
 
 impl Default for CoverageBuilder {
@@ -676,6 +1001,7 @@ impl Default for CoverageBuilder {
                 .try_into()
                 .expect("PAGES"),
             pages: Vec::with_capacity(64),
+            masks: Vec::with_capacity(64),
         }
     }
 }
@@ -748,41 +1074,108 @@ impl CoverageBuilder {
         Self::set_in_page(bits, 0, last & 0xff);
     }
 
-    /// Encodes the accumulated pages into `data` and clears the builder.
-    /// O(p log p) for p touched pages.
+    /// Returns the 8-bit non-zero `u32` sub-block mask for a 256-bit page. O(1).
+    #[inline]
+    fn sub_mask(bits: [u64; 4]) -> u8 {
+        let mut mask = 0u8;
+        for (i, w) in bits.into_iter().enumerate() {
+            if w as u32 != 0 {
+                mask |= 1u8 << (2 * i);
+            }
+            if (w >> 32) as u32 != 0 {
+                mask |= 1u8 << (2 * i + 1);
+            }
+        }
+        mask
+    }
+
+    /// Encodes the accumulated pages into `data` with two-tier 32-cp sub-block
+    /// compression and clears the builder. O(p log p) for p touched pages.
     fn finish(&mut self, data: &mut Vec<u8>) -> Span {
         let start = data.len();
         if !self.pages.is_empty() {
             self.pages.sort_unstable_by_key(|&(page, _)| page);
             let last = self.pages.last().expect("non-empty").0;
             let words = usize::from(last) / 64 + 1;
-            let (mut present, mut full) = ([0u64; WORDS], [0u64; WORDS]);
-            let mut partial = 0usize;
+            let (mut present, mut full, mut sparse) = ([0u64; WORDS], [0u64; WORDS], [0u64; WORDS]);
+            let mut sparse_u32_per_word = [0u16; WORDS];
+            let mut sparse_total = 0usize;
+            let mut sparse_u32_total = 0usize;
+            let mut dense_total = 0usize;
+            self.masks.clear();
+            self.masks.reserve(self.pages.len());
             for &(page, bits) in &self.pages {
                 let (word, bit) = (usize::from(page) / 64, page % 64);
                 present[word] |= 1 << bit;
                 if bits == [u64::MAX; 4] {
                     full[word] |= 1 << bit;
+                    self.masks.push(0);
                 } else {
-                    partial += 1;
+                    let mask = Self::sub_mask(bits);
+                    self.masks.push(mask);
+                    if mask == 0xff {
+                        dense_total += 1;
+                    } else {
+                        sparse[word] |= 1 << bit;
+                        sparse_total += 1;
+                        let count = mask.count_ones() as u16;
+                        sparse_u32_per_word[word] += count;
+                        sparse_u32_total += usize::from(count);
+                    }
                 }
             }
-            data.reserve(3 + 18 * words + 32 * partial);
+            data.reserve(3 + 30 * words + sparse_total + 4 * sparse_u32_total + 32 * dense_total);
             data.push(words as u8);
             data.extend_from_slice(&(self.pages.len() as u16).to_le_bytes());
-            for word in present[..words].iter().chain(&full[..words]) {
+            for word in present[..words]
+                .iter()
+                .chain(&full[..words])
+                .chain(&sparse[..words])
+            {
                 data.extend_from_slice(&word.to_le_bytes());
             }
-            let mut before = 0u16;
-            for (present, full) in present[..words].iter().zip(&full[..words]) {
-                data.extend_from_slice(&before.to_le_bytes());
-                before += (present & !full).count_ones() as u16;
+            let mut dr = 0u16;
+            for w in 0..words {
+                data.extend_from_slice(&dr.to_le_bytes());
+                dr += (present[w] & !full[w] & !sparse[w]).count_ones() as u16;
             }
-            for &(page, bits) in &self.pages {
+            let mut sr = 0u16;
+            for &word in &sparse[..words] {
+                data.extend_from_slice(&sr.to_le_bytes());
+                sr += word.count_ones() as u16;
+            }
+            let mut su = 0u16;
+            for &count in &sparse_u32_per_word[..words] {
+                data.extend_from_slice(&su.to_le_bytes());
+                su += count;
+            }
+            // Write sparse masks (`0` marks full, `0xff` marks dense).
+            for &mask in &self.masks {
+                if mask != 0 && mask != 0xff {
+                    data.push(mask);
+                }
+            }
+            // Write sparse non-zero u32 sub-block words.
+            for (&(_, bits), &mask) in self.pages.iter().zip(&self.masks) {
+                if mask != 0 && mask != 0xff {
+                    for w in bits {
+                        let lo = w as u32;
+                        let hi = (w >> 32) as u32;
+                        if lo != 0 {
+                            data.extend_from_slice(&lo.to_le_bytes());
+                        }
+                        if hi != 0 {
+                            data.extend_from_slice(&hi.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            // Write dense partial pages (all 8 sub-blocks non-zero, not full) and clear index.
+            for (&(page, bits), &mask) in self.pages.iter().zip(&self.masks) {
                 self.index[usize::from(page)] = u16::MAX;
-                if bits != [u64::MAX; 4] {
-                    for word in bits {
-                        data.extend_from_slice(&word.to_le_bytes());
+                if mask == 0xff {
+                    for w in bits {
+                        data.extend_from_slice(&w.to_le_bytes());
                     }
                 }
             }
@@ -798,10 +1191,11 @@ impl CoverageBuilder {
 /// A sparse coverage bitset and reusable file-reading scratch buffers shared
 /// across faces of a walk, whose coverage [`CoverageBuilder::finish`] writes out as a
 /// [`Coverage`] block.
-#[derive(Default)]
 pub(crate) struct Builder {
     cov: CoverageBuilder,
-    /// Reusable coalesced read window for sfnt metadata tables.
+    /// Reusable 16 KiB initial `pread` buffer (avoids per-file stack zeroing).
+    head: Vec<u8>,
+    /// Reusable coalesced read window for sfnt/TTC metadata tables.
     window: Vec<u8>,
     /// Reusable table read buffers (avoid per-table heap allocations).
     name_buf: Vec<u8>,
@@ -810,9 +1204,48 @@ pub(crate) struct Builder {
     scratch: Vec<u8>,
     /// Reusable decoded name string scratch.
     name_str: String,
-    /// Reusable list entry scratch.
-    list_buf: Vec<u8>,
+    /// Reusable per-face list entry scratch buffers (kept disjoint so the four
+    /// per-face data runs are written contiguously into `Records::data`).
+    family_buf: Vec<u8>,
+    inst_buf: Vec<u8>,
+    scripts_buf: Vec<u8>,
+    tags_buf: Vec<Tag>,
+    /// Reusable single-pass `fvar` instance name lookup scratch.
+    inst_ids: Vec<u16>,
+    inst_best: Vec<Option<BestName>>,
+    inst_sizes: Vec<u64>,
 }
+
+impl Default for Builder {
+    fn default() -> Builder {
+        Builder {
+            cov: CoverageBuilder::default(),
+            head: vec![0u8; HEAD_SIZE],
+            window: Vec::new(),
+            name_buf: Vec::new(),
+            cmap_buf: Vec::new(),
+            fvar_buf: Vec::new(),
+            scratch: Vec::new(),
+            name_str: String::new(),
+            family_buf: Vec::new(),
+            inst_buf: Vec::new(),
+            scripts_buf: Vec::new(),
+            tags_buf: Vec::new(),
+            inst_ids: Vec::new(),
+            inst_best: Vec::new(),
+            inst_sizes: Vec::new(),
+        }
+    }
+}
+
+/// Initial `pread` size per font file: 4 KiB covers header, directory, fixed
+/// metric tables, and small metadata tables without wasting reads on large fonts.
+const HEAD_SIZE: usize = 4 << 10;
+/// Maximum number of coalesced read windows per face.
+const MAX_WINDOWS: usize = 8;
+/// Coalescing gap and chunk ceiling for metadata table prefetching.
+const COALESCE_GAP: u64 = 4 << 10;
+const COALESCE_MAX: u64 = 128 << 10;
 
 /// Why a file yields no records.
 #[derive(Debug)]
@@ -880,11 +1313,10 @@ struct Source {
     length: u64,
     /// The bytes still to be read, `None` once a read has asked for more.
     budget: Option<u64>,
-    /// Initial bytes read at offset 0 (sfnt header + typical table directory).
-    head: [u8; 512],
+    /// Length of valid initial bytes inside `Builder::head` (up to `HEAD_SIZE`).
     head_len: usize,
     /// Cached coalesced read windows inside `Builder::window`: `(file_start, buf_start, len)`.
-    windows: [(u64, usize, usize); 4],
+    windows: [(u64, usize, usize); MAX_WINDOWS],
     window_count: usize,
 }
 
@@ -899,9 +1331,30 @@ impl Source {
         budget.map(drop).ok_or_else(spent)
     }
 
+    /// Whether `[offset, offset + len)` is already cached in `head` or a
+    /// prefetched window. O(window_count).
+    #[inline]
+    fn is_cached(&self, offset: u64, len: u64) -> bool {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end <= self.head_len as u64 {
+            return true;
+        }
+        self.windows[..self.window_count]
+            .iter()
+            .any(|&(w_start, _, w_len)| offset >= w_start && end <= w_start + w_len as u64)
+    }
+
     /// Reads `length` bytes at `offset` into `out`, using cached head/window
     /// bytes when covered, else a single `pread`. O(length).
-    fn read_into(&mut self, offset: u64, out: &mut [u8], window: &[u8]) -> io::Result<bool> {
+    fn read_into(
+        &mut self,
+        offset: u64,
+        out: &mut [u8],
+        head: &[u8],
+        window: &[u8],
+    ) -> io::Result<bool> {
         let length = out.len();
         let Some(end) = offset.checked_add(length as u64) else {
             return Ok(false);
@@ -911,7 +1364,7 @@ impl Source {
         }
         self.spend(length as u64)?;
         if end <= self.head_len as u64 {
-            out.copy_from_slice(&self.head[offset as usize..end as usize]);
+            out.copy_from_slice(&head[offset as usize..end as usize]);
             return Ok(true);
         }
         for &(w_start, b_start, w_len) in &self.windows[..self.window_count] {
@@ -925,12 +1378,13 @@ impl Source {
         Ok(true)
     }
 
-    /// Returns a slice of `length` bytes at `offset` (from `window` or freshly
-    /// read into `scratch`). O(length).
+    /// Returns a slice of `length` bytes at `offset` (from `head`, `window`, or
+    /// freshly read into `scratch`). O(length).
     fn read_slice<'b>(
         &mut self,
         offset: u64,
         length: usize,
+        head: &'b [u8],
         window: &'b [u8],
         scratch: &'b mut Vec<u8>,
     ) -> io::Result<Option<&'b [u8]>> {
@@ -941,6 +1395,9 @@ impl Source {
             return Ok(None);
         }
         self.spend(length as u64)?;
+        if end <= self.head_len as u64 {
+            return Ok(Some(&head[offset as usize..end as usize]));
+        }
         for &(w_start, b_start, w_len) in &self.windows[..self.window_count] {
             if offset >= w_start && end <= w_start + w_len as u64 {
                 let rel = (offset - w_start) as usize;
@@ -948,11 +1405,7 @@ impl Source {
             }
         }
         scratch.resize(length, 0);
-        if end <= self.head_len as u64 {
-            scratch.copy_from_slice(&self.head[offset as usize..end as usize]);
-        } else {
-            read_at_exact(&self.file, offset, scratch)?;
-        }
+        read_at_exact(&self.file, offset, scratch)?;
         Ok(Some(scratch.as_slice()))
     }
 
@@ -979,22 +1432,33 @@ impl Source {
         &mut self,
         offset: u64,
         length: usize,
+        head: &[u8],
         window: &[u8],
     ) -> io::Result<Option<Vec<u8>>> {
         if !self.check_bounds(offset, length as u64)? {
             return Ok(None);
         }
         let mut out = vec![0u8; length];
-        match self.read_into(offset, &mut out, window)? {
+        match self.read_into(offset, &mut out, head, window)? {
             true => Ok(Some(out)),
             false => Ok(None),
         }
     }
 
-    /// Prefetches up to 4 coalesced byte windows covering `spans` (ignoring
-    /// spans already in `head` or past 64 KiB) into `window_buf` so table
-    /// reads hit memory with minimal syscalls. O(s^2 + bytes read) (s <= 11).
+    /// Prefetches up to [`MAX_WINDOWS`] coalesced byte windows covering `spans`
+    /// (ignoring spans already in `head` or past [`COALESCE_MAX`]) into
+    /// `window_buf` so table reads hit memory with minimal syscalls.
+    /// O(s^2 + bytes read) (s <= 11).
     fn prefetch(&mut self, spans: &mut [(u64, u32)], count: usize, window_buf: &mut Vec<u8>) {
+        // Keep existing windows when every requested span is already covered
+        // (common for TTC faces sharing `cmap`/`name`).
+        if self.window_count > 0
+            && spans[..count].iter().all(|&(start, len)| {
+                len == 0 || u64::from(len) > COALESCE_MAX || self.is_cached(start, u64::from(len))
+            })
+        {
+            return;
+        }
         self.window_count = 0;
         window_buf.clear();
         let spans = &mut spans[..count];
@@ -1006,17 +1470,21 @@ impl Source {
                 j -= 1;
             }
         }
-        // Merge nearby spans (gap <= 4096, chunk <= 65536).
-        let mut merged = [(0u64, 0u64); 4];
+        // Merge nearby spans (gap <= COALESCE_GAP, chunk <= COALESCE_MAX).
+        let mut merged = [(0u64, 0u64); MAX_WINDOWS];
         let mut mcount = 0usize;
         for &(start, len) in spans.iter() {
             let end = start + u64::from(len);
-            if len == 0 || end <= self.head_len as u64 || end > self.length || len > 65536 {
+            if len == 0
+                || end <= self.head_len as u64
+                || end > self.length
+                || u64::from(len) > COALESCE_MAX
+            {
                 continue;
             }
             if mcount > 0 {
                 let last = &mut merged[mcount - 1];
-                if start <= last.1 + 4096 && end.max(last.1) - last.0 <= 65536 {
+                if start <= last.1 + COALESCE_GAP && end.max(last.1) - last.0 <= COALESCE_MAX {
                     last.1 = last.1.max(end);
                     continue;
                 }
@@ -1026,7 +1494,6 @@ impl Source {
                 mcount += 1;
             }
         }
-        // Only coalesce chunks that actually cover 2+ spans or save syscalls cleanly.
         let total: usize = merged[..mcount]
             .iter()
             .map(|&(s, e)| (e - s) as usize)
@@ -1163,6 +1630,13 @@ struct TtcCache {
 /// O(f × (t + r) + B + s + n) for f faces of t tables and r name records,
 /// B bytes read, bounded by the read budget, or decoded, once for all faces,
 /// and the `cmap` walks' s segments and n code points, bounded by B.
+#[cfg(any(
+    test,
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
 pub(crate) fn read_file(
     path: &Path,
     size: u64,
@@ -1174,24 +1648,44 @@ pub(crate) fn read_file(
     if size > MAX_FILE {
         return Err(FileError::TooLarge);
     }
-    let (file, _) = store::open_regular(path)?;
-    let mut head = [0u8; 512];
-    let head_len = size.min(head.len() as u64) as usize;
+    let (file, _) = super::store::open_regular(path)?;
+    read_opened(file, size, mtime, records, path_at, builder)
+}
+
+/// Records the faces of an already-opened regular `file` whose `size` and `mtime`
+/// came from its own `fstat`, avoiding a second `openat` and `fstat`.
+/// O(f × (t + r) + B + s + n) for f faces of t tables and r name records,
+/// B bytes read (bounded by the read budget), and the `cmap` walks' s segments
+/// and n code points.
+pub(crate) fn read_opened(
+    file: File,
+    size: u64,
+    mtime: i64,
+    records: &mut Records,
+    path_at: Span,
+    builder: &mut Builder,
+) -> Result<FileFaces, FileError> {
+    if size > MAX_FILE {
+        return Err(FileError::TooLarge);
+    }
+    let head_len = size.min(HEAD_SIZE as u64) as usize;
     if head_len < 12 {
         return Err(FileError::NotFont);
     }
-    read_at_exact(&file, 0, &mut head[..head_len])?;
+    if builder.head.len() < head_len {
+        builder.head.resize(HEAD_SIZE, 0);
+    }
+    read_at_exact(&file, 0, &mut builder.head[..head_len])?;
     let mut source = Source {
         file,
         length: size,
         budget: Some(4 * size + (16 << 20)),
-        head,
         head_len,
-        windows: [(0, 0, 0); 4],
+        windows: [(0, 0, 0); MAX_WINDOWS],
         window_count: 0,
     };
     source.spend(12)?;
-    let format = container::format(&source.head[..12]).map_err(|_| FileError::NotFont)?;
+    let format = container::format(&builder.head[..12]).map_err(|_| FileError::NotFont)?;
     let mut out = FileFaces::default();
     let file_info = (path_at, size, mtime);
     let mut ttc = TtcCache::default();
@@ -1221,14 +1715,14 @@ pub(crate) fn read_file(
     };
     match format {
         Format::Sfnt => {
-            let list = directory(&mut source, 0, builder, true);
+            let list = directory(&mut source, 0, builder);
             record(&mut source, 0, list, &mut out, builder, None)?;
         }
         Format::Collection => {
-            let declared = u32_at(&source.head[..12], 8).unwrap_or(0);
+            let declared = u32_at(&builder.head[..12], 8).unwrap_or(0);
             let count = declared.min(MAX_FACES);
             out.failed += (declared - count) as usize;
-            let Some(offsets) = source.read_vec(12, 4 * count as usize, &[])? else {
+            let Some(offsets) = source.read_vec(12, 4 * count as usize, &builder.head, &[])? else {
                 return Ok(FileFaces {
                     faces: Vec::new(),
                     failed: 1,
@@ -1236,7 +1730,7 @@ pub(crate) fn read_file(
             };
             for index in 0..count {
                 let offset = u32_at(&offsets, 4 * index as usize).expect("read with the count");
-                let list = directory(&mut source, u64::from(offset), builder, false);
+                let list = directory(&mut source, u64::from(offset), builder);
                 record(&mut source, index, list, &mut out, builder, Some(&mut ttc))?;
             }
         }
@@ -1244,7 +1738,7 @@ pub(crate) fn read_file(
         Format::Cff => return Err(FileError::NotFont),
         Format::Woff | Format::Woff2 => {
             let data = source
-                .read_vec(0, size as usize, &[])?
+                .read_vec(0, size as usize, &builder.head, &[])?
                 .ok_or(FileError::NotFont)?;
             let declared = container::faces(&data).unwrap_or(0);
             let count = declared.min(MAX_FACES);
@@ -1332,6 +1826,7 @@ impl Tables<'_> {
     /// Reads up to `buf.len()` bytes starting at `start` of table `(slot, tag)`,
     /// returning the exact slice read, or `None` if absent or past its end.
     /// O(length).
+    #[allow(clippy::too_many_arguments)]
     fn read_fixed<'a>(
         &mut self,
         slot: usize,
@@ -1339,6 +1834,7 @@ impl Tables<'_> {
         start: u64,
         len: usize,
         buf: &'a mut [u8],
+        head: &[u8],
         window: &[u8],
     ) -> io::Result<Option<&'a [u8]>> {
         match &self.list {
@@ -1351,7 +1847,7 @@ impl Tables<'_> {
                 }
                 match self
                     .source
-                    .read_into(offset + start, &mut buf[..len], window)?
+                    .read_into(offset + start, &mut buf[..len], head, window)?
                 {
                     true => Ok(Some(&buf[..len])),
                     false => Ok(None),
@@ -1380,6 +1876,7 @@ impl Tables<'_> {
         &mut self,
         slot: usize,
         tag: &[u8; 4],
+        head: &[u8],
         window: &[u8],
         dst: &mut Vec<u8>,
     ) -> io::Result<bool> {
@@ -1393,7 +1890,7 @@ impl Tables<'_> {
                     return Ok(false);
                 }
                 dst.resize(length as usize, 0);
-                self.source.read_into(offset, dst, window)
+                self.source.read_into(offset, dst, head, window)
             }
             List::Decoded(tables) => {
                 debug_assert!(READ.contains(&Tag::new(tag)), "a table decoded");
@@ -1413,11 +1910,12 @@ impl Tables<'_> {
     }
 
     /// Reads the entire table `(slot, tag)` into `scratch` or returns a slice
-    /// directly from `window`/decoded bytes. O(length).
+    /// directly from `head`, `window`, or decoded bytes. O(length).
     fn table_slice<'b>(
         &'b mut self,
         slot: usize,
         tag: &[u8; 4],
+        head: &'b [u8],
         window: &'b [u8],
         scratch: &'b mut Vec<u8>,
     ) -> io::Result<Option<&'b [u8]>> {
@@ -1427,7 +1925,7 @@ impl Tables<'_> {
                     return Ok(None);
                 };
                 self.source
-                    .read_slice(offset, length as usize, window, scratch)
+                    .read_slice(offset, length as usize, head, window, scratch)
             }
             List::Decoded(tables) => {
                 debug_assert!(READ.contains(&Tag::new(tag)), "a table decoded");
@@ -1453,6 +1951,7 @@ impl Tables<'_> {
         tag: &[u8; 4],
         start: u64,
         length: usize,
+        head: &[u8],
         window: &[u8],
     ) -> io::Result<Option<Vec<u8>>> {
         match &self.list {
@@ -1463,7 +1962,7 @@ impl Tables<'_> {
                 if start + length as u64 > u64::from(table_len) {
                     return Ok(None);
                 }
-                self.source.read_vec(offset + start, length, window)
+                self.source.read_vec(offset + start, length, head, window)
             }
             List::Decoded(tables) => {
                 debug_assert!(READ.contains(&Tag::new(tag)), "a table decoded");
@@ -1483,17 +1982,16 @@ impl Tables<'_> {
 }
 
 /// The known tables of the face whose directory is at `offset` of `source`;
-/// `None` when it is not an sfnt's or does not fit the file. When `prefetch`
-/// is true (single-face sfnt), coalesces nearby metadata table reads into
-/// `builder.window`. O(t) for t tables.
+/// `None` when it is not an sfnt's or does not fit the file. Coalesces nearby
+/// metadata table reads into `builder.window` for both single sfnts and TTCs.
+/// O(t) for t tables.
 fn directory(
     source: &mut Source,
     offset: u64,
     builder: &mut Builder,
-    prefetch: bool,
 ) -> Result<Option<List<'static>>, FileError> {
     let mut header = [0u8; 12];
-    if !source.read_into(offset, &mut header, &[])? {
+    if !source.read_into(offset, &mut header, &builder.head, &[])? {
         return Ok(None);
     }
     if !known_version(u32_at(&header, 0).expect("12 bytes")) {
@@ -1506,7 +2004,7 @@ fn directory(
     let cap = count.min(MAX_TABLES.into());
     if dir_end.is_some_and(|end| end <= source.head_len as u64) {
         source.spend(dir_bytes as u64)?;
-        let dir = &source.head[(offset + 12) as usize..(offset + 12) as usize + dir_bytes];
+        let dir = &builder.head[(offset + 12) as usize..(offset + 12) as usize + dir_bytes];
         for entry in dir.chunks_exact(16).take(cap) {
             let tag: [u8; 4] = entry[..4].try_into().expect("16 bytes");
             if let Some(slot) = known_slot(tag)
@@ -1520,7 +2018,13 @@ fn directory(
             }
         }
     } else {
-        let Some(dir) = source.read_slice(offset + 12, dir_bytes, &[], &mut builder.scratch)?
+        let Some(dir) = source.read_slice(
+            offset + 12,
+            dir_bytes,
+            &builder.head,
+            &[],
+            &mut builder.scratch,
+        )?
         else {
             return Ok(None);
         };
@@ -1537,32 +2041,28 @@ fn directory(
             }
         }
     }
-    if prefetch {
-        let mut spans = [(0u64, 0u32); 11];
-        let mut sc = 0usize;
-        let wanted = [
-            (T_HHEA, 36u32),
-            (T_HEAD, 54),
-            (T_MAXP, 6),
-            (T_OS2, 96),
-            (T_POST, 16),
-            (T_COLR, 2),
-            (T_GSUB, 128),
-            (T_GPOS, 128),
-            (T_NAME, u32::MAX),
-            (T_CMAP, u32::MAX),
-            (T_FVAR, u32::MAX),
-        ];
-        for (slot, cap) in wanted {
-            if let Some((at, len)) = known.get(slot) {
-                spans[sc] = (at, len.min(cap));
-                sc += 1;
-            }
+    let mut spans = [(0u64, 0u32); 11];
+    let mut sc = 0usize;
+    let wanted = [
+        (T_HHEA, 36u32),
+        (T_HEAD, 54),
+        (T_MAXP, 6),
+        (T_OS2, 96),
+        (T_POST, 16),
+        (T_COLR, 2),
+        (T_GSUB, 128),
+        (T_GPOS, 128),
+        (T_NAME, u32::MAX),
+        (T_CMAP, u32::MAX),
+        (T_FVAR, u32::MAX),
+    ];
+    for (slot, cap) in wanted {
+        if let Some((at, len)) = known.get(slot) {
+            spans[sc] = (at, len.min(cap));
+            sc += 1;
         }
-        source.prefetch(&mut spans, sc, &mut builder.window);
-    } else {
-        source.window_count = 0;
     }
+    source.prefetch(&mut spans, sc, &mut builder.window);
     Ok(Some(List::File(known)))
 }
 
@@ -1702,56 +2202,60 @@ impl FixedNames {
     }
 }
 
-/// Looks up one arbitrary `fvar` instance name ID in `table`, accounting for
-/// its readable records' bytes in `source`. O(r) for r name records.
-fn lookup_instance_name(
+/// Looks up all requested `fvar` instance name IDs in `table` in a single
+/// pass over its records, accounting for each instance's readable records'
+/// bytes in `source` in exact order. O(r + i * r_unique) worst case, and
+/// O(r + i) for typical fonts where `ids` is small.
+fn lookup_instance_names(
     table: &[u8],
-    id: u16,
-    source: &mut Source,
-    out: &mut String,
-) -> io::Result<bool> {
-    if table.len() < 6 {
-        return Ok(false);
+    ids: &[u16],
+    best: &mut Vec<Option<BestName>>,
+    sizes: &mut Vec<u64>,
+) -> bool {
+    best.clear();
+    sizes.clear();
+    best.resize(ids.len(), None);
+    sizes.resize(ids.len(), 0);
+    if table.len() < 6 || ids.is_empty() {
+        return false;
     }
     let count = usize::from(u16_at(table, 2).expect("6 bytes"));
     let storage = usize::from(u16_at(table, 4).expect("6 bytes"));
     let max_records = (table.len() - 6) / 12;
     let truncated = max_records < count;
     let scan = count.min(max_records);
-    let mut size = 0u64;
-    let mut best: Option<(u8, u16, u16, usize, usize)> = None;
+    let mut min_id = u16::MAX;
+    let mut max_id = 0u16;
+    for &id in ids {
+        min_id = min_id.min(id);
+        max_id = max_id.max(id);
+    }
     let mut at = 6usize;
     for _ in 0..scan {
         let rec_id = u16::from_be_bytes([table[at + 6], table[at + 7]]);
-        if rec_id == id {
+        if rec_id >= min_id && rec_id <= max_id && ids.contains(&rec_id) {
             let platform = u16::from_be_bytes([table[at], table[at + 1]]);
             let encoding = u16::from_be_bytes([table[at + 2], table[at + 3]]);
             if name_readable(platform, encoding) {
                 let language = u16::from_be_bytes([table[at + 4], table[at + 5]]);
                 let length = usize::from(u16::from_be_bytes([table[at + 8], table[at + 9]]));
                 let offset = usize::from(u16::from_be_bytes([table[at + 10], table[at + 11]]));
-                size += 12 + length as u64;
-                if let Some(rank) = name_rank(platform, encoding, language)
-                    && best.is_none_or(|b| rank < b.0)
-                {
-                    best = Some((rank, platform, language, storage + offset, length));
+                let rank = name_rank(platform, encoding, language);
+                for (slot, &wanted) in ids.iter().enumerate() {
+                    if wanted == rec_id {
+                        sizes[slot] += 12 + length as u64;
+                        if let Some(r) = rank
+                            && best[slot].is_none_or(|b| r < b.0)
+                        {
+                            best[slot] = Some((r, platform, language, storage + offset, length));
+                        }
+                    }
                 }
             }
         }
         at += 12;
     }
-    source.spend(size)?;
-    if truncated {
-        return Ok(false);
-    }
-    let Some((_, platform, language, start, length)) = best else {
-        return Ok(false);
-    };
-    let Some(bytes) = table.get(start..start + length) else {
-        return Ok(false);
-    };
-    decode_name_into(platform, language, bytes, out);
-    Ok(out.len() <= MAX_NAME_BYTES)
+    !truncated
 }
 
 /// The record of the face of `tables`, of a `file` (its path's place in
@@ -1778,6 +2282,7 @@ fn face(
         0,
         (hhea_len as usize).min(36),
         &mut fixed,
+        &builder.head,
         &builder.window,
     )?
     else {
@@ -1803,6 +2308,7 @@ fn face(
         0,
         (head_len as usize).min(54),
         &mut fixed,
+        &builder.head,
         &builder.window,
     )?
     else {
@@ -1820,6 +2326,7 @@ fn face(
         0,
         (maxp_len as usize).min(6),
         &mut fixed,
+        &builder.head,
         &builder.window,
     )?
     else {
@@ -1845,6 +2352,7 @@ fn face(
                 0,
                 (len as usize).min(96),
                 &mut fixed,
+                &builder.head,
                 &builder.window,
             )?
             .and_then(|t| Os2::parse(t).ok()),
@@ -1858,6 +2366,7 @@ fn face(
                 0,
                 (len as usize).min(16),
                 &mut fixed,
+                &builder.head,
                 &builder.window,
             )?
             .and_then(|t| Post::parse(t).ok())
@@ -1866,123 +2375,121 @@ fn face(
     };
 
     // Read `name` table once into `builder.name_buf`.
-    let name_parsed =
-        if tables.read_table_into(T_NAME, b"name", &builder.window, &mut builder.name_buf)? {
-            FixedNames::parse(&builder.name_buf)
-        } else {
-            None
-        };
+    let name_parsed = if tables.read_table_into(
+        T_NAME,
+        b"name",
+        &builder.head,
+        &builder.window,
+        &mut builder.name_buf,
+    )? {
+        FixedNames::parse(&builder.name_buf)
+    } else {
+        None
+    };
 
-    let fvar = if tables.read_table_into(T_FVAR, b"fvar", &builder.window, &mut builder.fvar_buf)? {
+    let fvar = if tables.read_table_into(
+        T_FVAR,
+        b"fvar",
+        &builder.head,
+        &builder.window,
+        &mut builder.fvar_buf,
+    )? {
         Fvar::parse(&builder.fvar_buf).unwrap_or_default()
     } else {
         Fvar::default()
     };
 
-    // Build coverage (reusing cached TTC coverage when the exact same cmap is shared).
+    // Prepare coverage check (reusing cached TTC coverage span when the exact same cmap is shared).
     let font_page = os2.map_or(0, |os2| os2.font_page);
     let has_fpgm = tables.has(T_FPGM, b"fpgm");
     let cmap_key = tables
         .slot_info(T_CMAP)
         .map(|(off, len)| (off, len, font_page, glyph_count));
-    let coverage = if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref())
+    let mut cached_cov: Option<Span> = None;
+    let mut cmap_choice: Option<(cmap::Choice, bool)> = None;
+    if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref())
         && let Some(&(_, span, has_yi)) = cache.cmaps.iter().find(|(k, _, _)| *k == key)
     {
         tables.source.spend(u64::from(key.1))?;
-        if has_fpgm && has_yi && needs_bytecode(tables, &head, glyph_count, &builder.window)? {
+        if has_fpgm
+            && has_yi
+            && needs_bytecode(tables, &head, glyph_count, &builder.head, &builder.window)?
+        {
             return Ok(None);
         }
-        let start = records.data.len();
-        records.data.extend_from_within(span.range());
-        records.sync_data_len();
-        Span {
-            start: start as u32,
-            len: span.len,
-        }
-    } else if let Some(cmap_bytes) =
-        tables.table_slice(T_CMAP, b"cmap", &builder.window, &mut builder.cmap_buf)?
-    {
+        cached_cov = Some(span);
+    } else if let Some(cmap_bytes) = tables.table_slice(
+        T_CMAP,
+        b"cmap",
+        &builder.head,
+        &builder.window,
+        &mut builder.cmap_buf,
+    )? {
         let choice = cmap::choose(cmap_bytes, font_page).unwrap_or_default();
         let has_yi = cmap::glyph(cmap_bytes, &choice, '一'.into()).is_some();
-        if has_fpgm && has_yi && needs_bytecode(tables, &head, glyph_count, &builder.window)? {
+        if has_fpgm
+            && has_yi
+            && needs_bytecode(tables, &head, glyph_count, &builder.head, &builder.window)?
+        {
             return Ok(None);
         }
-        let cmap_slice: &[u8] = match &tables.list {
-            List::Decoded(d) => {
-                let table = &d[tables.find_decoded(b"cmap").expect("cmap")];
-                let length = table.length as usize;
-                let data = table.data.as_deref().unwrap_or_default();
-                data.get(..length).unwrap_or_default()
-            }
-            List::File(known) => {
-                let (off, len) = known.get(T_CMAP).expect("cmap");
-                let mut found = None;
-                for &(w_start, b_start, w_len) in
-                    &tables.source.windows[..tables.source.window_count]
-                {
-                    if off >= w_start && off + u64::from(len) <= w_start + w_len as u64 {
-                        let rel = (off - w_start) as usize;
-                        found = Some(&builder.window[b_start + rel..b_start + rel + len as usize]);
-                        break;
-                    }
-                }
-                found.unwrap_or(builder.cmap_buf.as_slice())
-            }
-        };
-        cmap::coverage(cmap_slice, &choice, glyph_count, |first, last| {
-            builder.cov.add(first, last)
-        });
-        let span = builder.cov.finish(&mut records.data);
-        records.sync_data_len();
-        if let (Some(key), Some(cache)) = (cmap_key, ttc.as_deref_mut()) {
-            cache.cmaps.push((key, span, has_yi));
-        }
-        span
-    } else {
-        Span::default()
-    };
+        cmap_choice = Some((choice, has_yi));
+    }
 
-    // Extract GSUB & GPOS script tags (reusing cached TTC scripts when shared).
+    // Prepare GSUB & GPOS script tags (reusing cached TTC scripts when shared).
     let scripts_key = match &tables.list {
         List::File(known) => Some((known.get(T_GSUB), known.get(T_GPOS))),
         List::Decoded(_) => None,
     };
-    let scripts = if let (Some(key), Some(cache)) = (scripts_key, ttc.as_deref())
+    let mut cached_scripts: Option<Span> = None;
+    let mut scripts_spent = 0u64;
+    builder.scripts_buf.clear();
+    if let (Some(key), Some(cache)) = (scripts_key, ttc.as_deref())
         && let Some(&(_, span, spent)) = cache.scripts.iter().find(|(k, _, _)| *k == key)
     {
         tables.source.spend(spent)?;
-        let start = records.data.len();
-        records.data.extend_from_within(span.range());
-        records.sync_data_len();
-        Span {
-            start: start as u32,
-            len: span.len,
-        }
+        cached_scripts = Some(span);
     } else {
         let budget_before = tables.source.budget;
-        let mut tags = Vec::new();
-        script_tags(tables, T_GSUB, b"GSUB", &builder.window, &mut tags)?;
-        script_tags(tables, T_GPOS, b"GPOS", &builder.window, &mut tags)?;
-        let spent = budget_before
+        builder.tags_buf.clear();
+        script_tags(
+            tables,
+            T_GSUB,
+            b"GSUB",
+            &builder.head,
+            &builder.window,
+            &mut builder.tags_buf,
+        )?;
+        script_tags(
+            tables,
+            T_GPOS,
+            b"GPOS",
+            &builder.head,
+            &builder.window,
+            &mut builder.tags_buf,
+        )?;
+        scripts_spent = budget_before
             .zip(tables.source.budget)
             .map_or(0, |(before, after)| before.saturating_sub(after));
-        tags.sort_unstable();
-        tags.dedup();
-        tags.truncate(MAX_SCRIPTS);
-        builder.list_buf.clear();
-        builder.list_buf.reserve(tags.len() * 4);
-        for tag in &tags {
-            builder.list_buf.extend_from_slice(&tag.0);
+        builder.tags_buf.sort_unstable();
+        builder.tags_buf.dedup();
+        builder.tags_buf.truncate(MAX_SCRIPTS);
+        builder.scripts_buf.reserve(builder.tags_buf.len() * 4);
+        for tag in &builder.tags_buf {
+            builder.scripts_buf.extend_from_slice(&tag.0);
         }
-        let span = records.push_bytes(&builder.list_buf);
-        if let (Some(key), Some(cache)) = (scripts_key, ttc) {
-            cache.scripts.push((key, span, spent));
-        }
-        span
-    };
+    }
 
     let mut color = ColorFormats::default();
-    if let Some(version) = tables.read_fixed(T_COLR, b"COLR", 0, 2, &mut fixed, &builder.window)? {
+    if let Some(version) = tables.read_fixed(
+        T_COLR,
+        b"COLR",
+        0,
+        2,
+        &mut fixed,
+        &builder.head,
+        &builder.window,
+    )? {
         color.0 |= match u16_at(version, 0).expect("2 bytes") {
             0 => ColorFormats::COLR_V0,
             _ => ColorFormats::COLR_V1,
@@ -2047,7 +2554,6 @@ fn face(
                             records.str(family_spans[i]) == Some(builder.name_str.as_str())
                         });
                         let at = if dup {
-                            // Still counts toward `per_id_count`.
                             (0..family_count)
                                 .find(|&i| {
                                     records.str(family_spans[i]) == Some(builder.name_str.as_str())
@@ -2068,7 +2574,6 @@ fn face(
                         };
                         per_id[per_id_count] = at;
                     } else if over {
-                        // Strings past MAX_NAME_BYTES still count toward the per-ID limit.
                         over_seen.push(builder.name_str.clone());
                     }
                     per_id_count += 1;
@@ -2078,8 +2583,6 @@ fn face(
                 }
             }
             if parsed.truncated && per_id_count < MAX_NAMES {
-                // Roll back entries added by this ID alone when the table is
-                // truncated before MAX_NAMES distinct entries are seen.
                 family_count = saved_count;
             }
         }
@@ -2091,38 +2594,63 @@ fn face(
         .find(|name| !name.is_empty());
     let style = Style::new(os2.as_ref(), head.mac_style, italic_angle, subfamily, &fvar);
 
-    builder.list_buf.clear();
+    builder.family_buf.clear();
     for &at in &family_spans[..family_count] {
-        builder.list_buf.extend_from_slice(&at.start.to_le_bytes());
-        builder.list_buf.extend_from_slice(&at.len.to_le_bytes());
+        builder
+            .family_buf
+            .extend_from_slice(&at.start.to_le_bytes());
+        builder.family_buf.extend_from_slice(&at.len.to_le_bytes());
     }
-    let family_names = records.push_bytes(&builder.list_buf);
 
-    builder.list_buf.clear();
+    builder.inst_buf.clear();
     if !fvar.axes.is_empty() {
-        for instance in fvar.instances(&builder.fvar_buf).take(MAX_INSTANCES) {
+        builder.inst_ids.clear();
+        if name_parsed.is_some() {
+            for instance in fvar.instances(&builder.fvar_buf).take(MAX_INSTANCES) {
+                builder.inst_ids.push(instance.name);
+            }
+        }
+        let not_truncated = name_parsed.is_some()
+            && lookup_instance_names(
+                &builder.name_buf,
+                &builder.inst_ids,
+                &mut builder.inst_best,
+                &mut builder.inst_sizes,
+            );
+        for (idx, instance) in fvar
+            .instances(&builder.fvar_buf)
+            .take(MAX_INSTANCES)
+            .enumerate()
+        {
             let at = |tag: &[u8; 4]| {
                 fvar.axes
                     .iter()
                     .position(|axis| axis.tag == Tag::new(tag))
                     .and_then(|axis| instance.coordinates.get(axis).copied())
             };
-            let name_at = if name_parsed.is_some()
-                && lookup_instance_name(
-                    &builder.name_buf,
-                    instance.name,
-                    tables.source,
-                    &mut builder.name_str,
-                )? {
-                records.push_str(&builder.name_str)
+            let name_at = if name_parsed.is_some() {
+                tables.source.spend(builder.inst_sizes[idx])?;
+                if not_truncated
+                    && let Some((_, platform, language, start, length)) = builder.inst_best[idx]
+                    && let Some(bytes) = builder.name_buf.get(start..start + length)
+                {
+                    decode_name_into(platform, language, bytes, &mut builder.name_str);
+                    if builder.name_str.len() <= MAX_NAME_BYTES {
+                        records.push_str(&builder.name_str)
+                    } else {
+                        Str::NONE
+                    }
+                } else {
+                    Str::NONE
+                }
             } else {
                 Str::NONE
             };
             builder
-                .list_buf
+                .inst_buf
                 .extend_from_slice(&name_at.start.to_le_bytes());
             builder
-                .list_buf
+                .inst_buf
                 .extend_from_slice(&name_at.len.to_le_bytes());
             for value in [
                 at(b"wght").unwrap_or(style.weight.min),
@@ -2130,11 +2658,83 @@ fn face(
                 at(b"ital").unwrap_or(style.italic.map_or(0.0, |i| i.min)),
                 at(b"slnt").map_or(style.oblique.map_or(0.0, |o| o.min), |s| -s),
             ] {
-                builder.list_buf.extend_from_slice(&value.to_le_bytes());
+                builder.inst_buf.extend_from_slice(&value.to_le_bytes());
             }
         }
     }
-    let instances = records.push_bytes(&builder.list_buf);
+
+    // Write the four per-face byte runs contiguously into `records.data` in
+    // canonical order: `[family_names, instances, scripts, coverage]`.
+    let family_names_span = records.push_bytes(&builder.family_buf);
+    let data_start = family_names_span.start;
+    let inst_span = records.push_bytes(&builder.inst_buf);
+    let scripts_span = if let Some(span) = cached_scripts {
+        let start = records.data.len();
+        records.data.extend_from_within(span.range());
+        records.sync_data_len();
+        Span {
+            start: start as u32,
+            len: span.len,
+        }
+    } else {
+        let span = records.push_bytes(&builder.scripts_buf);
+        if let (Some(key), Some(cache)) = (scripts_key, ttc.as_deref_mut()) {
+            cache.scripts.push((key, span, scripts_spent));
+        }
+        span
+    };
+    let coverage_span = if let Some(span) = cached_cov {
+        let start = records.data.len();
+        records.data.extend_from_within(span.range());
+        records.sync_data_len();
+        Span {
+            start: start as u32,
+            len: span.len,
+        }
+    } else if let Some((choice, has_yi)) = cmap_choice {
+        let cmap_slice: &[u8] = match &tables.list {
+            List::Decoded(d) => {
+                let table = &d[tables.find_decoded(b"cmap").expect("cmap")];
+                let length = table.length as usize;
+                let data = table.data.as_deref().unwrap_or_default();
+                data.get(..length).unwrap_or_default()
+            }
+            List::File(known) => {
+                let (off, len) = known.get(T_CMAP).expect("cmap");
+                let end = off + u64::from(len);
+                if end <= tables.source.head_len as u64 {
+                    &builder.head[off as usize..end as usize]
+                } else {
+                    let mut found = None;
+                    for &(w_start, b_start, w_len) in
+                        &tables.source.windows[..tables.source.window_count]
+                    {
+                        if off >= w_start && end <= w_start + w_len as u64 {
+                            let rel = (off - w_start) as usize;
+                            found =
+                                Some(&builder.window[b_start + rel..b_start + rel + len as usize]);
+                            break;
+                        }
+                    }
+                    found.unwrap_or(builder.cmap_buf.as_slice())
+                }
+            }
+        };
+        cmap::write_coverage(cmap_slice, &choice, glyph_count, |first, last| {
+            builder.cov.add(first, last)
+        });
+        let span = builder.cov.finish(&mut records.data);
+        records.sync_data_len();
+        if let (Some(key), Some(cache)) = (cmap_key, ttc) {
+            cache.cmaps.push((key, span, has_yi));
+        }
+        span
+    } else {
+        Span {
+            start: records.data.len() as u32,
+            len: 0,
+        }
+    };
 
     let (path, size, mtime) = file;
     Ok(Some(FaceRecord {
@@ -2155,14 +2755,15 @@ fn face(
             || tables.has(T_CFF, b"CFF ")
             || tables.has(T_CFF2, b"CFF2"),
         records: Arc::default(),
-        parts: Parts {
+        parts: Parts::from_spans(
             path,
-            names: names_at,
-            family_names,
-            instances,
-            scripts,
-            coverage,
-        },
+            names_at,
+            family_names_span.len,
+            inst_span.len,
+            scripts_span.len,
+            coverage_span,
+            data_start,
+        ),
     }))
 }
 
@@ -2177,6 +2778,7 @@ fn needs_bytecode(
     tables: &mut Tables,
     head: &Head,
     glyph_count: u16,
+    head_buf: &[u8],
     window: &[u8],
 ) -> io::Result<bool> {
     if matches!(tables.list, List::Decoded(_)) {
@@ -2184,7 +2786,7 @@ fn needs_bytecode(
     }
     let entry = if head.long_loca { 4 } else { 2 };
     let length = entry * (usize::from(glyph_count) + 1);
-    let Some(loca) = tables.part_vec(T_LOCA, b"loca", 0, length, window)? else {
+    let Some(loca) = tables.part_vec(T_LOCA, b"loca", 0, length, head_buf, window)? else {
         return Ok(false);
     };
     let loca = Loca::checked(&loca, head.long_loca, glyph_count);
@@ -2194,7 +2796,14 @@ fn needs_bytecode(
             return Ok(None);
         };
         let length = range.len().min(glyf::ASKED_BYTES);
-        tables.part_vec(T_GLYF, b"glyf", range.start as u64, length, window)
+        tables.part_vec(
+            T_GLYF,
+            b"glyf",
+            range.start as u64,
+            length,
+            head_buf,
+            window,
+        )
     })
 }
 
@@ -2205,6 +2814,7 @@ fn script_tags(
     tables: &mut Tables,
     slot: usize,
     tag: &[u8; 4],
+    head_buf: &[u8],
     window: &[u8],
     out: &mut Vec<Tag>,
 ) -> io::Result<()> {
@@ -2216,7 +2826,7 @@ fn script_tags(
     }
     let mut head = [0u8; 128];
     let probe = (table_len as usize).min(head.len());
-    let Some(buf) = tables.read_fixed(slot, tag, 0, probe, &mut head, window)? else {
+    let Some(buf) = tables.read_fixed(slot, tag, 0, probe, &mut head, head_buf, window)? else {
         return Ok(());
     };
     let list = usize::from(u16_at(buf, 4).expect("6 bytes"));
@@ -2234,7 +2844,9 @@ fn script_tags(
             );
             return Ok(());
         }
-        if let Some(records) = tables.part_vec(slot, tag, (list + 2) as u64, 6 * count, window)? {
+        if let Some(records) =
+            tables.part_vec(slot, tag, (list + 2) as u64, 6 * count, head_buf, window)?
+        {
             out.extend(
                 records
                     .chunks_exact(6)
@@ -2244,12 +2856,15 @@ fn script_tags(
         return Ok(());
     }
     let mut cnt_buf = [0u8; 2];
-    let Some(count_bytes) = tables.read_fixed(slot, tag, list as u64, 2, &mut cnt_buf, window)?
+    let Some(count_bytes) =
+        tables.read_fixed(slot, tag, list as u64, 2, &mut cnt_buf, head_buf, window)?
     else {
         return Ok(());
     };
     let count = usize::from(u16_at(count_bytes, 0).expect("2 bytes"));
-    if let Some(records) = tables.part_vec(slot, tag, (list + 2) as u64, 6 * count, window)? {
+    if let Some(records) =
+        tables.part_vec(slot, tag, (list + 2) as u64, 6 * count, head_buf, window)?
+    {
         out.extend(
             records
                 .chunks_exact(6)
@@ -2422,5 +3037,143 @@ impl Style {
             }
         }
         style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn face_record_size_is_slimmed_to_128_bytes() {
+        assert_eq!(std::mem::size_of::<FaceRecord>(), 128);
+    }
+
+    #[test]
+    fn compressed_coverage_round_trips_sparse_dense_full_and_empty() {
+        // Empty.
+        let mut cov = CoverageBuilder::default();
+        let mut data = Vec::new();
+        let span = cov.finish(&mut data);
+        assert_eq!(span.len, 0);
+        assert!(Coverage::valid(&data));
+        let empty = Coverage { block: &data };
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(!empty.contains('A'));
+
+        // Mix: sparse single-cp pages, full page (0x0100..=0x01ff), dense partial page
+        // (0x0200..=0x02fe — all 8 u32 sub-blocks non-zero, not full), high-plane sparse page.
+        let mut data = Vec::new();
+        cov.add(0x0041, 0x005a); // sparse page 0
+        cov.add(0x0100, 0x01ff); // full page 1
+        cov.add(0x0200, 0x02fe); // dense partial page 2
+        cov.add(0x02ff, 0x02ff); // now full page 2!
+        cov.add(0x0300, 0x03fd); // dense partial page 3 (missing 0x03fe, 0x03ff)
+        cov.add(0x1f600, 0x1f603); // sparse page in word 7
+        cov.add(0x10_fffd, 0x10_ffff); // highest Unicode page (word 67)
+        let span = cov.finish(&mut data);
+        let block = &data[span.range()];
+        assert!(Coverage::valid(block));
+        let c = Coverage { block };
+        assert_eq!(c.page_count(), 6);
+        assert_eq!(c.len(), 26 + 256 + 256 + 254 + 4 + 3);
+        assert!(c.contains('A'));
+        assert!(c.contains('Z'));
+        assert!(!c.contains('a'));
+        assert!(c.contains('\u{0100}'));
+        assert!(c.contains('\u{01ff}'));
+        assert!(c.contains('\u{02ff}'));
+        assert!(c.contains('\u{0300}'));
+        assert!(c.contains('\u{03fd}'));
+        assert!(!c.contains('\u{03fe}'));
+        assert!(c.contains('\u{1f602}'));
+        assert!(!c.contains('\u{1f604}'));
+        assert!(c.contains('\u{10ffff}'));
+        assert!(!c.contains('\u{10fffc}'));
+        assert_eq!(
+            c.pages().collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 0x1f6, 0x10ff]
+        );
+
+        // Every strict truncation is invalid.
+        for end in 1..block.len() {
+            assert!(!Coverage::valid(&block[..end]), "truncated at {end}");
+        }
+        // Trailing byte is invalid.
+        let mut extra = block.to_vec();
+        extra.push(0);
+        assert!(!Coverage::valid(&extra));
+        // Mutating page count is invalid.
+        let mut bad = block.to_vec();
+        bad[1] ^= 1;
+        assert!(!Coverage::valid(&bad));
+        // Mutating words count is invalid.
+        let mut bad = block.to_vec();
+        bad[0] = (WORDS + 1) as u8;
+        assert!(!Coverage::valid(&bad));
+        let mut bad = block.to_vec();
+        bad[0] = 0;
+        assert!(!Coverage::valid(&bad));
+        // Overlapping full & sparse bits is invalid.
+        let words = usize::from(block[0]);
+        let mut bad = block.to_vec();
+        bad[3 + 16 * words] |= bad[3 + 8 * words];
+        assert!(!Coverage::valid(&bad));
+        // Wrong dense_ranks / sparse_ranks / sparse_u32_ranks.
+        for off in [3 + 24 * words, 3 + 26 * words, 3 + 28 * words] {
+            let mut bad = block.to_vec();
+            bad[off] ^= 1;
+            assert!(!Coverage::valid(&bad), "rank off {off}");
+        }
+        // Sparse mask == 0 or 0xff is invalid.
+        let masks_base = 3 + 30 * words;
+        for invalid_mask in [0u8, 0xff] {
+            let mut bad = block.to_vec();
+            bad[masks_base] = invalid_mask;
+            assert!(!Coverage::valid(&bad), "mask {invalid_mask:#x}");
+        }
+    }
+
+    #[test]
+    fn compressed_coverage_rejects_zero_sparse_word_and_bad_dense_page() {
+        let mut cov = CoverageBuilder::default();
+        cov.add(0x0000, 0x0000); // sparse page 0 (1 sub-block)
+        cov.add(0x0100, 0x01fe); // dense partial page 1 (all 8 sub-blocks non-zero)
+        let mut data = Vec::new();
+        cov.finish(&mut data);
+        assert!(Coverage::valid(&data));
+        let words = usize::from(data[0]);
+        // Zero sparse word at masks_base + 1 (1 sparse page -> 1 mask byte).
+        let mut bad = data.clone();
+        bad[3 + 30 * words + 1..3 + 30 * words + 5].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!Coverage::valid(&bad));
+        // Zero one sub-block in dense page.
+        let dense_base = data.len() - 32;
+        let mut bad = data.clone();
+        bad[dense_base..dense_base + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!Coverage::valid(&bad));
+        // Make dense page all u32::MAX (should have been marked full).
+        let mut bad = data;
+        bad[dense_base..].fill(0xff);
+        assert!(!Coverage::valid(&bad));
+
+        // Validate 16 sparse pages in one word (rejecting 0x00 and 0xff masks).
+        let mut cov = CoverageBuilder::default();
+        for i in 0..16u32 {
+            cov.add(i * 256, i * 256);
+        }
+        let mut buf = Vec::new();
+        cov.finish(&mut buf);
+        assert!(Coverage::valid(&buf));
+        let w = usize::from(buf[0]);
+        let mb = 3 + 30 * w;
+        for pos in 0..16 {
+            for invalid in [0u8, 0xff] {
+                let mut bad = buf.clone();
+                bad[mb + pos] = invalid;
+                assert!(!Coverage::valid(&bad), "pos={pos} invalid={invalid:#x}");
+            }
+        }
     }
 }

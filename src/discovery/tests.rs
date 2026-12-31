@@ -1883,11 +1883,11 @@ fn rejects_cache_files_past_the_scan_s_limits() {
             list.extend(name.start.to_le_bytes());
             list.extend(name.len.to_le_bytes());
         }
-        parts.family_names = records.push_bytes(&list);
+        parts.replace_runs(records, Some(&list), None, None, None);
     });
     assert_eq!(many.family_names().len(), 17);
     assert!(rejected(&|i| i.faces[0] = many.clone()));
-    let long = edited(&|records, parts| parts.names[0] = records.push_str(&"x".repeat(300)));
+    let long = edited(&|records, parts| parts.set_name(0, records.push_str(&"x".repeat(300))));
     assert_eq!(long.family().map(str::len), Some(300));
     assert!(rejected(&|i| i.faces[0] = long.clone()));
 }
@@ -1906,7 +1906,7 @@ fn rejects_cache_names_that_split_characters() {
     let file = cache::encode(&index).unwrap();
     let decoded = cache::decode(&file).unwrap();
     assert_eq!(decoded.faces[0].family(), Some("Ärger"));
-    let start = decoded.faces[0].parts.names[0].start;
+    let start = decoded.faces[0].parts.name(0).start;
     let text = decoded.files[0].records.text.len() as u32;
     // The file with its face's subfamily at `start` for `len` bytes; the
     // face record ends the file.
@@ -2015,9 +2015,9 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
     let instance = |at: usize, value: f32| {
         let mut records = (*varied.records).clone();
         let mut parts = varied.parts;
-        let mut entry = records.bytes(parts.instances).to_vec();
+        let mut entry = records.bytes(parts.instances_span()).to_vec();
         entry[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        parts.instances = records.push_bytes(&entry);
+        parts.replace_runs(&mut records, None, Some(&entry), None, None);
         record::FaceRecord {
             records: Arc::new(records),
             parts,
@@ -2040,7 +2040,7 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
             list.extend(name.start.to_le_bytes());
             list.extend(name.len.to_le_bytes());
         }
-        parts.family_names = records.push_bytes(&list);
+        parts.replace_runs(&mut records, Some(&list), None, None, None);
         record::FaceRecord {
             records: Arc::new(records),
             parts,
@@ -2057,7 +2057,7 @@ fn rejects_cache_files_holding_what_a_scan_never_writes() {
         let mut records = (*alpha.records).clone();
         let mut parts = alpha.parts;
         let list: Vec<u8> = tags.iter().flat_map(|tag| **tag).collect();
-        parts.scripts = records.push_bytes(&list);
+        parts.replace_runs(&mut records, None, None, Some(&list), None);
         record::FaceRecord {
             records: Arc::new(records),
             parts,
@@ -6008,7 +6008,9 @@ fn rejects_crafted_look_basis_and_clean_edge_cases() {
     let dirs = reader.u32().unwrap();
     for _ in 0..dirs {
         let _ = reader.bytes().unwrap();
+        let _ = reader.u64().unwrap();
         let _ = (reader.i64().unwrap(), reader.i64().unwrap());
+        let _ = reader.u8().unwrap();
         let _ = reader.u32().unwrap();
         let entries = reader.u32().unwrap() as usize;
         let _ = reader.bytes().unwrap();

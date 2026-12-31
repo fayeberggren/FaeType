@@ -124,14 +124,17 @@ impl Entries {
     }
 }
 
-/// A walked directory: its modification and status-change times, its entries,
-/// sorted by name, and where its own files start in its index's files and how
-/// many it has, which come in name order.
+/// A walked directory: its size, modification and status-change times, whether
+/// the directory entry leading to it was a symlink, its entries sorted by name,
+/// and where its own files start in its index's files and how many it has,
+/// which come in name order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Directory {
     pub path: PathBuf,
+    pub size: u64,
     pub mtime: i64,
     pub ctime: i64,
+    pub is_link: bool,
     pub entries: Entries,
     pub first_file: u32,
     pub files: u32,
@@ -167,11 +170,28 @@ impl FileEntry {
 
     /// Whether `meta`, of its path, is of the file it indexes: a file of
     /// its size and times. O(1).
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     pub fn matches(&self, meta: &fs::Metadata) -> bool {
         meta.is_file()
             && meta.len() == self.size
             && mtime(meta) == self.mtime
             && ctime(meta) == self.ctime
+    }
+
+    /// Whether `stat`, of its path, is of the file it indexes: a file of
+    /// its size and times. O(1).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn matches_stat(&self, stat: &StatInfo) -> bool {
+        stat.is_file()
+            && stat.size == self.size
+            && stat.mtime == self.mtime
+            && stat.ctime == self.ctime
     }
 
     /// Where its faces lie in its index's faces.
@@ -325,8 +345,407 @@ fn nanoseconds(seconds: i64, nanos: i64) -> i64 {
     i64::try_from(sum).unwrap_or(if sum < 0 { i64::MIN } else { i64::MAX })
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux_io {
+    use std::ffi::{CString, OsStr, c_char, c_int, c_long, c_uint, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::{Entries, Kind, nanoseconds};
+
+    pub(super) const AT_FDCWD: c_int = -100;
+    pub(super) const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+    const AT_EMPTY_PATH: c_int = 0x1000;
+    pub(super) const STATX_TYPE: c_uint = 0x0001;
+    pub(super) const STATX_BASIC_STATS: c_uint = 0x07ff;
+
+    const O_RDONLY: c_int = 0;
+    const O_NONBLOCK: c_int = 0o4000;
+    const O_CLOEXEC: c_int = 0o2_000_000;
+
+    #[cfg(target_arch = "x86_64")]
+    const O_DIRECTORY: c_int = 0o200_000;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECTORY: c_int = 0o40_000;
+
+    #[cfg(target_arch = "x86_64")]
+    const O_NOFOLLOW: c_int = 0o400_000;
+    #[cfg(target_arch = "aarch64")]
+    const O_NOFOLLOW: c_int = 0o100_000;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_GETDENTS64: c_long = 217;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_GETDENTS64: c_long = 61;
+
+    pub(super) const ENOENT: i32 = 2;
+    pub(super) const EACCES: i32 = 13;
+    pub(super) const ELOOP: i32 = 40;
+    const EINTR: i32 = 4;
+
+    const S_IFMT: u16 = 0xf000;
+    const S_IFDIR: u16 = 0x4000;
+    const S_IFREG: u16 = 0x8000;
+    const S_IFLNK: u16 = 0xa000;
+
+    const DT_UNKNOWN: u8 = 0;
+    const DT_DIR: u8 = 4;
+    const DT_REG: u8 = 8;
+    const DT_LNK: u8 = 10;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct StatxTimestamp {
+        tv_sec: i64,
+        tv_nsec: u32,
+        __reserved: i32,
+    }
+
+    /// Fixed 256-byte Linux kernel `struct statx` ABI (identical on x86_64 and
+    /// aarch64).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Statx {
+        stx_mask: u32,
+        stx_blksize: u32,
+        stx_attributes: u64,
+        stx_nlink: u32,
+        stx_uid: u32,
+        stx_gid: u32,
+        stx_mode: u16,
+        __spare0: [u16; 1],
+        stx_ino: u64,
+        stx_size: u64,
+        stx_blocks: u64,
+        stx_attributes_mask: u64,
+        stx_atime: StatxTimestamp,
+        stx_btime: StatxTimestamp,
+        stx_ctime: StatxTimestamp,
+        stx_mtime: StatxTimestamp,
+        stx_rdev_major: u32,
+        stx_rdev_minor: u32,
+        stx_dev_major: u32,
+        stx_dev_minor: u32,
+        stx_mnt_id: u64,
+        stx_dio_mem_align: u32,
+        stx_dio_offset_align: u32,
+        __spare3: [u64; 12],
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<Statx>() == 256);
+        assert!(std::mem::offset_of!(Statx, stx_mode) == 28);
+        assert!(std::mem::offset_of!(Statx, stx_ino) == 32);
+        assert!(std::mem::offset_of!(Statx, stx_size) == 40);
+        assert!(std::mem::offset_of!(Statx, stx_ctime) == 96);
+        assert!(std::mem::offset_of!(Statx, stx_mtime) == 112);
+        assert!(std::mem::offset_of!(Statx, stx_dev_major) == 136);
+        assert!(std::mem::offset_of!(Statx, stx_dev_minor) == 140);
+    };
+
+    unsafe extern "C" {
+        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
+        fn statx(
+            dirfd: c_int,
+            pathname: *const c_char,
+            flags: c_int,
+            mask: c_uint,
+            statxbuf: *mut Statx,
+        ) -> c_int;
+        fn syscall(num: c_long, ...) -> c_long;
+    }
+
+    /// Compact platform-neutral metadata extracted from `statx`.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct StatInfo {
+        pub mode: u16,
+        pub dev: u64,
+        pub ino: u64,
+        pub size: u64,
+        pub mtime: i64,
+        pub ctime: i64,
+    }
+
+    impl StatInfo {
+        #[inline]
+        pub fn is_dir(&self) -> bool {
+            self.mode & S_IFMT == S_IFDIR
+        }
+
+        #[inline]
+        pub fn is_file(&self) -> bool {
+            self.mode & S_IFMT == S_IFREG
+        }
+
+        #[inline]
+        pub fn is_symlink(&self) -> bool {
+            self.mode & S_IFMT == S_IFLNK
+        }
+
+        #[inline]
+        pub fn id(&self) -> (u64, u64) {
+            (self.dev, self.ino)
+        }
+    }
+
+    #[inline]
+    fn mkdev(major: u32, minor: u32) -> u64 {
+        (u64::from(major & 0xfff) << 8)
+            | (u64::from(major & !0xfff) << 32)
+            | u64::from(minor & 0xff)
+            | (u64::from(minor & !0xff) << 12)
+    }
+
+    fn from_statx(sx: &Statx) -> StatInfo {
+        let ctime = {
+            #[cfg(test)]
+            if super::tests::IN_IMAGE.get() {
+                0
+            } else {
+                nanoseconds(sx.stx_ctime.tv_sec, i64::from(sx.stx_ctime.tv_nsec))
+            }
+            #[cfg(not(test))]
+            nanoseconds(sx.stx_ctime.tv_sec, i64::from(sx.stx_ctime.tv_nsec))
+        };
+        StatInfo {
+            mode: sx.stx_mode,
+            dev: mkdev(sx.stx_dev_major, sx.stx_dev_minor),
+            ino: sx.stx_ino,
+            size: sx.stx_size,
+            mtime: nanoseconds(sx.stx_mtime.tv_sec, i64::from(sx.stx_mtime.tv_nsec)),
+            ctime,
+        }
+    }
+
+    /// Invokes `f` with a NUL-terminated path pointer using a 512 B stack
+    /// buffer to avoid per-entry heap allocations. Rejects embedded NULs.
+    #[inline]
+    fn with_cstr<T>(bytes: &[u8], f: impl FnOnce(*const c_char) -> io::Result<T>) -> io::Result<T> {
+        if bytes.contains(&0) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        if bytes.len() < 512 {
+            let mut stack = [0u8; 512];
+            stack[..bytes.len()].copy_from_slice(bytes);
+            stack[bytes.len()] = 0;
+            f(stack.as_ptr().cast::<c_char>())
+        } else {
+            let cstr =
+                CString::new(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            f(cstr.as_ptr())
+        }
+    }
+
+    /// RAII wrapper around an open directory descriptor (`O_DIRECTORY | O_CLOEXEC`).
+    pub(super) struct DirFd(OwnedFd);
+
+    impl DirFd {
+        /// Opens directory `name` relative to `parent` (or `AT_FDCWD` when `None`).
+        pub fn open_at(parent: Option<&DirFd>, name: &OsStr) -> io::Result<DirFd> {
+            let dfd = parent.map_or(AT_FDCWD, |p| p.0.as_raw_fd());
+            let fd = with_cstr(name.as_bytes(), |ptr| {
+                // SAFETY: `dfd` is `AT_FDCWD` or an open dirfd; `ptr` is valid,
+                // NUL-terminated for the call; `openat` returns a new fd or -1.
+                let fd = unsafe { openat(dfd, ptr, O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+                if fd < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(fd)
+                }
+            })?;
+            // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
+            Ok(DirFd(unsafe { OwnedFd::from_raw_fd(fd) }))
+        }
+
+        /// Queries `statx` directly on this open directory descriptor.
+        pub fn stat(&self) -> io::Result<StatInfo> {
+            // SAFETY: `Statx` is a plain-old-data C struct valid when zeroed.
+            let mut sx: Statx = unsafe { std::mem::zeroed() };
+            let empty = b"\0";
+            // SAFETY: `self.0` is open; `empty` is NUL-terminated; `sx` points
+            // to a writable 256-byte `Statx` struct.
+            let rc = unsafe {
+                statx(
+                    self.0.as_raw_fd(),
+                    empty.as_ptr().cast::<c_char>(),
+                    AT_EMPTY_PATH,
+                    STATX_BASIC_STATS,
+                    &mut sx,
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(from_statx(&sx))
+        }
+
+        /// Opens regular file `name` inside this directory with `O_NONBLOCK` so
+        /// pipes never block; sets `O_NOFOLLOW` when `follow` is false.
+        pub fn open_file(&self, name: &OsStr, follow: bool) -> io::Result<File> {
+            let mut flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+            if !follow {
+                flags |= O_NOFOLLOW;
+            }
+            let dfd = self.0.as_raw_fd();
+            let fd = with_cstr(name.as_bytes(), |ptr| {
+                // SAFETY: `dfd` is an open dirfd; `ptr` is valid, NUL-terminated
+                // for the call; `openat` returns a new fd or -1.
+                let fd = unsafe { openat(dfd, ptr, flags) };
+                if fd < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(fd)
+                }
+            })?;
+            // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+
+        /// Lists entries using `getdents64` on this freshly opened dirfd,
+        /// reusing `buf` and returning entries sorted by name without leading `.`.
+        /// O(e log e) for e entries.
+        pub fn list(&self, buf: &mut Vec<u8>) -> Option<Entries> {
+            if buf.len() < 16 << 10 {
+                buf.resize(16 << 10, 0);
+            }
+            let dfd = self.0.as_raw_fd();
+            let mut names_buf: Vec<u8> = Vec::new();
+            let mut spans: Vec<(u32, u32, Kind)> = Vec::new();
+            loop {
+                // SAFETY: `dfd` is an open directory fd; `buf` is a valid
+                // writable buffer of `buf.len()` bytes; kernel writes at most
+                // `buf.len()` bytes and returns bytes written, 0 at EOF, or -1.
+                let n = unsafe {
+                    syscall(
+                        SYS_GETDENTS64,
+                        dfd,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(EINTR) {
+                        continue;
+                    }
+                    return None;
+                }
+                if n == 0 {
+                    break;
+                }
+                let n = n as usize;
+                let mut pos = 0usize;
+                while pos < n {
+                    if pos + 19 > n {
+                        return None;
+                    }
+                    let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
+                    if reclen < 20 || pos + reclen > n {
+                        return None;
+                    }
+                    let d_type = buf[pos + 18];
+                    let name_field = &buf[pos + 19..pos + reclen];
+                    let end = name_field.iter().position(|&b| b == 0)?;
+                    let name = &name_field[..end];
+                    pos += reclen;
+                    if name.is_empty() || name[0] == b'.' {
+                        continue;
+                    }
+                    let kind = match d_type {
+                        DT_DIR => Kind::Directory,
+                        DT_REG => Kind::File,
+                        DT_LNK => Kind::Link,
+                        DT_UNKNOWN => match statx_at(
+                            Some(self),
+                            OsStr::from_bytes(name),
+                            AT_SYMLINK_NOFOLLOW,
+                            STATX_TYPE,
+                        ) {
+                            Ok(st) if st.is_symlink() => Kind::Link,
+                            Ok(st) if st.is_dir() => Kind::Directory,
+                            Ok(st) if st.is_file() => Kind::File,
+                            _ => Kind::Other,
+                        },
+                        _ => Kind::Other,
+                    };
+                    let start = names_buf.len() as u32;
+                    names_buf.extend_from_slice(name);
+                    spans.push((start, names_buf.len() as u32, kind));
+                }
+            }
+            spans.sort_unstable_by(|a, b| {
+                names_buf[a.0 as usize..a.1 as usize].cmp(&names_buf[b.0 as usize..b.1 as usize])
+            });
+            let mut out = Entries {
+                names: Vec::with_capacity(names_buf.len()),
+                ends: Vec::with_capacity(spans.len()),
+            };
+            for (start, end, kind) in spans {
+                out.push(
+                    OsStr::from_bytes(&names_buf[start as usize..end as usize]),
+                    kind,
+                );
+            }
+            Some(out)
+        }
+    }
+
+    /// Queries `statx` on `name` relative to `dir` (or `AT_FDCWD` when `None`).
+    pub(super) fn statx_at(
+        dir: Option<&DirFd>,
+        name: &OsStr,
+        flags: c_int,
+        mask: c_uint,
+    ) -> io::Result<StatInfo> {
+        let dfd = dir.map_or(AT_FDCWD, |p| p.0.as_raw_fd());
+        // SAFETY: `Statx` is a plain-old-data C struct valid when zeroed.
+        let mut sx: Statx = unsafe { std::mem::zeroed() };
+        let rc = with_cstr(name.as_bytes(), |ptr| {
+            // SAFETY: `dfd` is `AT_FDCWD` or an open dirfd; `ptr` is valid,
+            // NUL-terminated for the call; `sx` is a writable 256-byte `Statx`.
+            let rc = unsafe { statx(dfd, ptr, flags, mask, &mut sx) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(rc)
+            }
+        })?;
+        let _ = rc;
+        Ok(from_statx(&sx))
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use linux_io::StatInfo;
+
+/// Result of opening and checking a directory on Linux.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+type LookedDir = ((u64, u64), Option<Directory>, Option<Arc<linux_io::DirFd>>);
+
+/// Maximum simultaneously open directory descriptors during DFS walk.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const MAX_OPEN_DIRFDS: usize = 32;
+
 /// The entries of `dir`, sorted by name, without those starting with `.`;
 /// `None` where they cannot be read to the last. O(e log e) for e entries.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn list(dir: &Path) -> Option<Entries> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
@@ -367,7 +786,7 @@ fn list(dir: &Path) -> Option<Entries> {
 /// O(l) expected for the l bytes of the paths and names in `old` and in the
 /// new index, plus a few system calls for each directory, file, and link
 /// looked at, O(e log e) for each directory of e entries listed, and O(as for
-/// [`record::read_file`]) for each file read.
+/// [`record::read_opened`]) for each file read.
 pub(crate) fn walk(
     roots: &[PathBuf],
     old: &Index,
@@ -391,11 +810,52 @@ pub(crate) fn walk(
         counts: Vec::new(),
         builder: None,
         stats: WalkStats::default(),
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        dents_buf: Vec::new(),
     };
     for root in roots {
         let place = watches.as_mut().and_then(|watches| watches.go(root));
         let path = root.clone();
-        let mut stack = vec![Visit { path, look, place }];
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let is_link = linux_io::statx_at(
+            None,
+            path.as_os_str(),
+            linux_io::AT_SYMLINK_NOFOLLOW,
+            linux_io::STATX_TYPE,
+        )
+        .is_ok_and(|st| st.is_symlink());
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let is_link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        let mut stack = vec![Visit {
+            path,
+            look,
+            place,
+            is_link,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            parent_fd: None,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            entry_name: None,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            depth: 0,
+        }];
         while let Some(visit) = stack.pop() {
             let below = walk.directory(visit, watches.as_deref_mut());
             // Popped in name order, each subtree before the next.
@@ -412,6 +872,24 @@ struct Visit {
     look: bool,
     /// Its place among the watches, for one to look at.
     place: Option<usize>,
+    /// Whether the entry leading to this directory was a symlink.
+    is_link: bool,
+    /// Parent directory descriptor for depth-1 `openat` (capped by `MAX_OPEN_DIRFDS`).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    parent_fd: Option<Arc<linux_io::DirFd>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    entry_name: Option<std::ffi::OsString>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    depth: usize,
 }
 
 /// Adds the place `at` to `runs` of places. O(1) amortised.
@@ -457,6 +935,12 @@ struct Walk<'a> {
     /// Made for the first file read.
     builder: Option<Builder>,
     stats: WalkStats,
+    /// Reusable `getdents64` buffer across all listed directories.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    dents_buf: Vec<u8>,
 }
 
 impl Walk<'_> {
@@ -465,15 +949,55 @@ impl Walk<'_> {
     /// O(l) expected for the l bytes of its entries' paths, plus
     /// O(as for [`Walk::look_at`] and [`Walk::entry`]) for what it looks at.
     fn directory(&mut self, visit: Visit, mut watches: Option<&mut Watches>) -> Option<Vec<Visit>> {
-        let (path, look, mut place) = (visit.path, visit.look, visit.place);
+        let (path, look, mut place, is_link) = (visit.path, visit.look, visit.place, visit.is_link);
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let (parent_fd, entry_name, depth) = (visit.parent_fd, visit.entry_name, visit.depth);
         let at = self.places.get(path.as_os_str()).copied();
         let mut old_files = at.map_or(0..0, |at| self.old.directories[at].file_range());
         // The entries to look at, of a directory not looked at as a whole.
         let mut named = HashSet::new();
-        let (id, new) = if look {
-            self.look_at(&path, at)?
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let (id, new, mut dir_fd) = if look {
+            self.look_at(
+                &path,
+                at,
+                is_link,
+                parent_fd.as_deref(),
+                entry_name.as_deref(),
+            )?
         } else {
             // One that the last walk did not come to stays out of the index.
+            let (watched, known) = watches.as_mut()?.known(&path)?;
+            named = mem::take(&mut known.named);
+            if named.is_empty() {
+                if !self.visited.insert(known.id) {
+                    return None;
+                }
+                (known.id, None, None)
+            } else {
+                place = Some(watched);
+                self.look_at(
+                    &path,
+                    at,
+                    is_link,
+                    parent_fd.as_deref(),
+                    entry_name.as_deref(),
+                )?
+            }
+        };
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let (id, new) = if look {
+            self.look_at(&path, at, is_link)?
+        } else {
             let (watched, known) = watches.as_mut()?.known(&path)?;
             named = mem::take(&mut known.named);
             if named.is_empty() {
@@ -483,7 +1007,7 @@ impl Walk<'_> {
                 (known.id, None)
             } else {
                 place = Some(watched);
-                self.look_at(&path, at)?
+                self.look_at(&path, at, is_link)?
             }
         };
         if let (Some(watches), Some(place)) = (&mut watches, place) {
@@ -501,7 +1025,17 @@ impl Walk<'_> {
             let old = (self.old).take_file(&mut old_files, dir.as_os_str(), name);
             if look || named.contains(name) {
                 let place = watches.as_deref_mut().zip(place);
-                if let Some(visit) = self.entry(&dir, name, kind, old, place) {
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                let child = self.entry(&dir, name, kind, old, place, &mut dir_fd, depth);
+                #[cfg(not(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )))]
+                let child = self.entry(&dir, name, kind, old, place);
+                if let Some(visit) = child {
                     below.push(visit);
                 }
             } else if kind == Kind::Directory || kind == Kind::Link && old.is_none() {
@@ -513,6 +1047,22 @@ impl Walk<'_> {
                         path,
                         look,
                         place: None,
+                        is_link: kind == Kind::Link,
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        parent_fd: None,
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        entry_name: None,
+                        #[cfg(all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        depth: depth + 1,
                     });
                 }
             } else if let Some((at, _)) = old {
@@ -532,13 +1082,95 @@ impl Walk<'_> {
     }
 
     /// Looks at the directory at `path`, `old`'s at `at` if it has it: its
-    /// device and inode, and it anew where it changed. `None` where there is
-    /// none, it was walked before, or it cannot be read. O(path length), plus
-    /// O(as for [`list`]) where it is listed.
+    /// device and inode, it anew where it changed, and its open `DirFd`.
+    /// `None` where there is none, it was walked before, or it cannot be read.
+    /// O(path length), plus O(as for [`linux_io::DirFd::list`]) where it is listed.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn look_at(
         &mut self,
         path: &Path,
         at: Option<usize>,
+        is_link: bool,
+        parent_fd: Option<&linux_io::DirFd>,
+        entry_name: Option<&OsStr>,
+    ) -> Option<LookedDir> {
+        let open_res = match (parent_fd, entry_name) {
+            (Some(p), Some(name)) => linux_io::DirFd::open_at(Some(p), name),
+            _ => linux_io::DirFd::open_at(None, path.as_os_str()),
+        };
+        let dir_fd = match open_res {
+            Ok(fd) => fd,
+            Err(error) => {
+                // ENOTDIR / ENOENT means there is no directory at `path`.
+                let missing =
+                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+                if !missing {
+                    self.stats.retry();
+                }
+                return None;
+            }
+        };
+        let stat = match dir_fd.stat() {
+            Ok(stat) if stat.is_dir() => stat,
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                self.stats.retry();
+                return None;
+            }
+            _ => return None,
+        };
+        #[cfg(test)]
+        super::watch::tests::looked(path);
+        let id = stat.id();
+        if !self.visited.insert(id) {
+            return None;
+        }
+        let (mtime, ctime) = (stat.mtime, stat.ctime);
+        let old = at.map(|at| &self.old.directories[at]);
+        let same =
+            old.filter(|old| (mtime, ctime) == (old.mtime, old.ctime) && mtime <= self.trusted);
+        let dir_fd = Arc::new(dir_fd);
+        if same.is_some() && !is_constant(ctime) {
+            return Some((id, None, Some(dir_fd)));
+        }
+        let Some(entries) = dir_fd.list(&mut self.dents_buf) else {
+            self.stats.retry();
+            return None;
+        };
+        #[cfg(test)]
+        super::watch::tests::looked(path);
+        if same.is_some_and(|same| same.entries == entries) {
+            return Some((id, None, Some(dir_fd)));
+        }
+        self.stats.listed += 1;
+        let new = Directory {
+            path: path.to_owned(),
+            size: stat.size,
+            mtime: if mtime <= self.trusted {
+                mtime
+            } else {
+                UNVERIFIED
+            },
+            ctime,
+            is_link,
+            entries,
+            first_file: 0,
+            files: 0,
+        };
+        Some((id, Some(new), Some(dir_fd)))
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    fn look_at(
+        &mut self,
+        path: &Path,
+        at: Option<usize>,
+        is_link: bool,
     ) -> Option<((u64, u64), Option<Directory>)> {
         let meta = match metadata(path) {
             Ok(meta) if meta.is_dir() => meta,
@@ -569,12 +1201,14 @@ impl Walk<'_> {
         self.stats.listed += 1;
         let new = Directory {
             path: path.to_owned(),
+            size: meta.len(),
             mtime: if mtime <= self.trusted {
                 mtime
             } else {
                 UNVERIFIED
             },
             ctime,
+            is_link,
             entries,
             first_file: 0,
             files: 0,
@@ -585,8 +1219,186 @@ impl Walk<'_> {
     /// Looks at the entry `name` of `dir`, which was of `kind` when listed, is
     /// the previous index's file `old` if any, and whose way starts at the
     /// place `watched` among the watches; the directory it is or leads to, to
-    /// go on to. O(as for [`Watches::enter`]), plus O(as for
-    /// [`record::read_file`]) for a file that is new or changed.
+    /// go on to. On Linux, cold regular files open directly via `openat` +
+    /// single `fstat` (eliminating a redundant `statx` and `fstat`).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn entry(
+        &mut self,
+        dir: &Path,
+        name: &OsStr,
+        kind: Kind,
+        old: Option<(usize, &Path)>,
+        watched: Option<(&mut Watches, usize)>,
+        dir_fd: &mut Option<Arc<linux_io::DirFd>>,
+        depth: usize,
+    ) -> Option<Visit> {
+        let joined;
+        let path = match old {
+            Some((_, path)) => path,
+            None => {
+                joined = dir.join(name);
+                &joined
+            }
+        };
+        if self.accept.is_some_and(|accept| !accept(path)) {
+            self.stats.rejected += 1;
+            return None;
+        }
+        let place = watched.and_then(|(watches, place)| watches.enter(place, name, kind));
+        if kind == Kind::Directory {
+            let (parent_fd, entry_name) = if depth < MAX_OPEN_DIRFDS {
+                (dir_fd.clone(), Some(name.to_owned()))
+            } else {
+                (None, None)
+            };
+            return Some(Visit {
+                path: path.to_owned(),
+                look: true,
+                place,
+                is_link: false,
+                parent_fd,
+                entry_name,
+                depth: depth + 1,
+            });
+        }
+        // Lazily open `dir_fd` for partial watcher rescans where `look_at` was skipped.
+        if dir_fd.is_none() {
+            *dir_fd = linux_io::DirFd::open_at(None, dir.as_os_str())
+                .ok()
+                .map(Arc::new);
+        }
+        let Some(dfd) = dir_fd.as_deref() else {
+            self.stats.retry();
+            return None;
+        };
+        // Cold `Kind::File`: open directly with O_NOFOLLOW|O_NONBLOCK and run ONE fstat.
+        if kind == Kind::File && old.is_none() {
+            match dfd.open_file(name, false) {
+                Ok(file) => {
+                    #[cfg(test)]
+                    super::watch::tests::looked(path);
+                    let meta = match file.metadata() {
+                        Ok(meta) => meta,
+                        Err(_) => {
+                            self.stats.retry();
+                            return None;
+                        }
+                    };
+                    if meta.is_file() {
+                        self.read_opened(file, path, &meta);
+                    }
+                    return None;
+                }
+                Err(error) => {
+                    let raw = error.raw_os_error();
+                    if raw == Some(linux_io::ENOENT) {
+                        #[cfg(test)]
+                        super::watch::tests::looked(path);
+                        self.stats.dangling += 1;
+                        return None;
+                    }
+                    if raw == Some(linux_io::EACCES) {
+                        #[cfg(test)]
+                        super::watch::tests::looked(path);
+                        match linux_io::statx_at(
+                            Some(dfd),
+                            name,
+                            linux_io::AT_SYMLINK_NOFOLLOW,
+                            linux_io::STATX_BASIC_STATS,
+                        ) {
+                            Ok(st) if st.is_file() => {
+                                self.record_denied(path, st.size, st.mtime, st.ctime);
+                            }
+                            Ok(_) => {}
+                            Err(_) => self.stats.retry(),
+                        }
+                        return None;
+                    }
+                    if raw != Some(linux_io::ELOOP) {
+                        self.stats.retry();
+                        return None;
+                    }
+                    // Replaced by a symlink since `getdents64`: fall through to follow-stat.
+                }
+            }
+        }
+        let stat_flags = if kind == Kind::Link {
+            0
+        } else {
+            linux_io::AT_SYMLINK_NOFOLLOW
+        };
+        let mut st =
+            match linux_io::statx_at(Some(dfd), name, stat_flags, linux_io::STATX_BASIC_STATS) {
+                Ok(st) => st,
+                Err(error) => {
+                    #[cfg(test)]
+                    super::watch::tests::looked(path);
+                    self.stats.count(&error);
+                    return None;
+                }
+            };
+        if stat_flags != 0 && st.is_symlink() {
+            st = match linux_io::statx_at(Some(dfd), name, 0, linux_io::STATX_BASIC_STATS) {
+                Ok(st) => st,
+                Err(error) => {
+                    #[cfg(test)]
+                    super::watch::tests::looked(path);
+                    self.stats.count(&error);
+                    return None;
+                }
+            };
+        }
+        #[cfg(test)]
+        super::watch::tests::looked(path);
+        if let Some((at, _)) = old
+            && self.old.files[at].matches_stat(&st)
+            && self.old.files[at].mtime <= self.trusted
+        {
+            self.keep(at);
+            return None;
+        }
+        if st.is_file() {
+            match dfd.open_file(name, true) {
+                Ok(file) => {
+                    let meta = match file.metadata() {
+                        Ok(meta) => meta,
+                        Err(_) => {
+                            self.stats.retry();
+                            return None;
+                        }
+                    };
+                    if meta.is_file() {
+                        self.read_opened(file, path, &meta);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                    self.record_denied(path, st.size, st.mtime, st.ctime);
+                }
+                Err(_) => self.stats.retry(),
+            }
+        }
+        if !st.is_dir() || kind != Kind::Link {
+            return None;
+        }
+        Some(Visit {
+            path: path.to_owned(),
+            look: true,
+            place,
+            is_link: true,
+            parent_fd: None,
+            entry_name: None,
+            depth: depth + 1,
+        })
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     fn entry(
         &mut self,
         dir: &Path,
@@ -635,12 +1447,87 @@ impl Walk<'_> {
             path: path.to_owned(),
             look: true,
             place,
+            is_link: kind == Kind::Link,
         })
+    }
+
+    /// Records a file whose stat succeeded but whose read was refused. O(path length).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn record_denied(&mut self, path: &Path, size: u64, mtime: i64, ctime: i64) {
+        self.stats.files += 1;
+        self.stats.unreadable += 1;
+        self.stats.read += 1;
+        let path_at = self.records.push_bytes(path.as_os_str().as_bytes());
+        add(&mut self.files, self.old.files.len() + self.new.files.len());
+        let settled = mtime <= self.trusted && ctime <= self.trusted;
+        self.new.files.push(FileEntry {
+            records: Arc::default(),
+            path_at,
+            size,
+            mtime: if settled { mtime } else { UNVERIFIED },
+            ctime,
+            first_face: self.new.faces.len() as u32,
+            faces: 0,
+            unreadable: true,
+        });
+    }
+
+    /// Adds the already-opened regular `file` at `path`, of which `meta` tells,
+    /// with its faces read without a second `openat` or `fstat`.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn read_opened(&mut self, file: fs::File, path: &Path, meta: &fs::Metadata) {
+        self.stats.files += 1;
+        let (size, mtime, ctime) = (meta.len(), mtime(meta), ctime(meta));
+        let path_at = self.records.push_bytes(path.as_os_str().as_bytes());
+        let builder = self.builder.get_or_insert_default();
+        let read = record::read_opened(file, size, mtime, &mut self.records, path_at, builder);
+        let (faces, unreadable) = match read {
+            Ok(read) => {
+                self.stats.failed_faces += read.failed;
+                (read.faces, false)
+            }
+            Err(FileError::NotFont | FileError::TooLarge) => {
+                self.stats.not_fonts += 1;
+                (Vec::new(), false)
+            }
+            Err(FileError::Denied) => {
+                self.stats.unreadable += 1;
+                (Vec::new(), true)
+            }
+            Err(FileError::Io) => {
+                self.stats.retry();
+                return;
+            }
+        };
+        self.stats.read += 1;
+        add(&mut self.files, self.old.files.len() + self.new.files.len());
+        let settled = mtime <= self.trusted && !(unreadable && ctime > self.trusted);
+        self.new.files.push(FileEntry {
+            records: Arc::default(),
+            path_at,
+            size,
+            mtime: if settled { mtime } else { UNVERIFIED },
+            ctime,
+            first_face: self.new.faces.len() as u32,
+            faces: faces.len() as u32,
+            unreadable,
+        });
+        self.new.faces.extend(faces);
     }
 
     /// Adds the file at `path`, of which `meta` tells, with its faces read, none
     /// when its read is refused, which marks it unreadable. One whose read
     /// fails otherwise is left out.
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     fn read(&mut self, path: &Path, meta: &fs::Metadata) {
         self.stats.files += 1;
         let (size, mtime, ctime) = (meta.len(), mtime(meta), ctime(meta));
@@ -746,6 +1633,9 @@ impl Walk<'_> {
             None => (old, at),
         };
         let mut index = Index::default();
+        index.directories.reserve_exact(self.counts.len());
+        let file_total: usize = self.files.iter().map(|r| r.len()).sum();
+        index.files.reserve_exact(file_total);
         let mut first_file = 0;
         for (at, files) in self.directories.into_iter().flatten().zip(self.counts) {
             let (from, at) = find(at, old.directories.len());
@@ -779,6 +1669,10 @@ impl Walk<'_> {
 }
 
 /// What a stat of `path` tells, a link followed.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn metadata(path: &Path) -> io::Result<fs::Metadata> {
     let found = fs::metadata(path);
     #[cfg(test)]
