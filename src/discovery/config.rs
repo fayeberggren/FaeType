@@ -1683,8 +1683,14 @@ fn decode_mode(byte: u8) -> Result<Mode, Corrupt> {
 }
 
 /// Encodes a flat `Rules` arena directly with zero per-rule or string-table
-/// allocations. O(arena bytes).
-fn encode_rules(out: &mut Writer, rules: &Rules) -> Option<()> {
+/// allocations, enforcing the same aggregate `total_steps` and `total_values`
+/// bounds as [`decode_rules`]. O(arena bytes).
+fn encode_rules(
+    out: &mut Writer,
+    rules: &Rules,
+    total_steps: &mut usize,
+    total_values: &mut usize,
+) -> Option<()> {
     let text = rules.text().as_bytes();
     let names = rules.names();
     let rule_spans = rules.rule_spans();
@@ -1694,15 +1700,20 @@ fn encode_rules(out: &mut Writer, rules: &Rules) -> Option<()> {
     let edit_styles = rules.edit_styles();
     let edit_bools = rules.edit_bools();
 
-    if text.len() > MAX_TEXT_BYTES
-        || names.len() > MAX_STRINGS
-        || rule_spans.len() > MAX_RULES
-        || steps.len() > MAX_TOTAL_STEPS
-        || values.len() > MAX_TOTAL_VALUES
-        || edit_names.len() > MAX_TOTAL_VALUES
-        || edit_styles.len() > MAX_TOTAL_VALUES
-        || edit_bools.len() > MAX_TOTAL_VALUES
-    {
+    *total_steps = total_steps
+        .checked_add(steps.len())
+        .filter(|&n| n <= MAX_TOTAL_STEPS)?;
+    for count in [
+        values.len(),
+        edit_names.len(),
+        edit_styles.len(),
+        edit_bools.len(),
+    ] {
+        *total_values = total_values
+            .checked_add(count)
+            .filter(|&n| n <= MAX_TOTAL_VALUES)?;
+    }
+    if text.len() > MAX_TEXT_BYTES || names.len() > MAX_STRINGS || rule_spans.len() > MAX_RULES {
         return None;
     }
     if names.iter().any(|n| n.len as usize > MAX_STRING_BYTES) {
@@ -1833,9 +1844,13 @@ fn decode_rules(
         .to_owned();
     let name_count = r.count(8, MAX_STRINGS)?;
     let mut name_spans = Vec::with_capacity(name_count);
+    let mut text_cursor = 0u32;
     for _ in 0..name_count {
         let start = r.u32()?;
         let len = r.u32()?;
+        if start != text_cursor {
+            return Err(Corrupt("config string span"));
+        }
         if len as usize > MAX_STRING_BYTES {
             return Err(Corrupt("config string length"));
         }
@@ -1845,7 +1860,11 @@ fn decode_rules(
         if text.get(start as usize..end as usize).is_none() {
             return Err(Corrupt("config string bounds"));
         }
+        text_cursor = end;
         name_spans.push((start, len));
+    }
+    if text_cursor as usize != text.len() {
+        return Err(Corrupt("config string coverage"));
     }
 
     let rule_count = r.count(4, MAX_RULES)?;
@@ -2097,8 +2116,20 @@ fn encode_cached(config: &Config, stamps: &[(PathBuf, Stamp)]) -> Option<Vec<u8>
     for dir in &config.directories {
         out.bytes(dir.as_os_str().as_bytes());
     }
-    encode_rules(&mut out, &config.pattern_rules)?;
-    encode_rules(&mut out, &config.font_rules)?;
+    let mut total_steps = 0usize;
+    let mut total_values = 0usize;
+    encode_rules(
+        &mut out,
+        &config.pattern_rules,
+        &mut total_steps,
+        &mut total_values,
+    )?;
+    encode_rules(
+        &mut out,
+        &config.font_rules,
+        &mut total_steps,
+        &mut total_values,
+    )?;
     for globs in [&config.select.accept_globs, &config.select.reject_globs] {
         if globs.len() > MAX_GLOBS {
             return None;
@@ -2486,6 +2517,42 @@ mod tests {
             bad_other.diagnostics.other.insert(name, 1);
         }
         assert!(encode_cached(&bad_other, &[]).is_none());
+
+        // Aggregate total_values across pattern_rules + font_rules is enforced
+        // by encode_cached so it matches decode_cached.
+        let mut over_values = Config::default();
+        for rules in [&mut over_values.pattern_rules, &mut over_values.font_rules] {
+            for _ in 0..=(MAX_TOTAL_VALUES / 2) {
+                rules.push_edit_bool(true);
+            }
+        }
+        assert!(encode_cached(&over_values, &[]).is_none());
+
+        // Aggregate total_steps across pattern_rules + font_rules is enforced
+        // by encode_cached so it matches decode_cached.
+        let mut over_steps = Config::default();
+        for rules in [&mut over_steps.pattern_rules, &mut over_steps.font_rules] {
+            for _ in 0..=(MAX_TOTAL_STEPS / 2) {
+                rules.push_step(FlatStep::EditFamily {
+                    mode: Mode::Delete,
+                    names: Span::default(),
+                });
+            }
+        }
+        assert!(encode_cached(&over_steps, &[]).is_none());
+
+        // Overlapping NameEntry spans are rejected in decode_rules.
+        let mut overlap = Writer::default();
+        overlap.0.extend_from_slice(CONFIG_MAGIC);
+        overlap.u32(0); // stamps
+        overlap.u32(0); // dirs
+        overlap.bytes(b"abcd"); // text
+        overlap.u32(2); // name_count
+        overlap.u32(0); // name 0 start
+        overlap.u32(4); // name 0 len
+        overlap.u32(0); // name 1 start (overlaps name 0)
+        overlap.u32(4); // name 1 len
+        assert!(decode_cached(&overlap.0).is_err());
     }
 
     #[test]

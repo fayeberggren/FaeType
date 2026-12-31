@@ -162,7 +162,7 @@ struct BasisCursor<'a> {
 
 impl<'a> BasisCursor<'a> {
     /// Positions the cursor after the basis header and rejected-face list.
-    /// O(rejected).
+    /// O(1).
     fn new(body: &'a [u8]) -> Option<BasisCursor<'a>> {
         let mut reader = Reader::new(body);
         let _index = reader.u64().ok()?;
