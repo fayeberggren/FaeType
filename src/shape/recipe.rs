@@ -776,6 +776,7 @@ impl Recipe {
         let mut plain = layout.positions && matches!(lookup.kind, 2 | 9);
         let mut pair = plain;
         let mut picks = false;
+        let mut crosses = false;
         let mut min_glyph = u16::MAX;
         let mut max_glyph = 0_u16;
         let mut disjoint = true;
@@ -792,6 +793,10 @@ impl Recipe {
                 if check_picks {
                     picks |= matches!(subtable.kind, 3 | 5 | 6);
                 }
+                crosses |= match layout.positions {
+                    false => !matches!(subtable.kind, 1..=3),
+                    true => subtable.kind != 1,
+                };
                 min_glyph = min_glyph.min(subtable.first);
                 max_glyph = max_glyph.max(subtable.last);
                 if disjoint {
@@ -813,6 +818,7 @@ impl Recipe {
                 plain,
                 pair,
                 disjoint,
+                crosses,
                 subtables: first as u32..self.subtables.len() as u32,
                 sieve,
                 ..Entry::default()

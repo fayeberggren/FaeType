@@ -11,25 +11,30 @@ use crate::lookup::{Seed, Table, same_bytes};
 /// The most bytes that a cache holds.
 pub const BUDGET: usize = 4 << 20;
 
-/// The last runs of one user, the oldest leaving first.
+/// Sentinel marking the end of the intrusive free list.
+const NO_FREE: u32 = u32::MAX;
+
+/// Language tags up to this length are stored inline inside [`Entry`].
+const INLINE_LANG: usize = 8;
+
+/// The last runs of one user, evicted by CLOCK (second-chance).
 pub struct ShapeCache {
     seed: Seed,
     /// Where the entry of a run stands in `slots`, by the run's hash.
     places: Table<u32>,
-    /// In a ring by last use. The first one holds no entry: the newest is the
-    /// one older than it, and the oldest the one newer.
     slots: Vec<Slot>,
-    /// The first of the free slots, each of which has the next one as `older`,
-    /// or 0 for none.
+    /// Index of the first vacant slot (chained via `Slot::meta`), or [`NO_FREE`].
     free: u32,
+    /// Next slot index inspected by the CLOCK eviction hand.
+    hand: usize,
     /// The bytes that the entries hold outside `slots`.
     held: usize,
 }
 
-#[derive(Default)]
 struct Slot {
-    newer: u32,
-    older: u32,
+    /// When occupied: `0` (untouched) or `1` (touched since last sweep).
+    /// When vacant: index of the next vacant slot, or [`NO_FREE`].
+    meta: u32,
     entry: Option<Entry>,
 }
 
@@ -38,19 +43,45 @@ impl Slot {
     /// O(bytes of the run + features). A call of its own would cost a hit 35
     /// instructions more.
     #[inline(always)]
-    fn is(&self, instance: &FaceInstance, run: &Run, features: &[Feature]) -> bool {
+    fn is(&self, instance: &FaceInstance, run: &Run, kind: u32, features: &[Feature]) -> bool {
         let Some(entry) = &self.entry else {
             return false;
         };
         let text = run.text.as_bytes();
         let [before, behind] = &entry.context;
         let same = || entry.face == instance.face().id() && *entry.coords == *instance.coords();
-        entry.kind == kind(run)
+        let lang = run.language.as_bytes();
+        let lang_len = usize::from(entry.language_len);
+        let same_lang = if lang_len <= INLINE_LANG {
+            lang.len() == lang_len
+                && match lang_len {
+                    0 => true,
+                    1 => entry.language[0] == lang[0],
+                    2 => entry.language[0] == lang[0] && entry.language[1] == lang[1],
+                    3 => {
+                        entry.language[0] == lang[0]
+                            && entry.language[1] == lang[1]
+                            && entry.language[2] == lang[2]
+                    }
+                    4 => {
+                        u32::from_le_bytes([
+                            entry.language[0],
+                            entry.language[1],
+                            entry.language[2],
+                            entry.language[3],
+                        ]) == u32::from_le_bytes([lang[0], lang[1], lang[2], lang[3]])
+                    }
+                    _ => entry.language[..lang_len] == *lang,
+                }
+        } else {
+            same_bytes(entry.long_language.as_bytes(), lang)
+        };
+        entry.kind == kind
             && before.fits(run.range.start)
             && behind.fits(text.len() - run.range.end)
             && (entry.instance == instance.id() || same())
-            && same_bytes(entry.language.as_bytes(), run.language.as_bytes())
-            && *entry.features == *features
+            && same_lang
+            && (features.is_empty() && entry.features.is_empty() || *entry.features == *features)
             && same_bytes(
                 &entry.text,
                 &text[run.range.start - before.bytes..run.range.end + behind.bytes],
@@ -68,7 +99,10 @@ struct Entry {
     coords: Box<[i32]>,
     /// Its [`kind`].
     kind: u32,
-    language: Box<str>,
+    /// Short language tags inline (zero heap alloc); `u8::MAX` selects `long_language`.
+    language_len: u8,
+    language: [u8; INLINE_LANG],
+    long_language: Box<str>,
     features: Box<[Feature]>,
     /// The run with its context.
     text: Box<[u8]>,
@@ -109,7 +143,7 @@ fn kind(run: &Run) -> u32 {
 
 /// Without the language, as hardly any text is shaped in two. O(bytes of the
 /// run + features).
-fn hash(seed: &Seed, instance: &FaceInstance, run: &Run, features: &[Feature]) -> u64 {
+fn hash(seed: &Seed, instance: &FaceInstance, run: &Run, kind: u32, features: &[Feature]) -> u64 {
     let pair = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
     let mut mix = seed.mix();
     // The bytes of the context that count for certain, however long its
@@ -117,7 +151,7 @@ fn hash(seed: &Seed, instance: &FaceInstance, run: &Run, features: &[Feature]) -
     let start = run.range.start.saturating_sub(CONTEXT);
     let end = run.text.len().min(run.range.end + CONTEXT);
     let text = &run.text.as_bytes()[start..end];
-    mix.pair(instance.hash(), pair(text.len() as u32, kind(run)));
+    mix.pair(instance.hash(), pair(text.len() as u32, kind));
     mix.bytes(text);
     for feature in features {
         let range = feature.range.as_ref();
@@ -135,7 +169,7 @@ impl Entry {
         // An `Arc` has two counts beside its content.
         let shaped = size_of::<ShapedRun>() + 2 * size_of::<usize>();
         size_of_val(&*self.coords)
-            + size_of_val(&*self.language)
+            + size_of_val(&*self.long_language)
             + size_of_val(&*self.features)
             + size_of_val(&*self.text)
             + shaped
@@ -148,8 +182,9 @@ impl Default for ShapeCache {
         ShapeCache {
             seed: Seed::new(),
             places: Table::default(),
-            slots: vec![Slot::default()],
-            free: 0,
+            slots: Vec::new(),
+            free: NO_FREE,
+            hand: 0,
             held: 0,
         }
     }
@@ -187,24 +222,44 @@ impl ShapeCache {
         if run.text.as_bytes().get(run.range.clone()).is_none() {
             return Arc::new(shape(instance, run, features));
         }
-        let hash = hash(&self.seed, instance, run, features);
-        // The first entry of the hash is nearly always the one, and compared with
-        // that alone a hit costs less.
-        let mut found = self.places.find(hash, |_| true).copied();
-        if found.is_some_and(|place| !self.slots[place as usize].is(instance, run, features)) {
-            found = self.find(hash, instance, run, features);
-        }
-        if let Some(place) = found
-            && let Some(entry) = &self.slots[place as usize].entry
+        let kind = kind(run);
+        let hash = hash(&self.seed, instance, run, kind, features);
+        // The first entry of the hash is nearly always the one; check and touch
+        // its slot in a single lookup.
+        if let Some(place) = self.places.find(hash, |_| true).copied()
+            && let Some(slot) = self.slots.get_mut(place as usize)
+            && slot.is(instance, run, kind, features)
+            && let Some(entry) = &slot.entry
         {
-            let shaped = entry.shaped.clone();
-            if self.slots[0].older != place {
-                self.unlink(place);
-                self.link(place);
+            if slot.meta == 0 {
+                slot.meta = 1;
             }
-            return shaped;
+            return entry.shaped.clone();
         }
-        self.shape_anew(hash, instance, run, features)
+        self.shape_miss(hash, instance, run, kind, features)
+    }
+
+    /// Handles a cache lookup whose first probe did not match: checks remaining
+    /// probes of the same hash, then shapes anew on a true miss.
+    #[cold]
+    fn shape_miss(
+        &mut self,
+        hash: u64,
+        instance: &FaceInstance,
+        run: &Run,
+        kind: u32,
+        features: &[Feature],
+    ) -> Arc<ShapedRun> {
+        if let Some(place) = self.find(hash, instance, run, kind, features)
+            && let Some(slot) = self.slots.get_mut(place as usize)
+            && let Some(entry) = &slot.entry
+        {
+            if slot.meta == 0 {
+                slot.meta = 1;
+            }
+            return entry.shaped.clone();
+        }
+        self.shape_anew(hash, instance, run, kind, features)
     }
 
     /// Where the entry for the run stands, among all of its hash. O(bytes of the
@@ -215,9 +270,10 @@ impl ShapeCache {
         hash: u64,
         instance: &FaceInstance,
         run: &Run,
+        kind: u32,
         features: &[Feature],
     ) -> Option<u32> {
-        let is_run = |&place: &u32| self.slots[place as usize].is(instance, run, features);
+        let is_run = |&place: &u32| self.slots[place as usize].is(instance, run, kind, features);
         self.places.find(hash, is_run).copied()
     }
 
@@ -229,6 +285,7 @@ impl ShapeCache {
         hash: u64,
         instance: &FaceInstance,
         run: &Run,
+        kind: u32,
         features: &[Feature],
     ) -> Arc<ShapedRun> {
         let shaped = Arc::new(shape(instance, run, features));
@@ -238,13 +295,23 @@ impl ShapeCache {
         let before = Context::new(run.text[..run.range.start].chars().rev());
         let behind = Context::new(run.text[run.range.end..].chars());
         let text = run.range.start - before.bytes..run.range.end + behind.bytes;
+        let lang_bytes = run.language.as_bytes();
+        let (language_len, language, long_language) = if lang_bytes.len() <= INLINE_LANG {
+            let mut buf = [0_u8; INLINE_LANG];
+            buf[..lang_bytes.len()].copy_from_slice(lang_bytes);
+            (lang_bytes.len() as u8, buf, Box::from(""))
+        } else {
+            (u8::MAX, [0_u8; INLINE_LANG], run.language.into())
+        };
         self.keep(Entry {
             hash,
             instance: instance.id(),
             face: instance.face().id(),
             coords: instance.coords().into(),
-            kind: kind(run),
-            language: run.language.into(),
+            kind,
+            language_len,
+            language,
+            long_language,
             features: features.into(),
             text: run.text.as_bytes()[text].into(),
             context: [before, behind],
@@ -262,19 +329,21 @@ impl ShapeCache {
     /// How many slots it has with room for `more` entries, 0 or 1. O(1).
     fn room(&self, more: usize) -> usize {
         let room = self.slots.capacity();
-        let grows = self.free == 0 && self.slots.len() + more > room;
+        let grows = self.free == NO_FREE && self.slots.len() + more > room;
         if grows { 2 * room.max(8) } else { room }
     }
 
-    /// Keeps `entry`, for which the oldest ones leave until it fits. O(1) for
-    /// each of them, amortised.
+    /// Keeps `entry`, evicting untouched entries by CLOCK until it fits. O(1)
+    /// amortised per evicted entry.
     fn keep(&mut self, entry: Entry) {
         let (hash, bytes) = (entry.hash, entry.bytes());
         if self.frame(0) + bytes > BUDGET {
             return;
         }
         while self.frame(1) + self.held + bytes > BUDGET {
-            let oldest = self.slots[0].newer;
+            let Some(oldest) = self.evict_next() else {
+                return;
+            };
             let Some(entry) = &self.slots[oldest as usize].entry else {
                 return;
             };
@@ -282,41 +351,56 @@ impl ShapeCache {
             self.release(oldest);
         }
         self.slots.reserve_exact(self.room(1) - self.slots.len());
-        if self.free == 0 {
-            self.free = self.slots.len() as u32;
-            self.slots.push(Slot::default());
-        }
-        let place = self.free;
-        let slot = &mut self.slots[place as usize];
-        self.free = slot.older;
-        slot.entry = Some(entry);
+        let place = if self.free == NO_FREE {
+            let place = self.slots.len() as u32;
+            self.slots.push(Slot {
+                meta: 0,
+                entry: Some(entry),
+            });
+            place
+        } else {
+            let place = self.free;
+            let slot = &mut self.slots[place as usize];
+            self.free = slot.meta;
+            slot.meta = 0;
+            slot.entry = Some(entry);
+            place
+        };
         self.held += bytes;
-        self.link(place);
         if let Some(crowded) = self.places.insert(hash, place) {
             self.release(crowded);
         }
     }
 
-    /// Puts the slot at `place` into the ring as the newest. O(1).
-    fn link(&mut self, place: u32) {
-        let older = std::mem::replace(&mut self.slots[0].older, place);
-        self.slots[older as usize].newer = place;
-        let slot = &mut self.slots[place as usize];
-        (slot.newer, slot.older) = (0, older);
-    }
-
-    /// Takes the slot at `place` out of the ring. O(1).
-    fn unlink(&mut self, place: u32) {
-        let Slot { newer, older, .. } = self.slots[place as usize];
-        self.slots[newer as usize].older = older;
-        self.slots[older as usize].newer = newer;
+    /// Advances the CLOCK hand until finding an occupied untouched slot, clearing
+    /// touched bits along the way. O(1) amortised.
+    fn evict_next(&mut self) -> Option<u32> {
+        let len = self.slots.len();
+        if self.places.len() == 0 || len == 0 {
+            return None;
+        }
+        loop {
+            if self.hand >= len {
+                self.hand = 0;
+            }
+            let place = self.hand;
+            self.hand += 1;
+            let slot = &mut self.slots[place];
+            if slot.entry.is_none() {
+                continue;
+            }
+            if slot.meta != 0 {
+                slot.meta = 0;
+                continue;
+            }
+            return Some(place as u32);
+        }
     }
 
     /// Lets go of the entry at `place`, which `places` has no more. O(1).
     fn release(&mut self, place: u32) {
-        self.unlink(place);
         let slot = &mut self.slots[place as usize];
-        slot.older = std::mem::replace(&mut self.free, place);
+        slot.meta = std::mem::replace(&mut self.free, place);
         let entry = slot.entry.take();
         self.held -= entry.map_or(0, |entry| entry.bytes());
     }
@@ -434,7 +518,6 @@ mod tests {
     #[test]
     fn a_range_that_the_text_does_not_have_is_an_empty_run() {
         let (font, mut cache) = (font(2), ShapeCache::new());
-        let empty = std::mem::size_of_val(&cache.slots[0]);
         #[expect(clippy::reversed_empty_ranges)]
         for range in [1..2, 0..9, 5..4, 9..9] {
             let run = Run {
@@ -443,7 +526,7 @@ mod tests {
             };
             assert_eq!(cache.shape(&font, &run, &[]).glyphs, []);
         }
-        assert_eq!(cache.bytes(), empty);
+        assert_eq!(cache.bytes(), 0);
     }
 
     /// What [`ShapeCache::bytes`] says, counted entry by entry.

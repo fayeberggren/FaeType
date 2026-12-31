@@ -683,6 +683,17 @@ impl Recipe {
             .filter(move |its| its.glyphs & bit != 0 && its.spans(glyph))
     }
 
+    /// Whether any entry, step, or positioning fallback can observe another glyph
+    /// or cluster. O(entries).
+    fn has_cross(&self) -> bool {
+        self.kern
+            || self.beside
+            || (!self.mark && self.shaper == Shaper::Hebrew)
+            || self.part.last.is_some()
+            || !self.steps.is_empty()
+            || self.entries.iter().any(|entry| entry.crosses)
+    }
+
     /// The bytes that it holds.
     fn bytes(&self) -> usize {
         size_of_val(&self.entries[..])
@@ -727,6 +738,8 @@ struct Entry {
     pair: bool,
     /// Whether its subtables have strictly ascending, non-overlapping `[first, last]` ranges.
     disjoint: bool,
+    /// Whether any subtable can read another glyph or cluster.
+    crosses: bool,
     /// It is on where one of these is, or everywhere if this is 0.
     switches: u32,
     /// The bits of [`hidden`] that it steps over in its input.
@@ -753,6 +766,7 @@ impl Default for Entry {
             plain: false,
             pair: false,
             disjoint: false,
+            crosses: true,
             switches: 0,
             input: 0,
             around: 0,

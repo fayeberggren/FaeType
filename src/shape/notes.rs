@@ -45,10 +45,15 @@ pub(super) struct Notes {
     /// on that shows.
     pub changed: bool,
     from: u16,
-    /// How the glyphs stood from some of the entries on. If a try of the entry before
-    /// took or made several at once, their `advance` says which one of these each is,
-    /// else it is 0.
-    stood: Vec<(u16, Vec<Record>)>,
+    /// Whether the active recipe has any entry, step, or positioning fallback
+    /// that can observe another glyph or cluster, computed once on first snapshot.
+    has_cross: Option<bool>,
+    /// Flat slab of glyph snapshots taken before entries. If a try of the entry
+    /// before took or made several at once, `advance` says which one of these each
+    /// is, else it is 0.
+    stood_records: Vec<Record>,
+    /// `(entry, start, end)` spans into `stood_records`.
+    stood_spans: Vec<(u16, u32, u32)>,
     /// Such tries since the last of `stood`: the first place, how many glyphs they
     /// made and how many they took.
     takes: Vec<[usize; 3]>,
@@ -98,7 +103,9 @@ impl Notes {
             strays: Cell::new(false),
             changed: false,
             from: 0,
-            stood: Vec::new(),
+            has_cross: None,
+            stood_records: Vec::new(),
+            stood_spans: Vec::new(),
             takes: Vec::new(),
         }
     }
@@ -143,7 +150,7 @@ impl Notes {
 
     /// How many rows of glyphs are noted.
     pub fn rows(&self) -> usize {
-        self.stood.len()
+        self.stood_spans.len()
     }
 
     /// Begins a try at the glyph at `own`, which may stay `inside` its syllable.
@@ -261,7 +268,8 @@ impl Notes {
     /// differs in it. O(kept rows × (log glyphs + count²)).
     pub fn stood(&self, bytes: Range<u32>, last: bool, count: usize, side: &mut Vec<u8>) {
         let mut before: &[Record] = &[];
-        for (entry, row) in &self.stood {
+        for &(entry, start, end) in &self.stood_spans {
+            let row = &self.stood_records[start as usize..end as usize];
             // Inside a piece they can stand in another order than the text's.
             let [from, to] = [bytes.start, bytes.end]
                 .map(|cluster| row.partition_point(|its| its.cluster < cluster));
@@ -275,7 +283,7 @@ impl Notes {
                     && shown(new, glyphs) == shown(old, before)
             };
             if glyphs.len() != before.len() || !glyphs.iter().zip(before).all(stays) {
-                write(side, u32::from(*entry));
+                write(side, u32::from(entry));
                 write(side, glyphs.len() as u32);
                 for (place, glyph) in glyphs.iter().enumerate() {
                     write(side, glyph.advance as u32);
@@ -297,31 +305,54 @@ impl Notes {
 }
 
 /// Notes how the glyphs of a run that is learnt from stand, if they have changed, before
-/// what changes them again for the entries from `from` on. If that is as before, nothing
-/// may ask in between. O(glyphs) for a change, else O(1).
+/// what changes them again for the entries from `from` on. Skips snapshotting entirely
+/// when no entry, step, or positioning fallback in the recipe can look across a glyph
+/// or cluster. O(glyphs) for a change, else O(1).
 #[inline(never)]
 pub(super) fn stand(job: &mut Job, from: u16) {
+    let recipe = job.recipe;
     let row = &mut job.row;
     let count = row.len();
     let Some(notes) = row.notes.as_mut().filter(|notes| notes.from != from) else {
         return;
     };
     let entry = replace(&mut notes.from, from);
-    if take(&mut notes.changed) && notes.has_room(count) {
-        let glyph = |place| Record {
-            cluster: row.cluster(place),
+    if !take(&mut notes.changed) {
+        return;
+    }
+    let has_cross = *notes.has_cross.get_or_insert_with(|| recipe.has_cross());
+    if !has_cross {
+        notes.takes.clear();
+        return;
+    }
+    if !notes.has_room(count) {
+        return;
+    }
+    let mut records = take(&mut notes.stood_records);
+    let start = records.len();
+    if records.is_empty() {
+        // Most shaped runs take several snapshots; avoid repeated small doublings.
+        records.reserve(count.saturating_mul(4));
+    } else {
+        records.reserve(count);
+    }
+    for place in 0..count {
+        let cluster = row.cluster(place);
+        records.push(Record {
+            cluster,
             advance: 0,
             ..row[place]
-        };
-        let mut glyphs: Vec<_> = (0..count).map(glyph).collect();
-        let notes = row.notes.as_mut().expect("the notes");
-        for [place, made, taken] in notes.takes.drain(..) {
-            for (number, glyph) in glyphs[place..].iter_mut().take(made).enumerate() {
-                glyph.advance = i32::from_be_bytes([1, number as u8, made as u8, taken as u8]);
-            }
-        }
-        notes.stood.push((entry, glyphs));
+        });
     }
+    let notes = row.notes.as_mut().expect("the notes");
+    for [place, made, taken] in notes.takes.drain(..) {
+        for (number, glyph) in records[start + place..].iter_mut().take(made).enumerate() {
+            glyph.advance = i32::from_be_bytes([1, number as u8, made as u8, taken as u8]);
+        }
+    }
+    let end = records.len();
+    notes.stood_records = records;
+    notes.stood_spans.push((entry, start as u32, end as u32));
 }
 
 /// Appends `number`, 7 bits a byte from the lowest ones on. O(1).
@@ -385,12 +416,19 @@ mod tests {
             },
             ..Record::default()
         };
+        let push = |notes: &mut Notes, entry: u16, records: &[Record]| {
+            let start = notes.stood_records.len();
+            notes.stood_records.extend_from_slice(records);
+            notes
+                .stood_spans
+                .push((entry, start as u32, notes.stood_records.len() as u32));
+        };
         let mut same_1 = Notes::new(2);
-        same_1.stood.push((0, vec![rec(1), rec(1)]));
+        push(&mut same_1, 0, &[rec(1), rec(1)]);
         let mut same_5 = Notes::new(2);
-        same_5.stood.push((0, vec![rec(5), rec(5)]));
+        push(&mut same_5, 0, &[rec(5), rec(5)]);
         let mut diff = Notes::new(2);
-        diff.stood.push((0, vec![rec(5), rec(6)]));
+        push(&mut diff, 0, &[rec(5), rec(6)]);
         let encode = |notes: &Notes| {
             let mut out = Vec::new();
             notes.stood(0..1, false, 2, &mut out);
