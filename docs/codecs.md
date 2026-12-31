@@ -64,31 +64,35 @@ bit.
 
 ### Encoders
 
-`to_zlib` turns its input into literals and backward copies in a single pass
-with 1-step lazy lookahead; `to_brotli` runs a two-stage `SingleDpBigFast`
-pipeline over 1 MiB meta-blocks:
+`to_zlib` runs `Chain64 1DP(GreedyCalib)` over 64 KiB super-blocks; `to_brotli`
+runs a two-stage `SingleDpBigFast` pipeline over 1 MiB meta-blocks:
 
-1. **Matches.** `to_zlib` uses a reusable epoch-stamped 3-byte direct probe plus
-   a 4-byte hash chain (so WOFF compresses successive tables without clearing
-   hash tables between them). `to_brotli` uses cache-line-aligned `BigPacked`
-   `(tag | pos)` buckets (`32k × 16-way` 4-byte and `64k × 8-way` 6-byte,
-   scanned with runtime-dispatched AVX2 or a scalar fallback) plus a 2-way
-   3-byte hash table.
-2. **Choice.** `to_zlib` uses 1-step lazy matching and splits blocks where
-   separate Huffman trees save bits. `to_brotli` runs a lightweight O(1)
-   prefix-scored lazy Pass 1 to calibrate 8-context literal costs strictly from
-   actual unmatched literals, exact `Distance::new(d, postfix, direct)` symbol
-   costs across four presets (`(0, 0)`, `(0, 15)`, `(1, 0)`, `(2, 0)`), and
-   factored+empirical command costs, followed by one L1d-resident forward DP
-   pass (`16 KiB` `dp_cost` SoA array) over `recent[0..4]`.
+1. **Matches.** `to_zlib` uses a reusable epoch-stamped 2-way 3-byte hash table
+   plus an L2-resident `192 KiB` 4-byte `u16`-delta hash chain (`32k` heads +
+   `32k` delta links, 64 links max) reused across WOFF tables without clearing,
+   filling a 3-match Pareto cache (`DefCache3`). `to_brotli` uses
+   cache-line-aligned `BigPacked` `(tag | pos)` buckets (`32k × 16-way` 4-byte
+   and `64k × 8-way` 6-byte, scanned with runtime-dispatched AVX2 or a scalar
+   fallback) plus a 2-way 3-byte hash table.
+2. **Choice.** `to_zlib` calibrates Huffman costs from an inline greedy pass
+   and runs one forward DP pass (full sub-lengths up to 14 bytes), then merges
+   1.024-token pieces into entropy-optimal blocks. `to_brotli` runs a
+   lightweight O(1) prefix-scored lazy Pass 1 to calibrate 8-context literal
+   costs strictly from actual unmatched literals, exact
+   `Distance::new(d, postfix, direct)` symbol costs across four presets
+   (`(0, 0)`, `(0, 15)`, `(1, 0)`, `(2, 0)`), and factored+empirical command
+   costs, followed by one L1d-resident forward DP pass (`16 KiB` `dp_cost` SoA
+   array) over `recent[0..4]`.
 3. **Codes.** Stretches with alike statistics share a prefix code (command
    splitting uses a calibrated 280-bit header estimate), literal context modes
    select `UTF8` vs `Signed` by ASCII ratio, and contexts cluster into shared
    trees using exact descending order with a 16-bin coarse filter and
-   cross-entropy minor-context assignment. `to_brotli` picks exact-MDL
-   Kraft-bridged RLE Huffman code lengths; `fast_code_lengths` uses
-   `MaybeUninit` and deterministic `(count, sym)` sorting. Canonical
-   bit-reversed codes emit through a branchless 64-bit bit buffer.
+   cross-entropy minor-context assignment. `to_zlib` compares raw and
+   RLE-smoothed dynamic Huffman costs (plus fixed and stored blocks);
+   `to_brotli` picks exact-MDL Kraft-bridged RLE Huffman code lengths;
+   `fast_code_lengths` uses `MaybeUninit` and deterministic `(count, sym)`
+   sorting. Canonical bit-reversed codes emit through a branchless 64-bit bit
+   buffer.
 
 Both take O(n) time for n bytes. All decisions are deterministic integer
 operations, so the same input produces the same compressed bytes on every
