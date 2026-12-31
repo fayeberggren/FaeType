@@ -274,6 +274,61 @@ impl<'a> Drawing<'a, '_, '_, '_> {
                         if composite.group.mode == Mode::SourceOver {
                             region = region.intersect(&filtered.flow.window());
                         }
+                        // Flat-shape bypass for trivial whole-pixel `feOffset`
+                        // on a single solid fill: skip `Filtering`, `Running`,
+                        // intermediate `Tiles`, `settle`, and `BlendMoved`.
+                        if let Some((by, moved_window)) = filtered.flow.direct_move()
+                            && composite.group.mode == Mode::SourceOver
+                            && composite.clip.is_none()
+                            && mask.is_none()
+                            && composite.group.opacity >= 1.0
+                            && let [
+                                Step::Fill {
+                                    region: fill_reg,
+                                    shape,
+                                    shader: Shader::Solid(color),
+                                },
+                            ] = filtered.content.steps.as_slice()
+                        {
+                            let src_rect = fill_reg
+                                .intersect(&filtered.content.window)
+                                .intersect(&filtered.flow.source());
+                            if let (Some(sx0), Some(sy0), Some(sx1), Some(sy1)) = (
+                                src_rect.x0.checked_add(by[0]),
+                                src_rect.y0.checked_add(by[1]),
+                                src_rect.x1.checked_add(by[0]),
+                                src_rect.y1.checked_add(by[1]),
+                            ) {
+                                let hit = Bounds::new([sx0, sy0, sx1, sy1])
+                                    .intersect(&region)
+                                    .intersect(&moved_window);
+                                if !hit.is_empty() {
+                                    let onto = top(&mut layers, surface);
+                                    match shape {
+                                        None => self.cover(None, hit),
+                                        Some(shape) => {
+                                            let src_hit = Bounds::new([
+                                                hit.x0 - by[0],
+                                                hit.y0 - by[1],
+                                                hit.x1 - by[0],
+                                                hit.y1 - by[1],
+                                            ]);
+                                            self.cover.reset(hit);
+                                            let (out, stride) = self.cover.shape();
+                                            self.drawer.fill(
+                                                Kernel::chosen(),
+                                                shape,
+                                                &src_hit.raster(),
+                                                out,
+                                                stride,
+                                            );
+                                        }
+                                    }
+                                    onto.draw(Solid::new(*color), self.cover);
+                                }
+                                continue;
+                            }
+                        }
                         let filter = rows.filters[filtered.at].get_or_insert_with(|| {
                             Box::new(Filtering {
                                 images: Running::new(&filtered.flow),

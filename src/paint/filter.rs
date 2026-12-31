@@ -443,6 +443,16 @@ impl<'a> Flow<'a> {
         });
         self.start = floor(first.min().unwrap_or(0));
 
+        // Skip Phase 1b (blur+AlphaScale fusion) and Phase 2 (blur live-range
+        // splitting) when no node in this flow is a blur.
+        if !self
+            .nodes
+            .iter()
+            .any(|node| matches!(node.does, Does::Blur(..)))
+        {
+            return;
+        }
+
         let n = self.nodes.len();
         let last = n.saturating_sub(1);
         // Phase 1b: fuse a single-consumer `AlphaScale` `feColorMatrix` directly
