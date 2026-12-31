@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use super::super::{Error, Reader, Result, u16_at};
 use super::{Cff, Index, entries, first, first_font, leading, offset, op};
 use crate::geometry::{Affine, multiply};
-use crate::tables::glyph_names::{MAX_NAME, find_static, sort_indices};
+use crate::tables::glyph_names::{MAX_NAME, find_static, sort_indices, split_names};
 
 /// The glyph of each SID that Standard Encoding uses, 0 to 149, and 0 for
 /// one no glyph has, kept from the first `seac` on. Any two are equal, as
@@ -219,33 +219,47 @@ pub(crate) fn cids_of(data: &[u8]) -> Option<Cids> {
         return None;
     };
     let (top, strings, _) = first_font(data).ok()?;
-    let (mut charstrings_at, mut charset, mut collection) = (None, 0u32, None);
+    let (mut charstrings_at, mut charset, mut cid, mut collection) = (None, 0u32, false, None);
     for (op, operands) in entries(top) {
         match op {
             op::CHAR_STRINGS => charstrings_at = Some(offset(first(operands)).ok()?),
             op::CHARSET => charset = offset(first(operands)).ok()? as u32,
-            op::ROS => collection = leading(operands),
+            op::ROS => {
+                cid = true;
+                collection = leading(operands);
+            }
             op::CHARSTRING_TYPE if first(operands) != 2.0 => return None,
             _ => {}
         }
     }
-    let collection: [f64; 3] = collection?;
+    if !cid {
+        return None;
+    }
     let (charstrings, _) = Index::parse(data, charstrings_at?, false).ok()?;
     if charstrings.count == 0 {
         return None;
     }
     let string = |sid| string_by_sid(data, strings, sid);
-    let [registry, ordering, supplement] = collection;
+    let (registry, ordering, supplement) = match collection {
+        Some([registry, ordering, supplement]) => (
+            string(registry as u16),
+            string(ordering as u16),
+            supplement as u32,
+        ),
+        None => Default::default(),
+    };
     Some(Cids {
-        registry: string(registry as u16).to_vec(),
-        ordering: string(ordering as u16).to_vec(),
-        supplement: supplement as u32,
+        registry: registry.to_vec(),
+        ordering: ordering.to_vec(),
+        supplement,
         map: CidMap::parse(data, charstrings.count as u16, charset),
     })
 }
 
 /// Computes the 256-entry built-in encoding without heap allocations.
-/// Predefined encodings only touch SIDs `0..=378` (`< 391`).
+/// Predefined encodings only touch SIDs `0..=378` (`< 391`). O(r + min(g, 391))
+/// for r charset ranges and g glyphs in predefined encodings, O(1) for custom
+/// encodings without a supplement, else O(g + s) for s supplement entries.
 fn read_encoding_for(data: &[u8], count: u16, charset: u32, encoding: usize) -> [u16; 256] {
     let mut codes = [0u16; 256];
     let predefined = match encoding {
@@ -258,15 +272,18 @@ fn read_encoding_for(data: &[u8], count: u16, charset: u32, encoding: usize) -> 
     };
     let mut first_glyphs = [0u16; 391];
     fill_standard_sids(data, count, charset, &mut first_glyphs);
-    for (code, slot) in (0..=u8::MAX).zip(&mut codes) {
-        *slot = first_glyphs[usize::from(encoded_sid(predefined, code))];
+    for &(first, last, sid) in predefined {
+        for code in first..=last {
+            codes[usize::from(code)] = first_glyphs[usize::from(sid + u16::from(code - first))];
+        }
     }
     codes
 }
 
 /// Fills `first_glyphs[sid]` (for `1 <= sid < 391`) with the first glyph ID
 /// carrying that SID, skipping entire format 1/2/predefined ranges whose SIDs
-/// start at or above `first_glyphs.len()`. O(r + min(g, 391)) for r ranges.
+/// start at or above `first_glyphs.len()`. O(r + min(g, 391)) for r ranges
+/// (or O(g) for format 0).
 fn fill_standard_sids(data: &[u8], count: u16, charset: u32, first_glyphs: &mut [u16; 391]) {
     if count <= 1 {
         return;
@@ -278,10 +295,25 @@ fn fill_standard_sids(data: &[u8], count: u16, charset: u32, first_glyphs: &mut 
         1 => EXPERT,
         2 => EXPERT_SUBSET,
         at => {
-            let Ok(mut reader) = Reader::at(data, at as usize) else {
+            let at = at as usize;
+            let Some(&format) = data.get(at) else {
                 return;
             };
-            let Ok(format) = reader.u8() else {
+            if format == 0 {
+                let Some(bytes) = data.get(at + 1..) else {
+                    return;
+                };
+                let max_bytes = (total - 1) * 2;
+                let slice = &bytes[..bytes.len().min(max_bytes)];
+                for (i, &pair) in slice.as_chunks::<2>().0.iter().enumerate() {
+                    let sid = usize::from(u16::from_be_bytes(pair));
+                    if sid != 0 && sid < first_glyphs.len() && first_glyphs[sid] == 0 {
+                        first_glyphs[sid] = (i + 1) as u16;
+                    }
+                }
+                return;
+            }
+            let Ok(mut reader) = Reader::at(data, at + 1) else {
                 return;
             };
             while glyph < total {
@@ -289,7 +321,6 @@ fn fill_standard_sids(data: &[u8], count: u16, charset: u32, first_glyphs: &mut 
                     return;
                 };
                 let left = match format {
-                    0 => 0usize,
                     1 => match reader.u8() {
                         Ok(n) => usize::from(n),
                         Err(_) => return,
@@ -386,7 +417,7 @@ fn read_encoding_stack(
     let mut left = sup.iter().filter(|&&(_, sid)| sid != 0).count();
     if left > 0 {
         for_each_charset_cid(data, count, charset, cid, |glyph, sid| {
-            if glyph == 0 {
+            if glyph == 0 || sid == 0 {
                 return true;
             }
             for (i, &(_, want)) in sup.iter().enumerate() {
@@ -402,17 +433,6 @@ fn read_encoding_stack(
         codes[usize::from(code)] = resolved[i];
     }
     Ok(())
-}
-
-/// Calls `f(glyph, id)` for every glyph in the charset, stopping early when
-/// `f` returns `false`. O(g) worst case, O(1) heap.
-pub(crate) fn for_each_charset(
-    data: &[u8],
-    count: u16,
-    charset: u32,
-    f: impl FnMut(u16, u16) -> bool,
-) {
-    for_each_charset_cid(data, count, charset, false, f);
 }
 
 /// Calls `f(glyph, id)` for every glyph in the charset (handling CID-keyed
@@ -791,6 +811,8 @@ struct CidMap {
 }
 
 impl CidMap {
+    /// Parses a CID charset into sorted runs. O(r log r) for r charset runs
+    /// (or O(g log g) for g format-0 glyphs).
     fn parse(data: &[u8], count: u16, charset: u32) -> CidMap {
         let runs = CharsetRuns::parse_cid(data, count, charset, true);
         let mut by_cid: Vec<(u16, u16, u16)> = match &runs.kind {
@@ -831,11 +853,15 @@ impl CidMap {
         }
     }
 
+    /// Returns the CID of `glyph`. O(log r) for r charset runs, O(1) for
+    /// format 0.
     #[inline]
     fn cid(&self, glyph: u16) -> Option<u16> {
         self.runs.id_of(glyph)
     }
 
+    /// Returns the first glyph mapped to `cid`. O(log r) for r disjoint runs,
+    /// O(r) when runs overlap.
     fn glyph(&self, cid: u16) -> Option<u16> {
         if self.runs.covered == 0 {
             return None;
@@ -866,6 +892,8 @@ impl CidMap {
 }
 
 impl PartialEq for CidMap {
+    /// Compares logical glyph-to-CID mappings. O(r) when both use identical
+    /// run/list encoding, else O(g log r) for g covered glyphs and r runs.
     fn eq(&self, other: &Self) -> bool {
         if self.runs.covered != other.runs.covered {
             return false;
@@ -1194,399 +1222,7 @@ const EXPERT_SUBSET: &[(u16, u16)] = &[
 
 /// The 391 standard CFF strings of SIDs 0 to 390 (TN 5176, appendix A) as a
 /// compile-time byte-slice table.
-pub(crate) const STANDARD_NAMES: [&[u8]; 391] = [
-    b".notdef",
-    b"space",
-    b"exclam",
-    b"quotedbl",
-    b"numbersign",
-    b"dollar",
-    b"percent",
-    b"ampersand",
-    b"quoteright",
-    b"parenleft",
-    b"parenright",
-    b"asterisk",
-    b"plus",
-    b"comma",
-    b"hyphen",
-    b"period",
-    b"slash",
-    b"zero",
-    b"one",
-    b"two",
-    b"three",
-    b"four",
-    b"five",
-    b"six",
-    b"seven",
-    b"eight",
-    b"nine",
-    b"colon",
-    b"semicolon",
-    b"less",
-    b"equal",
-    b"greater",
-    b"question",
-    b"at",
-    b"A",
-    b"B",
-    b"C",
-    b"D",
-    b"E",
-    b"F",
-    b"G",
-    b"H",
-    b"I",
-    b"J",
-    b"K",
-    b"L",
-    b"M",
-    b"N",
-    b"O",
-    b"P",
-    b"Q",
-    b"R",
-    b"S",
-    b"T",
-    b"U",
-    b"V",
-    b"W",
-    b"X",
-    b"Y",
-    b"Z",
-    b"bracketleft",
-    b"backslash",
-    b"bracketright",
-    b"asciicircum",
-    b"underscore",
-    b"quoteleft",
-    b"a",
-    b"b",
-    b"c",
-    b"d",
-    b"e",
-    b"f",
-    b"g",
-    b"h",
-    b"i",
-    b"j",
-    b"k",
-    b"l",
-    b"m",
-    b"n",
-    b"o",
-    b"p",
-    b"q",
-    b"r",
-    b"s",
-    b"t",
-    b"u",
-    b"v",
-    b"w",
-    b"x",
-    b"y",
-    b"z",
-    b"braceleft",
-    b"bar",
-    b"braceright",
-    b"asciitilde",
-    b"exclamdown",
-    b"cent",
-    b"sterling",
-    b"fraction",
-    b"yen",
-    b"florin",
-    b"section",
-    b"currency",
-    b"quotesingle",
-    b"quotedblleft",
-    b"guillemotleft",
-    b"guilsinglleft",
-    b"guilsinglright",
-    b"fi",
-    b"fl",
-    b"endash",
-    b"dagger",
-    b"daggerdbl",
-    b"periodcentered",
-    b"paragraph",
-    b"bullet",
-    b"quotesinglbase",
-    b"quotedblbase",
-    b"quotedblright",
-    b"guillemotright",
-    b"ellipsis",
-    b"perthousand",
-    b"questiondown",
-    b"grave",
-    b"acute",
-    b"circumflex",
-    b"tilde",
-    b"macron",
-    b"breve",
-    b"dotaccent",
-    b"dieresis",
-    b"ring",
-    b"cedilla",
-    b"hungarumlaut",
-    b"ogonek",
-    b"caron",
-    b"emdash",
-    b"AE",
-    b"ordfeminine",
-    b"Lslash",
-    b"Oslash",
-    b"OE",
-    b"ordmasculine",
-    b"ae",
-    b"dotlessi",
-    b"lslash",
-    b"oslash",
-    b"oe",
-    b"germandbls",
-    b"onesuperior",
-    b"logicalnot",
-    b"mu",
-    b"trademark",
-    b"Eth",
-    b"onehalf",
-    b"plusminus",
-    b"Thorn",
-    b"onequarter",
-    b"divide",
-    b"brokenbar",
-    b"degree",
-    b"thorn",
-    b"threequarters",
-    b"twosuperior",
-    b"registered",
-    b"minus",
-    b"eth",
-    b"multiply",
-    b"threesuperior",
-    b"copyright",
-    b"Aacute",
-    b"Acircumflex",
-    b"Adieresis",
-    b"Agrave",
-    b"Aring",
-    b"Atilde",
-    b"Ccedilla",
-    b"Eacute",
-    b"Ecircumflex",
-    b"Edieresis",
-    b"Egrave",
-    b"Iacute",
-    b"Icircumflex",
-    b"Idieresis",
-    b"Igrave",
-    b"Ntilde",
-    b"Oacute",
-    b"Ocircumflex",
-    b"Odieresis",
-    b"Ograve",
-    b"Otilde",
-    b"Scaron",
-    b"Uacute",
-    b"Ucircumflex",
-    b"Udieresis",
-    b"Ugrave",
-    b"Yacute",
-    b"Ydieresis",
-    b"Zcaron",
-    b"aacute",
-    b"acircumflex",
-    b"adieresis",
-    b"agrave",
-    b"aring",
-    b"atilde",
-    b"ccedilla",
-    b"eacute",
-    b"ecircumflex",
-    b"edieresis",
-    b"egrave",
-    b"iacute",
-    b"icircumflex",
-    b"idieresis",
-    b"igrave",
-    b"ntilde",
-    b"oacute",
-    b"ocircumflex",
-    b"odieresis",
-    b"ograve",
-    b"otilde",
-    b"scaron",
-    b"uacute",
-    b"ucircumflex",
-    b"udieresis",
-    b"ugrave",
-    b"yacute",
-    b"ydieresis",
-    b"zcaron",
-    b"exclamsmall",
-    b"Hungarumlautsmall",
-    b"dollaroldstyle",
-    b"dollarsuperior",
-    b"ampersandsmall",
-    b"Acutesmall",
-    b"parenleftsuperior",
-    b"parenrightsuperior",
-    b"twodotenleader",
-    b"onedotenleader",
-    b"zerooldstyle",
-    b"oneoldstyle",
-    b"twooldstyle",
-    b"threeoldstyle",
-    b"fouroldstyle",
-    b"fiveoldstyle",
-    b"sixoldstyle",
-    b"sevenoldstyle",
-    b"eightoldstyle",
-    b"nineoldstyle",
-    b"commasuperior",
-    b"threequartersemdash",
-    b"periodsuperior",
-    b"questionsmall",
-    b"asuperior",
-    b"bsuperior",
-    b"centsuperior",
-    b"dsuperior",
-    b"esuperior",
-    b"isuperior",
-    b"lsuperior",
-    b"msuperior",
-    b"nsuperior",
-    b"osuperior",
-    b"rsuperior",
-    b"ssuperior",
-    b"tsuperior",
-    b"ff",
-    b"ffi",
-    b"ffl",
-    b"parenleftinferior",
-    b"parenrightinferior",
-    b"Circumflexsmall",
-    b"hyphensuperior",
-    b"Gravesmall",
-    b"Asmall",
-    b"Bsmall",
-    b"Csmall",
-    b"Dsmall",
-    b"Esmall",
-    b"Fsmall",
-    b"Gsmall",
-    b"Hsmall",
-    b"Ismall",
-    b"Jsmall",
-    b"Ksmall",
-    b"Lsmall",
-    b"Msmall",
-    b"Nsmall",
-    b"Osmall",
-    b"Psmall",
-    b"Qsmall",
-    b"Rsmall",
-    b"Ssmall",
-    b"Tsmall",
-    b"Usmall",
-    b"Vsmall",
-    b"Wsmall",
-    b"Xsmall",
-    b"Ysmall",
-    b"Zsmall",
-    b"colonmonetary",
-    b"onefitted",
-    b"rupiah",
-    b"Tildesmall",
-    b"exclamdownsmall",
-    b"centoldstyle",
-    b"Lslashsmall",
-    b"Scaronsmall",
-    b"Zcaronsmall",
-    b"Dieresissmall",
-    b"Brevesmall",
-    b"Caronsmall",
-    b"Dotaccentsmall",
-    b"Macronsmall",
-    b"figuredash",
-    b"hypheninferior",
-    b"Ogoneksmall",
-    b"Ringsmall",
-    b"Cedillasmall",
-    b"questiondownsmall",
-    b"oneeighth",
-    b"threeeighths",
-    b"fiveeighths",
-    b"seveneighths",
-    b"onethird",
-    b"twothirds",
-    b"zerosuperior",
-    b"foursuperior",
-    b"fivesuperior",
-    b"sixsuperior",
-    b"sevensuperior",
-    b"eightsuperior",
-    b"ninesuperior",
-    b"zeroinferior",
-    b"oneinferior",
-    b"twoinferior",
-    b"threeinferior",
-    b"fourinferior",
-    b"fiveinferior",
-    b"sixinferior",
-    b"seveninferior",
-    b"eightinferior",
-    b"nineinferior",
-    b"centinferior",
-    b"dollarinferior",
-    b"periodinferior",
-    b"commainferior",
-    b"Agravesmall",
-    b"Aacutesmall",
-    b"Acircumflexsmall",
-    b"Atildesmall",
-    b"Adieresissmall",
-    b"Aringsmall",
-    b"AEsmall",
-    b"Ccedillasmall",
-    b"Egravesmall",
-    b"Eacutesmall",
-    b"Ecircumflexsmall",
-    b"Edieresissmall",
-    b"Igravesmall",
-    b"Iacutesmall",
-    b"Icircumflexsmall",
-    b"Idieresissmall",
-    b"Ethsmall",
-    b"Ntildesmall",
-    b"Ogravesmall",
-    b"Oacutesmall",
-    b"Ocircumflexsmall",
-    b"Otildesmall",
-    b"Odieresissmall",
-    b"OEsmall",
-    b"Oslashsmall",
-    b"Ugravesmall",
-    b"Uacutesmall",
-    b"Ucircumflexsmall",
-    b"Udieresissmall",
-    b"Yacutesmall",
-    b"Thornsmall",
-    b"Ydieresissmall",
-    b"001.000",
-    b"001.001",
-    b"001.002",
-    b"001.003",
-    b"Black",
-    b"Bold",
-    b"Book",
-    b"Light",
-    b"Medium",
-    b"Regular",
-    b"Roman",
-    b"Semibold",
-];
+pub(crate) const STANDARD_NAMES: [&[u8]; 391] = split_names(STANDARD_STRINGS);
 
 /// Indices into [`STANDARD_NAMES`] sorted lexicographically at compile time.
 pub(crate) const STANDARD_SORTED: [u16; 391] = sort_indices(&STANDARD_NAMES);
@@ -1733,6 +1369,19 @@ mod tests {
         let (cff, table) = named(3, &[], &[]);
         let names = cff.glyph_names(&table).unwrap();
         assert_eq!(names, [&b".notdef"[..], b"space", b"exclam"]);
+    }
+
+    #[test]
+    fn supplement_skips_sid_zero_entries_in_hostile_charset() {
+        // Charset format 0: glyph 1 = SID 0, glyph 2 = SID 0, glyph 3 = SID 34 (A).
+        // Supplement: code 10 -> SID 0, code 11 -> SID 0, code 12 -> SID 34.
+        let charset = [0, 0, 0, 0, 0, 0, 34];
+        let encoding = [0x80, 0, 3, 10, 0, 0, 11, 0, 0, 12, 0, 34];
+        let (cff, table) = named(4, &charset, &encoding);
+        let codes = cff.encoding(&table).unwrap();
+        assert_eq!(codes[10], 0);
+        assert_eq!(codes[11], 0);
+        assert_eq!(codes[12], 3);
     }
 
     #[test]

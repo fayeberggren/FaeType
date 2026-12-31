@@ -83,7 +83,7 @@ pub struct Face {
     /// What takes the charstrings of each font of a CFF table without a
     /// `head` to font units, none where all are in font units.
     matrices: Vec<Affine>,
-    name_range: OnceLock<Option<Range<usize>>>,
+    name_range: OnceLock<Option<(Range<usize>, bool)>>,
     os2: OnceLock<Option<Os2>>,
     vertical: OnceLock<Option<Box<Vertical>>>,
     /// Parsed `fvar` and its byte range, loaded lazily without validating the
@@ -779,14 +779,21 @@ impl Face {
         }
     }
 
-    /// The string of name ID `id`. O(t + r + l) once for t tables, then
-    /// O(r + l) for r name records and l characters.
+    /// The string of name ID `id`. O(t + r) once for t tables and r records
+    /// to check sort order, then O(log r + l) for Windows English hits on
+    /// spec-sorted tables, else O(r + l).
     pub fn name(&self, id: u16) -> Option<String> {
-        let range = self
+        let (range, sorted) = self
             .name_range
-            .get_or_init(|| self.font().place(tag::NAME))
+            .get_or_init(|| {
+                let range = self.font().place(tag::NAME)?;
+                let sorted = name::is_sorted(&self.data[range.clone()]);
+                Some((range, sorted))
+            })
             .as_ref()?;
-        name::name(&self.data[range.clone()], id).ok().flatten()
+        name::name_sorted(&self.data[range.clone()], id, *sorted)
+            .ok()
+            .flatten()
     }
 
     /// The `cmap` subtable of `platform` and `encoding`, read by its own
@@ -802,15 +809,11 @@ impl Face {
     /// Calls `visit` with each character that the face maps and its glyph,
     /// as [`Face::glyph`] gives it, in no order and some maybe twice. O(s + n)
     /// for s segments or groups of `cmap` and n covered code points.
-    pub fn characters(&self, mut visit: impl FnMut(char, u16)) {
+    pub fn characters(&self, visit: impl FnMut(char, u16)) {
         let Some(table) = self.bytes(&self.cmap) else {
             return;
         };
-        cmap::characters(table, &self.choice, self.glyph_count, |c, glyph| {
-            if let Some(ch) = char::from_u32(c) {
-                visit(ch, glyph);
-            }
-        });
+        cmap::characters(table, &self.choice, self.glyph_count, visit);
     }
 
     /// The names of the glyphs, `None` for a face without any: those of a
@@ -1406,37 +1409,17 @@ impl Scratch {
         let mut outline = outline::Scratch::default();
         let mut work = Work::new(MAX_WORK);
         let trace = figure.trace();
-        let mut cff_scratch = outline::cff::Scratch::default();
-        let drawn = if let Some(cff) = &face.bare_cff {
-            let source = crate::outline::cff::Source {
-                data: &face.data,
-                cff,
-                store: None,
-                scalars: &[],
-            };
-            let mut pen = BareTrace::new(trace.pen(), face.head.units_per_em);
-            crate::outline::cff::outline_with(
-                &source,
-                p.glyph,
-                &mut outline.hints,
-                &mut cff_scratch,
-                &mut pen,
-                &mut work,
-            )
-            .map(|()| pen.pen.finish_unnumbered())
-        } else {
-            face.outlines.trace(
-                &face.data,
-                None,
-                |d| face.vmtx_in(d),
-                |d| face.gvar_in(d),
-                p.glyph,
-                &mut outline,
-                &mut work,
-                trace,
-                false,
-            )
-        };
+        let drawn = face.outlines.trace(
+            &face.data,
+            None,
+            |d| face.vmtx_in(d),
+            |d| face.gvar_in(d),
+            p.glyph,
+            &mut outline,
+            &mut work,
+            trace,
+            false,
+        );
         if drawn.is_ok() {
             let most = raster::max_fill(p.size);
             let _ = figure.finish(&to, FillRule::NonZero, most);
@@ -1807,13 +1790,18 @@ impl FaceInstance {
     /// What reading the instance's advances needs, found once for a caller
     /// that reads many, such as shaping. O(1).
     pub(crate) fn advances(&self) -> Advances<'_> {
+        static EMPTY_HMTX: [u8; 4] = [0; 4];
         let face = &self.0.face;
         let varied = self.varied();
         let bare_cff = face.bare_cff.is_some();
         let hvar = if varied { face.hvar() } else { None };
         Advances {
             instance: self,
-            table: face.hmtx(),
+            table: if bare_cff {
+                Metrics::checked(&EMPTY_HMTX, 1)
+            } else {
+                face.hmtx()
+            },
             glyph_count: face.glyph_count,
             plain: !varied && !bare_cff,
             vertical: false,
@@ -1889,7 +1877,19 @@ impl FaceInstance {
     /// sign the font gives them, as in HarfBuzz. O(log n + r) per metric.
     pub fn metrics(&self) -> FaceMetrics {
         let face = &self.0.face;
-        let vary = |value: i16, tag: &[u8; 4]| self.vary(value, tag);
+        let limit = self.limit();
+        let mvar = if self.varied() {
+            face.mvar()
+                .map(|mvar| (mvar, self.scalars(|its| &its.mvar, |_| Some(mvar.store))))
+        } else {
+            None
+        };
+        let vary = |value: i16, tag: &[u8; 4]| {
+            let delta = mvar
+                .as_ref()
+                .map_or(0.0, |(mvar, scalars)| mvar.delta(Tag::new(tag), scalars));
+            (f32::from(value) + delta).clamp(-limit, limit)
+        };
         let hhea = (face.hhea.ascender, face.hhea.descender, face.hhea.line_gap);
         let os2 = face.os2();
         let typo =
@@ -1907,8 +1907,8 @@ impl FaceInstance {
             .unwrap_or(chosen);
         FaceMetrics {
             units_per_em: face.head.units_per_em,
-            ascender: self.ascender(ascender),
-            descender: self.descender(descender),
+            ascender: vary(ascender, b"hasc").abs(),
+            descender: -vary(descender, b"hdsc").abs(),
             line_gap: vary(line_gap, b"hlgp"),
             x_height: os2.and_then(|os2| os2.x_height).map(|h| vary(h, b"xhgt")),
             cap_height: os2.and_then(|os2| os2.cap_height).map(|h| vary(h, b"cpht")),
@@ -2965,6 +2965,22 @@ pub mod tests {
         // A tuple that does not apply is not read, and one that does fails.
         assert_eq!(advances_and_draws(with(18, 0x8000, -0x4000)), (640.0, true));
         assert_eq!(advances_and_draws(with(18, 0x8000, 0x4000)), (500.0, false));
+    }
+
+    #[test]
+    fn bare_cff_advances_readers_work_in_debug_builds() {
+        let table = crate::container::cff::tests::boxes(vec![]).write();
+        let face = Arc::new(Face::parse(Cow::Owned(table), 0).unwrap());
+        let instance = FaceInstance::new(face, &[]);
+        let mut scratch = Scratch::default();
+        let across = instance.advances();
+        assert_eq!(across.get(0, &mut scratch), 600.0);
+        assert_eq!(across.get(1, &mut scratch), 600.0);
+        assert_eq!(across.get(2, &mut scratch), 450.0);
+        assert_eq!(across.get(3, &mut scratch), 0.0);
+        let down = instance.vertical_advances();
+        assert_eq!(down.get(0, &mut scratch), 1000.0);
+        assert_eq!(down.get(3, &mut scratch), 0.0);
     }
 
     #[test]

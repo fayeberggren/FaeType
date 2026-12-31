@@ -15,10 +15,10 @@ pub const USABLE_WITH_DARK_BACKGROUND: u32 = 0x0002;
 #[derive(Clone, Copy, Debug)]
 pub struct Cpal<'a> {
     data: &'a [u8],
+    indices: &'a [[u8; 2]],
+    records: &'a [[u8; 4]],
     entries: u16,
     palettes: u16,
-    records: u16,
-    records_at: usize,
     /// Version 1's palette types, palette labels, and entry labels
     /// arrays, offsets from the table's start, 0 for none.
     types_at: usize,
@@ -35,7 +35,7 @@ impl<'a> Cpal<'a> {
         let version = reader.u16()?;
         let entries = reader.u16()?;
         let palettes = reader.u16()?;
-        let records = reader.u16()?;
+        let record_count = reader.u16()?;
         let records_at = reader.u32()? as usize;
         if palettes == 0 || entries == 0 {
             return Err(Error::Malformed("empty CPAL"));
@@ -45,12 +45,12 @@ impl<'a> Cpal<'a> {
             .checked_add(2 * usize::from(palettes))
             .filter(|&end| end <= len)
             .ok_or(super::TRUNCATED)?;
-        if records_at
-            .checked_add(4 * usize::from(records))
-            .is_none_or(|end| end > len)
-        {
-            return Err(super::TRUNCATED);
-        }
+        let indices = data[12..idx_end].as_chunks::<2>().0;
+        let rec_end = records_at
+            .checked_add(4 * usize::from(record_count))
+            .filter(|&end| end <= len)
+            .ok_or(super::TRUNCATED)?;
+        let records = data[records_at..rec_end].as_chunks::<4>().0;
         let (mut types_at, mut labels_at, mut entry_labels_at) = (0, 0, 0);
         if version >= 1 {
             let v1 = slice(data, idx_end, 12)?;
@@ -69,10 +69,10 @@ impl<'a> Cpal<'a> {
         }
         Ok(Cpal {
             data,
+            indices,
+            records,
             entries,
             palettes,
-            records,
-            records_at,
             types_at,
             labels_at,
             entry_labels_at,
@@ -95,17 +95,12 @@ impl<'a> Cpal<'a> {
     /// record past its records. O(1).
     #[inline]
     pub fn color(&self, palette: u16, entry: u16) -> Option<[u8; 4]> {
-        if palette >= self.palettes || entry >= self.entries {
+        if entry >= self.entries {
             return None;
         }
-        let idx_at = 12 + 2 * usize::from(palette);
-        let &[hi, lo] = self.data.get(idx_at..)?.first_chunk::<2>()?;
-        let record = u32::from(u16::from_be_bytes([hi, lo])) + u32::from(entry);
-        if record >= u32::from(self.records) {
-            return None;
-        }
-        let at = self.records_at + 4 * record as usize;
-        let &[b, g, r, a] = self.data.get(at..)?.first_chunk::<4>()?;
+        let &[hi, lo] = self.indices.get(usize::from(palette))?;
+        let record = usize::from(u16::from_be_bytes([hi, lo])) + usize::from(entry);
+        let &[b, g, r, a] = self.records.get(record)?;
         Some([r, g, b, a])
     }
 

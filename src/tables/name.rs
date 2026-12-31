@@ -90,6 +90,58 @@ fn readable(platform: u16, encoding: u16) -> bool {
     matches!((platform, encoding), (3, 1 | 10) | (0, _) | (1, 0))
 }
 
+/// 64-bit sort key `(platform, encoding, language, name_id)` of a 12-byte
+/// `name` record. O(1).
+#[inline(always)]
+fn rec_key(rec: &[u8; 12]) -> u64 {
+    u64::from_be_bytes([
+        rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
+    ])
+}
+
+/// Checks whether a `name` table's records are sorted by `(platform, encoding,
+/// language, name_id)` as OpenType specifies. O(r) for r records.
+pub(crate) fn is_sorted(data: &[u8]) -> bool {
+    if data.len() < 6 {
+        return false;
+    }
+    let count = usize::from(u16::from_be_bytes([data[2], data[3]]));
+    let available = (data.len() - 6) / 12;
+    if count > available {
+        return false;
+    }
+    let records = data[6..6 + 12 * count].as_chunks::<12>().0;
+    records.windows(2).all(|w| rec_key(&w[0]) <= rec_key(&w[1]))
+}
+
+/// Binary-search variant of [`name`] for a table already known to be sorted by
+/// `(platform, encoding, language, name_id)`. Checks rank-0 Windows English
+/// `(3, 1, 0x409, id)` and `(3, 10, 0x409, id)` first, then falls back to the
+/// general linear scan for other ranks. O(log r + l) for Windows English hits,
+/// else O(r + l).
+pub(crate) fn name_sorted(data: &[u8], id: u16, sorted: bool) -> Result<Option<String>> {
+    if sorted {
+        let count = usize::from(u16::from_be_bytes([data[2], data[3]]));
+        let storage = usize::from(u16::from_be_bytes([data[4], data[5]]));
+        let records = data[6..6 + 12 * count].as_chunks::<12>().0;
+        for target_enc in [1u16, 10u16] {
+            let key =
+                (3u64 << 48) | (u64::from(target_enc) << 32) | (0x409u64 << 16) | u64::from(id);
+            let idx = records.partition_point(|r| rec_key(r) < key);
+            if let Some(rec) = records.get(idx)
+                && rec_key(rec) == key
+            {
+                let length = usize::from(rec_u16(rec, 8));
+                let start = storage + usize::from(rec_u16(rec, 10));
+                return Ok(data
+                    .get(start..start + length)
+                    .map(|bytes| decode(3, 0x409, bytes)));
+            }
+        }
+    }
+    name(data, id)
+}
+
 /// The string of name ID `id`: from the record of the lowest `rank`,
 /// the first of them; `None` when there is none or that record lies past
 /// the table. O(r + l) for r records and the string's l bytes.

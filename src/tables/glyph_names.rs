@@ -1,6 +1,8 @@
 //! Glyph names, both ways: those of a CFF font's charset, or else of `post`
 //! (OpenType 1.9.1, `post`).
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -85,24 +87,44 @@ pub(crate) fn find_static<const N: usize>(
     None
 }
 
+/// Splits a space-separated ASCII byte table into `N` byte slices at compile
+/// time with no duplication and no `unsafe`. O(len(s)) at compile time.
+pub(crate) const fn split_names<const N: usize>(s: &'static str) -> [&'static [u8]; N] {
+    let mut out: [&'static [u8]; N] = [&[]; N];
+    let mut rest = s.as_bytes();
+    let mut idx = 0;
+    while idx < N {
+        let mut end = 0;
+        while end < rest.len() && rest[end] != b' ' {
+            end += 1;
+        }
+        let (head, tail) = rest.split_at(end);
+        out[idx] = head;
+        rest = if tail.is_empty() {
+            tail
+        } else {
+            tail.split_at(1).1
+        };
+        idx += 1;
+    }
+    out
+}
+
 /// Compact open-addressed reverse map from glyph name bytes to first glyph ID.
-/// Stores `glyph + 1` in each slot (0 means empty), verifying against the
-/// underlying zero-copy name source.
+/// Stores `glyph + 1` in each slot (0 means empty), keyed with [`RandomState`]
+/// so hostile static fonts cannot force quadratic probing.
 #[derive(Clone, Debug)]
 struct ReverseMap {
+    hasher: RandomState,
     slots: Box<[u32]>,
     mask: usize,
 }
 
 impl ReverseMap {
-    /// FNV-1a 64-bit hash of `bytes`. O(|bytes|).
+    /// Keyed SipHash of `bytes`. O(|bytes|).
     #[inline]
-    fn hash(bytes: &[u8]) -> usize {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
-        h as usize
+    fn hash(&self, bytes: &[u8]) -> usize {
+        self.hasher.hash_one(bytes) as usize
     }
 
     /// Builds a reverse map for `count` glyphs using `name_of`. O(g × b) for g
@@ -111,8 +133,14 @@ impl ReverseMap {
         let cap = (usize::from(count).saturating_mul(4) / 3)
             .max(16)
             .next_power_of_two();
-        let mut slots = vec![0u32; cap].into_boxed_slice();
-        let mask = cap - 1;
+        let map = ReverseMap {
+            hasher: RandomState::new(),
+            slots: vec![0u32; cap].into_boxed_slice(),
+            mask: cap - 1,
+        };
+        let mut slots = map.slots;
+        let mask = map.mask;
+        let hasher = map.hasher;
         for glyph in 0..count {
             let Some(name) = name_of(glyph) else {
                 continue;
@@ -120,7 +148,7 @@ impl ReverseMap {
             if name.is_empty() || name.len() > MAX_NAME {
                 continue;
             }
-            let mut idx = Self::hash(name) & mask;
+            let mut idx = (hasher.hash_one(name) as usize) & mask;
             loop {
                 let entry = slots[idx];
                 if entry == 0 {
@@ -133,13 +161,17 @@ impl ReverseMap {
                 idx = (idx + 1) & mask;
             }
         }
-        ReverseMap { slots, mask }
+        ReverseMap {
+            hasher,
+            slots,
+            mask,
+        }
     }
 
     /// Finds the first glyph whose name equals `target`. O(1) expected.
     #[inline]
     fn get<'a>(&self, target: &[u8], name_of: impl Fn(u16) -> Option<&'a [u8]>) -> Option<u16> {
-        let mut idx = Self::hash(target) & self.mask;
+        let mut idx = self.hash(target) & self.mask;
         loop {
             let entry = self.slots[idx];
             if entry == 0 {
@@ -363,7 +395,10 @@ impl<'a> GlyphNames<'a> {
     }
 
     /// Raw name lookup for `glyph`, returning `None` if absent, empty, or
-    /// exceeding [`MAX_NAME`] (for CFF strings).
+    /// exceeding [`MAX_NAME`] (for CFF strings). O(1) for `post` v1/v2.5 and
+    /// standard names; O(r) on first CFF format 1/2 call and O(log r) for r
+    /// runs once indexed; O(k) for `post` v2 extra string index k on first
+    /// call and O(1) once indexed.
     fn name_raw(&self, glyph: u16) -> Option<&'a [u8]> {
         match &self.source {
             #[cfg(test)]
@@ -444,7 +479,10 @@ impl<'a> GlyphNames<'a> {
     }
 
     /// Single-pass zero-allocation reverse lookup for the first glyph named
-    /// `name`.
+    /// `name`, matching all duplicate standard and custom IDs so the lowest
+    /// glyph ID wins. O(g) for g glyphs in `post` v2/v2.5 and CFF format 0
+    /// (plus O(s) for s `post` v2 extra string bytes), or O(c + r) for c CFF
+    /// custom strings and r charset runs.
     fn glyph_scan(&self, name: &[u8]) -> Option<u16> {
         match &self.source {
             #[cfg(test)]
@@ -462,22 +500,35 @@ impl<'a> GlyphNames<'a> {
                 strings,
                 ..
             } => {
-                let target = match find_static(&MACINTOSH_NAMES, &MACINTOSH_SORTED, name) {
-                    Some(id) => id,
-                    None => {
-                        if name.len() > MAX_NAME {
-                            return None;
-                        }
-                        let extra_idx = post_find_string(strings, name)?;
-                        (MACINTOSH_NAMES.len() + extra_idx) as u16
+                if name.len() > MAX_NAME {
+                    return None;
+                }
+                let mut first = find_static(&MACINTOSH_NAMES, &MACINTOSH_SORTED, name);
+                let mut more: Vec<u16> = Vec::new();
+                post_find_all_strings(strings, name, |extra_idx| {
+                    let id = (MACINTOSH_NAMES.len() + extra_idx) as u16;
+                    if first.is_none() {
+                        first = Some(id);
+                    } else {
+                        more.push(id);
                     }
-                };
-                let needle = target.to_be_bytes();
+                });
+                let first = first?;
                 let chunks = indices.as_chunks::<2>().0;
                 let limit = usize::from(*count).min(chunks.len());
+                if more.is_empty() {
+                    let needle = first.to_be_bytes();
+                    return chunks[..limit]
+                        .iter()
+                        .position(|&pair| pair == needle)
+                        .map(|g| g as u16);
+                }
                 chunks[..limit]
                     .iter()
-                    .position(|&pair| pair == needle)
+                    .position(|&pair| {
+                        let id = u16::from_be_bytes(pair);
+                        id == first || more.contains(&id)
+                    })
                     .map(|g| g as u16)
             }
             Source::Post25 { count, moves } => {
@@ -499,30 +550,56 @@ impl<'a> GlyphNames<'a> {
                 if name.len() > MAX_NAME {
                     return None;
                 }
-                if let Some(sid) = cff::find_standard_sid(name) {
+                let mut first = cff::find_standard_sid(name);
+                let mut more: Vec<u16> = Vec::new();
+                let std_len = cff::STANDARD_NAMES.len() as u32;
+                let target_len = name.len();
+                for i in 0..strings.count {
+                    let Ok((start, end)) = strings.range(data, i) else {
+                        continue;
+                    };
+                    if end - start == target_len && &data[start..end] == name {
+                        let Ok(sid) = u16::try_from(std_len + i) else {
+                            break;
+                        };
+                        if first.is_none() {
+                            first = Some(sid);
+                        } else {
+                            more.push(sid);
+                        }
+                    }
+                }
+                let first = first?;
+                if more.is_empty() {
                     return if let Some(runs) = runs.get() {
+                        runs.glyph_of(first)
+                    } else {
+                        cff::charset_glyph_of(data, *count, *charset, first)
+                    };
+                }
+                let mut best = if let Some(runs) = runs.get() {
+                    runs.glyph_of(first)
+                } else {
+                    cff::charset_glyph_of(data, *count, *charset, first)
+                };
+                for sid in more {
+                    let found = if let Some(runs) = runs.get() {
                         runs.glyph_of(sid)
                     } else {
                         cff::charset_glyph_of(data, *count, *charset, sid)
                     };
-                }
-                let mut found = None;
-                cff::for_each_charset(data, *count, *charset, |glyph, sid| {
-                    if sid >= cff::STANDARD_NAMES.len() as u16
-                        && cff::string_by_sid(data, *strings, sid) == name
-                    {
-                        found = Some(glyph);
-                        return false;
+                    if let Some(g) = found {
+                        best = Some(best.map_or(g, |b| b.min(g)));
                     }
-                    true
-                });
-                found
+                }
+                best
             }
         }
     }
 
     /// Ensures CFF charset runs or `post` v2 extra string offsets are cached
     /// before building the reverse map so `name_raw` runs in O(1)/O(log r).
+    /// O(s) for s `post` v2 string bytes, or O(r)/O(g) for CFF charsets.
     fn warm_for_reverse(&self) {
         match &self.source {
             Source::Post2 { strings, extra, .. } => {
@@ -542,8 +619,10 @@ impl<'a> GlyphNames<'a> {
     }
 
     /// The glyph named `name`, the first of several, `None` when no glyph
-    /// is. The first lookup scans zero-copy (0 heap bytes); subsequent lookups
-    /// build and use a compact reverse index in O(1) expected time.
+    /// is. First call scans without heap allocation in O(g) (plus O(s) for
+    /// `post` v2 extra strings, or O(c + r) for c CFF custom strings and r
+    /// charset runs); second call builds the keyed reverse index in O(g × b)
+    /// for average name length b; later calls run in O(1) expected time.
     pub fn glyph(&self, name: &[u8]) -> Option<u16> {
         if name.is_empty() {
             return None;
@@ -595,23 +674,25 @@ fn post_string_walk(strings: &[u8], target: usize) -> Option<&[u8]> {
     None
 }
 
-/// Scans `strings` for the first Pascal string equal to `target`, returning
-/// its 0-based extra-string index. O(s) for s bytes of `strings`.
-fn post_find_string(strings: &[u8], target: &[u8]) -> Option<usize> {
+/// Scans `strings` for every Pascal string equal to `target`, invoking
+/// `on_match` with each 0-based extra-string index. O(s) for s bytes.
+fn post_find_all_strings(strings: &[u8], target: &[u8], mut on_match: impl FnMut(usize)) {
     let mut at = 0usize;
+    let target_len = target.len();
     for i in 0..MAX_POST_EXTRA {
-        let len = usize::from(*strings.get(at)?);
+        let Some(&raw_len) = strings.get(at) else {
+            return;
+        };
+        let len = usize::from(raw_len);
         let start = at + 1;
-        let end = start.checked_add(len)?;
-        if end > strings.len() {
-            return None;
-        }
-        if &strings[start..end] == target {
-            return Some(i);
+        let Some(end) = start.checked_add(len).filter(|&e| e <= strings.len()) else {
+            return;
+        };
+        if len == target_len && &strings[start..end] == target {
+            on_match(i);
         }
         at = end;
     }
-    None
 }
 
 /// Builds a compact array of byte offsets for every readable Pascal string in
@@ -683,266 +764,7 @@ pub(crate) fn post(data: &[u8], count: u16) -> Option<Vec<&[u8]>> {
 
 /// The 258 standard Macintosh glyph names (Apple, TrueType Reference Manual,
 /// `post`, format 1) as a compile-time byte-slice table.
-pub(crate) const MACINTOSH_NAMES: [&[u8]; 258] = [
-    b".notdef",
-    b".null",
-    b"nonmarkingreturn",
-    b"space",
-    b"exclam",
-    b"quotedbl",
-    b"numbersign",
-    b"dollar",
-    b"percent",
-    b"ampersand",
-    b"quotesingle",
-    b"parenleft",
-    b"parenright",
-    b"asterisk",
-    b"plus",
-    b"comma",
-    b"hyphen",
-    b"period",
-    b"slash",
-    b"zero",
-    b"one",
-    b"two",
-    b"three",
-    b"four",
-    b"five",
-    b"six",
-    b"seven",
-    b"eight",
-    b"nine",
-    b"colon",
-    b"semicolon",
-    b"less",
-    b"equal",
-    b"greater",
-    b"question",
-    b"at",
-    b"A",
-    b"B",
-    b"C",
-    b"D",
-    b"E",
-    b"F",
-    b"G",
-    b"H",
-    b"I",
-    b"J",
-    b"K",
-    b"L",
-    b"M",
-    b"N",
-    b"O",
-    b"P",
-    b"Q",
-    b"R",
-    b"S",
-    b"T",
-    b"U",
-    b"V",
-    b"W",
-    b"X",
-    b"Y",
-    b"Z",
-    b"bracketleft",
-    b"backslash",
-    b"bracketright",
-    b"asciicircum",
-    b"underscore",
-    b"grave",
-    b"a",
-    b"b",
-    b"c",
-    b"d",
-    b"e",
-    b"f",
-    b"g",
-    b"h",
-    b"i",
-    b"j",
-    b"k",
-    b"l",
-    b"m",
-    b"n",
-    b"o",
-    b"p",
-    b"q",
-    b"r",
-    b"s",
-    b"t",
-    b"u",
-    b"v",
-    b"w",
-    b"x",
-    b"y",
-    b"z",
-    b"braceleft",
-    b"bar",
-    b"braceright",
-    b"asciitilde",
-    b"Adieresis",
-    b"Aring",
-    b"Ccedilla",
-    b"Eacute",
-    b"Ntilde",
-    b"Odieresis",
-    b"Udieresis",
-    b"aacute",
-    b"agrave",
-    b"acircumflex",
-    b"adieresis",
-    b"atilde",
-    b"aring",
-    b"ccedilla",
-    b"eacute",
-    b"egrave",
-    b"ecircumflex",
-    b"edieresis",
-    b"iacute",
-    b"igrave",
-    b"icircumflex",
-    b"idieresis",
-    b"ntilde",
-    b"oacute",
-    b"ograve",
-    b"ocircumflex",
-    b"odieresis",
-    b"otilde",
-    b"uacute",
-    b"ugrave",
-    b"ucircumflex",
-    b"udieresis",
-    b"dagger",
-    b"degree",
-    b"cent",
-    b"sterling",
-    b"section",
-    b"bullet",
-    b"paragraph",
-    b"germandbls",
-    b"registered",
-    b"copyright",
-    b"trademark",
-    b"acute",
-    b"dieresis",
-    b"notequal",
-    b"AE",
-    b"Oslash",
-    b"infinity",
-    b"plusminus",
-    b"lessequal",
-    b"greaterequal",
-    b"yen",
-    b"mu",
-    b"partialdiff",
-    b"summation",
-    b"product",
-    b"pi",
-    b"integral",
-    b"ordfeminine",
-    b"ordmasculine",
-    b"Omega",
-    b"ae",
-    b"oslash",
-    b"questiondown",
-    b"exclamdown",
-    b"logicalnot",
-    b"radical",
-    b"florin",
-    b"approxequal",
-    b"Delta",
-    b"guillemotleft",
-    b"guillemotright",
-    b"ellipsis",
-    b"nonbreakingspace",
-    b"Agrave",
-    b"Atilde",
-    b"Otilde",
-    b"OE",
-    b"oe",
-    b"endash",
-    b"emdash",
-    b"quotedblleft",
-    b"quotedblright",
-    b"quoteleft",
-    b"quoteright",
-    b"divide",
-    b"lozenge",
-    b"ydieresis",
-    b"Ydieresis",
-    b"fraction",
-    b"currency",
-    b"guilsinglleft",
-    b"guilsinglright",
-    b"fi",
-    b"fl",
-    b"daggerdbl",
-    b"periodcentered",
-    b"quotesinglbase",
-    b"quotedblbase",
-    b"perthousand",
-    b"Acircumflex",
-    b"Ecircumflex",
-    b"Aacute",
-    b"Edieresis",
-    b"Egrave",
-    b"Iacute",
-    b"Icircumflex",
-    b"Idieresis",
-    b"Igrave",
-    b"Oacute",
-    b"Ocircumflex",
-    b"apple",
-    b"Ograve",
-    b"Uacute",
-    b"Ucircumflex",
-    b"Ugrave",
-    b"dotlessi",
-    b"circumflex",
-    b"tilde",
-    b"macron",
-    b"breve",
-    b"dotaccent",
-    b"ring",
-    b"cedilla",
-    b"hungarumlaut",
-    b"ogonek",
-    b"caron",
-    b"Lslash",
-    b"lslash",
-    b"Scaron",
-    b"scaron",
-    b"Zcaron",
-    b"zcaron",
-    b"brokenbar",
-    b"Eth",
-    b"eth",
-    b"Yacute",
-    b"yacute",
-    b"Thorn",
-    b"thorn",
-    b"minus",
-    b"multiply",
-    b"onesuperior",
-    b"twosuperior",
-    b"threesuperior",
-    b"onehalf",
-    b"onequarter",
-    b"threequarters",
-    b"franc",
-    b"Gbreve",
-    b"gbreve",
-    b"Idotaccent",
-    b"Scedilla",
-    b"scedilla",
-    b"Cacute",
-    b"cacute",
-    b"Ccaron",
-    b"ccaron",
-    b"dcroat",
-];
+pub(crate) const MACINTOSH_NAMES: [&[u8]; 258] = split_names(MACINTOSH);
 
 /// Indices into [`MACINTOSH_NAMES`] sorted lexicographically at compile time.
 pub(crate) const MACINTOSH_SORTED: [u16; 258] = sort_indices(&MACINTOSH_NAMES);
@@ -1111,5 +933,38 @@ mod tests {
         assert_eq!(cff_gn.glyph(b"dup"), Some(1));
         assert_eq!(cff_gn.glyph(b"A"), Some(4));
         assert_eq!(cff_gn.glyph(&[b'x'; 256]), None);
+    }
+
+    #[test]
+    fn duplicate_names_match_between_first_and_indexed_lookups() {
+        // post v2: glyph 1 = extra 258 ("A", duplicates Mac 36), glyph 2 = extra
+        // 259 ("dup"), glyph 3 = Mac 36 ("A"), glyph 4 = extra 260 ("dup").
+        let mut rest = Bytes::default();
+        rest.u16(5).u16(0).u16(258).u16(260).u16(36).u16(259);
+        rest.bytes(b"\x01A\x03dup\x03dup");
+        let data = table(0x20000, &rest.0);
+        let gn = GlyphNames::from_post(&data, 5).unwrap();
+        assert_eq!(gn.glyph(b"A"), Some(1));
+        assert_eq!(gn.glyph(b"A"), Some(1));
+        let gn2 = GlyphNames::from_post(&data, 5).unwrap();
+        assert_eq!(gn2.glyph(b"dup"), Some(2));
+        assert_eq!(gn2.glyph(b"dup"), Some(2));
+
+        // CFF format 0: glyph 1 = custom SID 391 ("A"), glyph 2 = custom SID 392
+        // ("z"), glyph 3 = std SID 34 ("A"), glyph 4 = custom SID 393 ("z").
+        let cff_data = super::super::cff::tests::Parts {
+            charstrings: vec![vec![14]; 5],
+            strings: vec![b"A".to_vec(), b"z".to_vec(), b"z".to_vec()],
+            charset: vec![0, 1, 135, 1, 137, 0, 34, 1, 136],
+            ..super::super::cff::tests::Parts::default()
+        }
+        .write();
+        let (count, charset, strings) = super::super::cff::naming_header(&cff_data).unwrap();
+        let cff_gn = GlyphNames::from_cff(&cff_data, count, charset, strings);
+        assert_eq!(cff_gn.glyph(b"A"), Some(1));
+        assert_eq!(cff_gn.glyph(b"A"), Some(1));
+        let cff_gn2 = GlyphNames::from_cff(&cff_data, count, charset, strings);
+        assert_eq!(cff_gn2.glyph(b"z"), Some(2));
+        assert_eq!(cff_gn2.glyph(b"z"), Some(2));
     }
 }

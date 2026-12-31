@@ -13,7 +13,7 @@ pub use naming::Cids;
 use naming::StandardGlyphs;
 pub(crate) use naming::{
     CharsetRuns, STANDARD_NAMES, STANDARD_STRINGS, Top, charset_glyph_of, charset_id_at, cids_of,
-    encoding_of, find_standard_sid, for_each_charset, naming_header, string_by_sid,
+    encoding_of, find_standard_sid, naming_header, string_by_sid,
 };
 
 use super::var::Store;

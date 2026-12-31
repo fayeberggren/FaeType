@@ -458,17 +458,17 @@ pub(crate) fn write_coverage(
     }
 }
 
-/// Single-pass enumeration of every `(code_point, glyph_id)` pair that
-/// [`glyph`] maps to a non-zero glyph below `glyph_count`, avoiding per-code-point
-/// binary searches. Ranges are visited monotonically without repeating
-/// overlapping malformed segments/groups. O(s + n) for s segments/groups and
-/// n covered code points.
+/// Single-pass enumeration of every valid Unicode scalar `(char, glyph_id)`
+/// pair that [`glyph`] maps to a non-zero glyph below `glyph_count`. Splits
+/// format 4/12 ranges around the surrogate block `0xD800..=0xDFFF` once per
+/// range so LLVM eliminates per-code-point surrogate checks. O(s + n) for s
+/// segments/groups and n covered code points.
 #[inline]
 pub(crate) fn characters(
     data: &[u8],
     choice: &Choice,
     glyph_count: u16,
-    mut visit: impl FnMut(u32, u16),
+    mut visit: impl FnMut(char, u16),
 ) {
     let Some((offset, format, how)) = choice.subtable else {
         return;
@@ -476,33 +476,39 @@ pub(crate) fn characters(
     let offset = offset as usize;
     match how {
         Encoding::Unicode => {
-            let _ = each_in(data, offset, format, glyph_count, &mut visit);
+            let _ = each_in_unicode(data, offset, format, glyph_count, &mut visit);
         }
         Encoding::Symbol => {
             let mut emit = |code: u32, gid: u16| {
-                visit(code, gid);
+                if let Some(ch) = char::from_u32(code) {
+                    visit(ch, gid);
+                }
                 if (0xf000..=0xf0ff).contains(&code) {
                     let mapped = code - 0xf000;
-                    if lookup(data, offset, format, mapped).unwrap_or(0) == 0 {
-                        visit(mapped, gid);
+                    if lookup(data, offset, format, mapped).unwrap_or(0) == 0
+                        && let Some(ch) = char::from_u32(mapped)
+                    {
+                        visit(ch, gid);
                     }
                 }
             };
             let _ = each_in(data, offset, format, glyph_count, &mut emit);
         }
         Encoding::SimplifiedArabic | Encoding::TraditionalArabic => {
-            let _ = each_in(data, offset, format, glyph_count, &mut visit);
+            let _ = each_in_unicode(data, offset, format, glyph_count, &mut visit);
             for &(c, _) in private_codes(how) {
                 let c = u32::from(c);
-                if let Some(gid) = glyph(data, choice, c).filter(|&g| g < glyph_count) {
-                    visit(c, gid);
+                if let Some(gid) = glyph(data, choice, c).filter(|&g| g < glyph_count)
+                    && let Some(ch) = char::from_u32(c)
+                {
+                    visit(ch, gid);
                 }
             }
         }
         Encoding::MacRoman => {
             let mut emit = |code: u32, gid: u16| {
                 if code <= 0xff {
-                    visit(u32::from(from_mac_roman(code as u8)), gid);
+                    visit(from_mac_roman(code as u8), gid);
                 }
             };
             let _ = each_in(data, offset, format, glyph_count, &mut emit);
@@ -512,19 +518,169 @@ pub(crate) fn characters(
                 if code <= 0xff
                     && let Some(c) = from_mac_turkish(code as u8)
                 {
-                    visit(c.into(), gid);
+                    visit(c, gid);
                 }
             };
             let _ = each_in(data, offset, format, glyph_count, &mut emit);
         }
         Encoding::MacAscii => {
             let mut emit = |code: u32, gid: u16| {
-                if code < 0x80 {
-                    visit(code, gid);
+                if code < 0x80
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    visit(ch, gid);
                 }
             };
             let _ = each_in(data, offset, format, glyph_count, &mut emit);
         }
+    }
+}
+
+/// Calls `visit(ch, gid)` for every contiguous non-surrogate subrange of
+/// `low..=high` (with `gid` incrementing by `step`), splitting once around
+/// `0xD800..=0xDFFF`. O(high - low + 1).
+#[inline(always)]
+fn emit_unicode_range(
+    low: u32,
+    high: u32,
+    first_gid: u16,
+    step: u16,
+    visit: &mut impl FnMut(char, u16),
+) {
+    if low > high {
+        return;
+    }
+    if high < 0xd800 {
+        let mut gid = first_gid;
+        for code in low..=high {
+            if let Some(ch) = char::from_u32(code) {
+                visit(ch, gid);
+            }
+            gid = gid.wrapping_add(step);
+        }
+    } else if low >= 0xe000 {
+        let mut gid = first_gid;
+        for code in low..=high.min(0x10_ffff) {
+            if let Some(ch) = char::from_u32(code) {
+                visit(ch, gid);
+            }
+            gid = gid.wrapping_add(step);
+        }
+    } else {
+        if low < 0xd800 {
+            let mut gid = first_gid;
+            for code in low..=0xd7ff {
+                if let Some(ch) = char::from_u32(code) {
+                    visit(ch, gid);
+                }
+                gid = gid.wrapping_add(step);
+            }
+        }
+        if high >= 0xe000 {
+            let skip = (0xe000 - low) as u16;
+            let mut gid = first_gid.wrapping_add(skip.wrapping_mul(step));
+            for code in 0xe000..=high.min(0x10_ffff) {
+                if let Some(ch) = char::from_u32(code) {
+                    visit(ch, gid);
+                }
+                gid = gid.wrapping_add(step);
+            }
+        }
+    }
+}
+
+/// Unicode-direct walk splitting format 4/12/13 ranges around surrogates.
+/// O(s + n) for s segments/groups and n mapped code points.
+#[inline]
+fn each_in_unicode(
+    data: &[u8],
+    offset: usize,
+    format: u16,
+    glyph_count: u16,
+    visit: &mut impl FnMut(char, u16),
+) -> Result<()> {
+    match format {
+        4 => {
+            let segments = usize::from(u16_at(data, offset + 6)? / 2);
+            let mut next = 0u32;
+            for index in 0..segments {
+                let segment = Segment::read(data, offset, segments, index)?;
+                let end = u32::from(segment_end(data, offset, index)?);
+                let start = u32::from(segment.start).max(next);
+                if start <= end {
+                    let delta = segment.delta;
+                    match segment.glyphs {
+                        None => {
+                            let (first, last) = (i64::from(start), i64::from(end));
+                            let (d, count) = (i64::from(delta), i64::from(glyph_count));
+                            for (shift, lo, hi) in [
+                                (d, first, last.min(0xffff - d)),
+                                (d - 0x1_0000, first.max(0x1_0000 - d), last),
+                            ] {
+                                let (lo, hi) = (lo.max(1 - shift), hi.min(count - 1 - shift));
+                                if lo <= hi {
+                                    let lo = lo as u32;
+                                    let gid = (lo as u16).wrapping_add(delta);
+                                    emit_unicode_range(lo, hi as u32, gid, 1, visit);
+                                }
+                            }
+                        }
+                        Some(glyphs_at) => {
+                            let count = (end - start + 1) as usize;
+                            let base = glyphs_at + 2 * usize::from(start as u16 - segment.start);
+                            let raw = slice(data, base, 2 * count)?;
+                            for (i, &pair) in raw.as_chunks::<2>().0.iter().enumerate() {
+                                let entry = u16::from_be_bytes(pair);
+                                if entry != 0 {
+                                    let gid = entry.wrapping_add(delta);
+                                    if gid != 0
+                                        && gid < glyph_count
+                                        && let Some(ch) = char::from_u32(start + i as u32)
+                                    {
+                                        visit(ch, gid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                next = next.max(end + 1);
+            }
+            Ok(())
+        }
+        12 | 13 => {
+            let groups = u32_at(data, offset + 12)? as usize;
+            let groups = slice(data, offset + 16, 12 * groups)?;
+            let count = u64::from(glyph_count);
+            let mut next = 0u64;
+            for group in groups.as_chunks::<12>().0 {
+                let words = group.as_chunks::<4>().0;
+                let [start, end, first] =
+                    [0, 1, 2].map(|at| u64::from(u32::from_be_bytes(words[at])));
+                let end = end.min(0x10_ffff);
+                let low = start.max(next);
+                next = next.max(end + 1);
+                if format == 12 {
+                    let from = start + 1u64.saturating_sub(first);
+                    let Some(to) = count.checked_sub(1 + first).map(|room| start + room) else {
+                        continue;
+                    };
+                    let (low, high) = (low.max(from), end.min(to));
+                    if low <= high {
+                        let gid = (first + (low - start)) as u16;
+                        emit_unicode_range(low as u32, high as u32, gid, 1, visit);
+                    }
+                } else if first != 0 && first < count && low <= end {
+                    emit_unicode_range(low as u32, end as u32, first as u16, 0, visit);
+                }
+            }
+            Ok(())
+        }
+        _ => each_in(data, offset, format, glyph_count, &mut |code, gid| {
+            if let Some(ch) = char::from_u32(code) {
+                visit(ch, gid);
+            }
+        }),
     }
 }
 
