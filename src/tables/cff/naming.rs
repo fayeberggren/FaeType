@@ -631,6 +631,102 @@ pub(crate) fn charset_glyph_of(data: &[u8], count: u16, charset: u32, target: u1
     None
 }
 
+/// Zero-allocation lookup of the first glyph having SID `first` or any SID in
+/// strictly ascending `sorted_more` in a single pass over the charset.
+/// O(r log k) for r format 1/2/predefined ranges and k = |sorted_more|, or
+/// O(g log k) for g format 0 glyphs.
+pub(crate) fn charset_glyph_of_any(
+    data: &[u8],
+    count: u16,
+    charset: u32,
+    first: u16,
+    sorted_more: &[u16],
+) -> Option<u16> {
+    if count == 0 {
+        return None;
+    }
+    if first == 0 {
+        return Some(0);
+    }
+    let total = usize::from(count);
+    let range_hit = |glyph: usize, r_first: u16, r_last: u16| -> Option<u16> {
+        let mut best: Option<usize> = None;
+        if first >= r_first && first <= r_last {
+            let g = glyph.saturating_add(usize::from(first - r_first));
+            if g < total {
+                best = Some(g);
+            }
+        }
+        let idx = sorted_more.partition_point(|&s| s < r_first);
+        if let Some(&s) = sorted_more.get(idx)
+            && s <= r_last
+        {
+            let g = glyph.saturating_add(usize::from(s - r_first));
+            if g < total {
+                best = Some(best.map_or(g, |b| b.min(g)));
+            }
+        }
+        best.map(|g| g as u16)
+    };
+    let predefined: &[(u16, u16)] = match charset {
+        0 => ISO_ADOBE,
+        1 => EXPERT,
+        2 => EXPERT_SUBSET,
+        at => {
+            let at = at as usize;
+            let format = *data.get(at)?;
+            match format {
+                0 => {
+                    let max_bytes = 2 * (total - 1);
+                    let bytes = data.get(at + 1..)?;
+                    let bytes = &bytes[..bytes.len().min(max_bytes)];
+                    return bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .position(|&p| {
+                            let sid = u16::from_be_bytes(p);
+                            sid == first || sorted_more.binary_search(&sid).is_ok()
+                        })
+                        .map(|i| (i + 1) as u16);
+                }
+                1 | 2 => {
+                    let stride = if format == 1 { 3 } else { 4 };
+                    let mut pos = at + 1;
+                    let mut glyph = 1usize;
+                    while glyph < total {
+                        let r_first = u16_at(data, pos).ok()?;
+                        let left = if format == 1 {
+                            usize::from(*data.get(pos + 2)?)
+                        } else {
+                            usize::from(u16_at(data, pos + 2).ok()?)
+                        };
+                        let r_last = r_first.saturating_add(left as u16);
+                        if let Some(hit) = range_hit(glyph, r_first, r_last) {
+                            return Some(hit);
+                        }
+                        glyph = glyph.saturating_add(left + 1);
+                        pos += stride;
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    };
+    let mut glyph = 1usize;
+    for &(r_first, r_last) in predefined {
+        if glyph >= total {
+            break;
+        }
+        if let Some(hit) = range_hit(glyph, r_first, r_last) {
+            return Some(hit);
+        }
+        glyph += usize::from(r_last - r_first) + 1;
+    }
+    None
+}
+
 /// Compact parsed representation of a CFF charset for O(log r) `id_of` lookups
 /// without expanding 65.535-glyph ranges into a dense `Vec<u16>`.
 #[derive(Clone, Debug)]

@@ -480,9 +480,10 @@ impl<'a> GlyphNames<'a> {
 
     /// Single-pass zero-allocation reverse lookup for the first glyph named
     /// `name`, matching all duplicate standard and custom IDs so the lowest
-    /// glyph ID wins. O(g) for g glyphs in `post` v2/v2.5 and CFF format 0
-    /// (plus O(s) for s `post` v2 extra string bytes), or O(c + r) for c CFF
-    /// custom strings and r charset runs.
+    /// glyph ID wins. O(g log k) for g glyphs and k matching duplicate IDs in
+    /// `post` v2 and CFF format 0 (plus O(s) for s `post` v2 extra string
+    /// bytes), O(g) for `post` v2.5, or O(c + r log k) for c CFF custom strings
+    /// and r charset runs.
     fn glyph_scan(&self, name: &[u8]) -> Option<u16> {
         match &self.source {
             #[cfg(test)]
@@ -527,7 +528,7 @@ impl<'a> GlyphNames<'a> {
                     .iter()
                     .position(|&pair| {
                         let id = u16::from_be_bytes(pair);
-                        id == first || more.contains(&id)
+                        id == first || more.binary_search(&id).is_ok()
                     })
                     .map(|g| g as u16)
             }
@@ -577,22 +578,7 @@ impl<'a> GlyphNames<'a> {
                         cff::charset_glyph_of(data, *count, *charset, first)
                     };
                 }
-                let mut best = if let Some(runs) = runs.get() {
-                    runs.glyph_of(first)
-                } else {
-                    cff::charset_glyph_of(data, *count, *charset, first)
-                };
-                for sid in more {
-                    let found = if let Some(runs) = runs.get() {
-                        runs.glyph_of(sid)
-                    } else {
-                        cff::charset_glyph_of(data, *count, *charset, sid)
-                    };
-                    if let Some(g) = found {
-                        best = Some(best.map_or(g, |b| b.min(g)));
-                    }
-                }
-                best
+                cff::charset_glyph_of_any(data, *count, *charset, first, &more)
             }
         }
     }
@@ -619,10 +605,11 @@ impl<'a> GlyphNames<'a> {
     }
 
     /// The glyph named `name`, the first of several, `None` when no glyph
-    /// is. First call scans without heap allocation in O(g) (plus O(s) for
-    /// `post` v2 extra strings, or O(c + r) for c CFF custom strings and r
-    /// charset runs); second call builds the keyed reverse index in O(g × b)
-    /// for average name length b; later calls run in O(1) expected time.
+    /// is. First call scans in O(g log k) for g glyphs and k matching
+    /// duplicate IDs (plus O(s) for `post` v2 extra strings, or O(c + r log k)
+    /// for c CFF custom strings and r charset runs); second call builds the
+    /// keyed reverse index in O(g × b) for average name length b; later calls
+    /// run in O(1) expected time.
     pub fn glyph(&self, name: &[u8]) -> Option<u16> {
         if name.is_empty() {
             return None;
@@ -966,5 +953,62 @@ mod tests {
         let cff_gn2 = GlyphNames::from_cff(&cff_data, count, charset, strings);
         assert_eq!(cff_gn2.glyph(b"z"), Some(2));
         assert_eq!(cff_gn2.glyph(b"z"), Some(2));
+    }
+
+    #[test]
+    fn duplicate_names_with_many_candidates_return_lowest_glyph() {
+        const DUPS: usize = 1024;
+        // post v2: 1.024 extra strings all named "x"; glyph 1..=1024 use high
+        // indices first so only the last matches a low glyph ID.
+        let mut rest = Bytes::default();
+        rest.u16((DUPS + 1) as u16).u16(0);
+        for i in 0..DUPS {
+            rest.u16((MACINTOSH_NAMES.len() + DUPS - 1 - i) as u16);
+        }
+        for _ in 0..DUPS {
+            rest.bytes(b"\x01x");
+        }
+        let data = table(0x20000, &rest.0);
+        let gn = GlyphNames::from_post(&data, (DUPS + 1) as u16).unwrap();
+        assert_eq!(gn.glyph(b"x"), Some(1));
+        assert_eq!(gn.glyph(b"x"), Some(1));
+        assert_eq!(gn.glyph(b"absent"), None);
+
+        // CFF format 2: 1.024 custom strings all named "x"; glyph 1..=1024 hold
+        // SID 391 + (DUPS - 1) down to 391, tested with >256 duplicate SIDs.
+        let mut charset = vec![0u8];
+        for i in 0..DUPS {
+            let sid = (391 + DUPS - 1 - i) as u16;
+            charset.extend(sid.to_be_bytes());
+        }
+        let cff_data = super::super::cff::tests::Parts {
+            charstrings: vec![vec![14]; DUPS + 1],
+            strings: vec![b"x".to_vec(); DUPS],
+            charset,
+            ..super::super::cff::tests::Parts::default()
+        }
+        .write();
+        let (count, charset_off, strings) = super::super::cff::naming_header(&cff_data).unwrap();
+        let cff_gn = GlyphNames::from_cff(&cff_data, count, charset_off, strings);
+        assert_eq!(cff_gn.glyph(b"x"), Some(1));
+        assert_eq!(cff_gn.glyph(b"x"), Some(1));
+        assert_eq!(cff_gn.glyph(b"absent"), None);
+
+        // CFF format 2 range charset with >256 duplicate SIDs: glyph 1..=DUPS
+        // cover SID 391..=391+DUPS-1 in one range.
+        let mut f2 = vec![2u8];
+        f2.extend(391u16.to_be_bytes());
+        f2.extend(((DUPS - 1) as u16).to_be_bytes());
+        let cff_f2 = super::super::cff::tests::Parts {
+            charstrings: vec![vec![14]; DUPS + 1],
+            strings: vec![b"x".to_vec(); DUPS],
+            charset: f2,
+            ..super::super::cff::tests::Parts::default()
+        }
+        .write();
+        let (count, charset_off, strings) = super::super::cff::naming_header(&cff_f2).unwrap();
+        let cff_gn2 = GlyphNames::from_cff(&cff_f2, count, charset_off, strings);
+        assert_eq!(cff_gn2.glyph(b"x"), Some(1));
+        assert_eq!(cff_gn2.glyph(b"x"), Some(1));
     }
 }
