@@ -3621,3 +3621,195 @@ fn simd_offset_colormatrix_and_arithmetic_match_exact_semantics() {
         );
     }
 }
+
+/// Regression test for `#332`: a `4.096 × 4.096` picture with a wide
+/// `feDropShadow` (`σ = 341`) and a Figma-style `hardAlpha` + `feComposite(out)`
+/// shadow chain must render cleanly within `paint::MEMORY` (`64 MiB`) via
+/// live-range splitting and fused alpha-only `DropShadow`, with zero
+/// `Error::Memory`.
+#[test]
+fn wide_dropshadow_and_figma_chain_fit_memory_at_4096() {
+    use super::filter::{Filter, Input, Kind, Operator, Primitive};
+    let size = 4096u32;
+    let region = [0, 0, size as i32, size as i32];
+    let rect = rectangle(1024.0, 1024.0, 3072.0, 3072.0);
+
+    // 1. Explicit `Kind::DropShadow` with σ = 341 at 4.096 × 4.096.
+    let ds = Filter {
+        region,
+        primitives: vec![Primitive {
+            kind: Kind::DropShadow {
+                input: Input::Source,
+                sigma: [341.0, 341.0],
+                offset: [0.0, 16.0],
+                color: [0.0, 0.0, 0.0, 0.5],
+            },
+            subregion: region,
+            space: Space::Srgb,
+        }],
+    };
+    let ops = [
+        Op::Push(Group {
+            filter: Some(Arc::new(ds)),
+            ..Group::new(Mode::SourceOver)
+        }),
+        Op::Fill {
+            shape: Some(rect.clone()),
+            paint: Paint::Solid([0.9, 0.4, 0.2, 1.0]),
+        },
+        Op::Pop,
+    ];
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: size,
+        height: size,
+    };
+    let pic = execute(&ops, area, Space::Srgb, size as f32).expect("4096 DropShadow fits MEMORY");
+    let center = &pic.pixels[(2048 * size as usize + 2048) * 4..][..4];
+    assert!(center[3] == 255 && center[0] > 200, "center={center:?}");
+    let shadow_px = &pic.pixels[(3200 * size as usize + 2048) * 4..][..4];
+    assert!(
+        shadow_px[3] > 0 && shadow_px[3] < 255,
+        "shadow={shadow_px:?}"
+    );
+
+    // 2. Figma-style `hardAlpha` + `feOffset` + `feGaussianBlur(σ = 341)` +
+    //    `feComposite(out, in2=hardAlpha)` + tint + `feBlend(SourceGraphic)`.
+    let mut hard_alpha = [0.0f32; 20];
+    hard_alpha[18] = 127.0;
+    let mut tint = [0.0f32; 20];
+    tint[18] = 0.25;
+    let figma = Filter {
+        region,
+        primitives: vec![
+            Primitive {
+                kind: Kind::Flood {
+                    color: [0.0, 0.0, 0.0, 0.0],
+                },
+                subregion: region,
+                space: Space::Srgb,
+            },
+            Primitive {
+                kind: Kind::ColorMatrix {
+                    input: Input::SourceAlpha,
+                    matrix: hard_alpha,
+                },
+                subregion: region,
+                space: Space::Srgb,
+            },
+            Primitive {
+                kind: Kind::Offset {
+                    input: Input::Result(1),
+                    offset: [0.0, 16.0],
+                },
+                subregion: region,
+                space: Space::Srgb,
+            },
+            Primitive {
+                kind: Kind::Blur {
+                    input: Input::Result(2),
+                    sigma: [341.0, 341.0],
+                },
+                subregion: region,
+                space: Space::Srgb,
+            },
+            Primitive {
+                kind: Kind::Composite {
+                    input: Input::Result(3),
+                    input2: Input::Result(1),
+                    operator: Operator::Mode(Mode::SourceOut),
+                },
+                subregion: region,
+                space: Space::Srgb,
+            },
+            Primitive {
+                kind: Kind::ColorMatrix {
+                    input: Input::Result(4),
+                    matrix: tint,
+                },
+                subregion: region,
+                space: Space::Srgb,
+            },
+            Primitive {
+                kind: Kind::Blend {
+                    input: Input::Result(5),
+                    input2: Input::Result(0),
+                    mode: Mode::SourceOver,
+                },
+                subregion: region,
+                space: Space::Srgb,
+            },
+            Primitive {
+                kind: Kind::Blend {
+                    input: Input::Source,
+                    input2: Input::Result(6),
+                    mode: Mode::SourceOver,
+                },
+                subregion: region,
+                space: Space::Srgb,
+            },
+        ],
+    };
+    let ops = [
+        Op::Push(Group {
+            filter: Some(Arc::new(figma)),
+            ..Group::new(Mode::SourceOver)
+        }),
+        Op::Fill {
+            shape: Some(rect),
+            paint: Paint::Solid([0.9, 0.4, 0.2, 1.0]),
+        },
+        Op::Pop,
+    ];
+    let pic = execute(&ops, area, Space::Srgb, size as f32).expect("4096 Figma chain fits MEMORY");
+    let center = &pic.pixels[(2048 * size as usize + 2048) * 4..][..4];
+    assert!(center[3] == 255 && center[0] > 200, "center={center:?}");
+    let shadow_px = &pic.pixels[(3200 * size as usize + 2048) * 4..][..4];
+    assert!(
+        shadow_px[3] > 0 && shadow_px[3] < 255,
+        "shadow={shadow_px:?}"
+    );
+}
+
+/// Regression test for `#308`: a `2.656 × 2.656` blurred element renders
+/// cleanly within `paint::MEMORY` with constant-in-σ blur rings.
+#[test]
+fn wide_blur_at_2656_fits_memory() {
+    use super::filter::{Filter, Input, Kind, Primitive};
+    let size = 2656u32;
+    let region = [0, 0, size as i32, size as i32];
+    let f = Filter {
+        region,
+        primitives: vec![Primitive {
+            kind: Kind::Blur {
+                input: Input::Source,
+                sigma: [120.0, 120.0],
+            },
+            subregion: region,
+            space: Space::Srgb,
+        }],
+    };
+    let ops = [
+        Op::Push(Group {
+            filter: Some(Arc::new(f)),
+            ..Group::new(Mode::SourceOver)
+        }),
+        Op::Fill {
+            shape: Some(rectangle(600.0, 600.0, 2056.0, 2056.0)),
+            paint: Paint::Solid([0.2, 0.6, 0.9, 1.0]),
+        },
+        Op::Pop,
+    ];
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: size,
+        height: size,
+    };
+    let pic = execute(&ops, area, Space::Srgb, size as f32).expect("2656 blur fits MEMORY");
+    let center = &pic.pixels[(1328 * size as usize + 1328) * 4..][..4];
+    assert!(center[3] > 250, "center={center:?}");
+    let halo = &pic.pixels[(480 * size as usize + 1328) * 4..][..4];
+    assert!(halo[3] > 0 && halo[3] < 255, "halo={halo:?}");
+}

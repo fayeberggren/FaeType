@@ -36,10 +36,11 @@ use std::array::from_fn;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::Range;
 
+use super::Bounds;
+#[cfg(all(target_arch = "x86_64", has_avx512))]
 use super::filter::use_avx512_for;
 use super::pixels::{CLEAR, LANES};
 use super::tiles::{COLUMNS, Pixels, ROWS, Tiles, places};
-use super::{Bounds, Pixel};
 #[cfg(target_arch = "x86_64")]
 use crate::simd::Level;
 use crate::simd::{Kernel, Task};
@@ -301,6 +302,11 @@ impl Pass {
     }
 
     #[inline(always)]
+    pub(super) fn components(&self) -> Range<usize> {
+        self.components.clone()
+    }
+
+    #[inline(always)]
     fn given_ring_rows(&self) -> usize {
         if self.axes[1].is_narrow() {
             0
@@ -369,8 +375,9 @@ pub(super) enum After {
     Keep,
     /// Alphas are clamped to 0 to 1, and colours to 0 to the alpha.
     Clamp,
-    /// Each is the part of this colour that its alpha is.
-    Tint(Pixel),
+    /// Alpha-only blur clamped to 0 to 1, then scaled by this finite factor and
+    /// clamped to 0 to 1 (fusing a trailing `AlphaScale` `feColorMatrix`).
+    Scale(f32),
 }
 
 // =========================================================================
@@ -1234,7 +1241,13 @@ fn flush_strip_planar(
                     #[cfg(test)]
                     After::Keep => block,
                     After::Clamp => block.clamped(),
-                    After::Tint(color) => block.tinted(color),
+                    After::Scale(s) => {
+                        let mut b = CLEAR;
+                        for (dst, &a) in b.0[3].iter_mut().zip(&block.0[3]) {
+                            *dst = crate::paint::fraction(crate::paint::fraction(a) * *s);
+                        }
+                        b
+                    }
                 };
             }
         }
@@ -1453,9 +1466,7 @@ impl StreamState {
             y.first(self.read_y).min(self.s_end)
         };
         flush_completed(self, complete_end);
-        if self.ready_s >= self.s_end {
-            self.emit_ready(pass, after, kernel, result, end_y);
-        }
+        self.emit_ready(pass, after, kernel, result, end_y);
     }
 }
 

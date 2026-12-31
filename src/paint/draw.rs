@@ -78,6 +78,9 @@ struct Rows<'a> {
 struct Filtering<'a> {
     images: Running<'a>,
     content: Rows<'a>,
+    /// Second independent cursor over `content` when `flow` splits a wide live
+    /// range into early (blur) and late (direct) reads.
+    late_content: Option<Rows<'a>>,
 }
 
 /// A layer, whose pixels exist once something draws into it.
@@ -92,7 +95,7 @@ pub(super) type Emit<'a> = dyn FnMut(&Tiles, &mut Vec<Pixels>) + 'a;
 /// Draws `plan`, its encoded images decoded into `images`, and gives `emit` each
 /// of its bands, top to bottom. O(n log n) for its n steps, and for each band
 /// O(s log s + covered pixels × s) for the s steps that reach it, and what its
-/// filters ([`Running::run`]) and decoding the images ([`Images::pixels`]) take.
+/// filters ([`Running::run_split`]) and decoding the images ([`Images::pixels`]) take.
 pub(super) fn draw(
     plan: &Plan,
     images: &mut Images,
@@ -275,9 +278,17 @@ impl<'a> Drawing<'a, '_, '_, '_> {
                             Box::new(Filtering {
                                 images: Running::new(&filtered.flow),
                                 content: Rows::new(&filtered.content),
+                                late_content: filtered
+                                    .flow
+                                    .is_split()
+                                    .then(|| Rows::new(&filtered.content)),
                             })
                         });
-                        let Filtering { images, content } = &mut **filter;
+                        let Filtering {
+                            images,
+                            content,
+                            late_content,
+                        } = &mut **filter;
                         let whole = filtered.content.whole;
                         // Direct whole-pixel `feOffset` fast path: draw source once
                         // and shift-read directly in `BlendMoved`, skipping the copy layer.
@@ -313,10 +324,22 @@ impl<'a> Drawing<'a, '_, '_, '_> {
                         } else {
                             // Its images hold few rows at a time.
                             for part in region.bands(false) {
-                                let draw =
-                                    |image: &mut Tiles<'a>, part| self.draw(content, part, image);
-                                let result =
-                                    images.run(&filtered.flow, part.y0..part.y1, whole, draw)?;
+                                let result = images.run_split(
+                                    &filtered.flow,
+                                    part.y0..part.y1,
+                                    whole,
+                                    |is_late, image: &mut Tiles<'a>, part| {
+                                        if is_late {
+                                            if let Some(late) = late_content.as_mut() {
+                                                self.draw(late, part, image)
+                                            } else {
+                                                Ok(())
+                                            }
+                                        } else {
+                                            self.draw(content, part, image)
+                                        }
+                                    },
+                                )?;
                                 let onto = top(&mut layers, surface);
                                 self.blend(composite, result, mask.as_mut(), part, onto);
                             }

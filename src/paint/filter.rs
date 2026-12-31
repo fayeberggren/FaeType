@@ -285,6 +285,9 @@ pub(super) struct Flow<'a> {
     reads: Vec<Read>,
     /// The first row that anything asks for, a multiple of [`ROWS`].
     start: i64,
+    /// Whether any node splits its live range into an early (blur) cursor and
+    /// a late (direct) cursor so wide delays do not buffer `O(width × σ)` rows.
+    split: bool,
 }
 
 /// One of the images.
@@ -302,12 +305,22 @@ struct Node<'a> {
     live: Option<[i64; 2]>,
     /// The last node that reads this image, 0 if none.
     last: usize,
+    /// Whether this node's RGB planes are guaranteed identically `0.0` so a
+    /// downstream blur only needs to blur channel 3 (alpha).
+    alpha_only: bool,
+    /// Secondary `[ahead, kept]` live range when reads split across a wide gap
+    /// (`> 2 × BAND`), rematerialising `Source` (and pure-pointwise nodes
+    /// derived from it) on a second streaming cursor.
+    late_live: Option<[i64; 2]>,
 }
 
 impl Node<'_> {
     /// Whether no row of it is read in a later step. O(1).
     fn once(&self, at: usize, last: usize, whole: bool) -> bool {
-        at < last && !(at == 0 && whole) && self.live.is_some_and(|[ahead, kept]| ahead == kept)
+        at < last
+            && !(at == 0 && whole)
+            && self.late_live.is_none()
+            && self.live.is_some_and(|[ahead, kept]| ahead == kept)
     }
 }
 
@@ -319,6 +332,8 @@ struct Read {
     alpha: bool,
     /// How far it is moved.
     by: [i32; 2],
+    /// Whether this read draws from the target node's `late_live` cursor.
+    late: bool,
 }
 
 /// What makes the pixels of an image, of those that it reads.
@@ -332,10 +347,11 @@ enum Does<'a> {
     Blur(Pass, After),
     /// Each composited onto those before it.
     Merge,
+    /// Fused `feDropShadow`: tints alpha-only first read by this premultiplied
+    /// colour and composites the second read `SourceOver` it in one pass.
+    DropShadow(Pixel),
     /// The sum of these parts of each.
     Sum(Vec<f32>),
-    /// The part of this colour that the alpha is.
-    Tint(Pixel),
     /// The first onto the second.
     Onto(Mode),
     /// A single read copied/shifted without blending or clamping.
@@ -357,6 +373,7 @@ impl<'a> Flow<'a> {
                 nodes: Vec::with_capacity(spans.len()),
                 reads: Vec::new(),
                 start: 0,
+                split: false,
             },
             others: Vec::new(),
             work: 0,
@@ -424,6 +441,186 @@ impl<'a> Flow<'a> {
             (!node.window.is_empty()).then(|| i64::from(node.window.y0).saturating_sub(ahead))
         });
         self.start = floor(first.min().unwrap_or(0));
+
+        let n = self.nodes.len();
+        let last = n.saturating_sub(1);
+        // Phase 1b: fuse a single-consumer `AlphaScale` `feColorMatrix` directly
+        // into a preceding alpha-only `Does::Blur(_, After::Clamp)`. O(n + r).
+        let mut refs = vec![0usize; n];
+        for read in &self.reads {
+            if let Some(img) = read.image {
+                refs[img] += 1;
+            }
+        }
+        for at in 1..last {
+            if self.nodes[at].live.is_none() {
+                continue;
+            }
+            let Does::Matrix(m) = self.nodes[at].does else {
+                continue;
+            };
+            let MatrixKind::AlphaScale(s) = MatrixKind::classify(m) else {
+                continue;
+            };
+            let rr = self.nodes[at].reads.clone();
+            if rr.len() != 1 {
+                continue;
+            }
+            let r = self.reads[rr.start];
+            let Some(img) = r.image else {
+                continue;
+            };
+            if refs[img] != 1 || r.by != [0, 0] {
+                continue;
+            }
+            let same_space = self.nodes[img].space == self.nodes[at].space;
+            let fits =
+                self.nodes[img].window.intersect(&self.nodes[at].window) == self.nodes[img].window;
+            if !same_space || !fits {
+                continue;
+            }
+            if let Does::Blur(pass, After::Clamp) = &self.nodes[img].does
+                && pass.components() == (3..4)
+            {
+                let pass = pass.clone();
+                self.nodes[img].does = Does::Blur(pass, After::Scale(s));
+                self.nodes[img].live = self.nodes[at].live;
+                self.nodes[img].last = self.nodes[at].last;
+                self.nodes[at].live = None;
+                for read in &mut self.reads {
+                    if read.image == Some(at) {
+                        read.image = Some(img);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: split wide live ranges on `Source` and pure-pointwise nodes
+        // derived from it (e.g. Figma `hardAlpha` and drop/inner shadows) so
+        // wide blurs do not buffer `O(width × σ)` rows. O(n + r).
+        let mut splittable = vec![false; n];
+        if n > 0 && matches!(self.nodes[0].does, Does::Source) {
+            splittable[0] = true;
+        }
+        for at in 1..last {
+            let node = &self.nodes[at];
+            let pointwise = matches!(
+                node.does,
+                Does::Matrix(_) | Does::Convert(_) | Does::Fill(_)
+            ) || matches!(node.does, Does::Move);
+            if pointwise
+                && self.reads[node.reads.clone()]
+                    .iter()
+                    .all(|r| r.by == [0, 0] && r.image.is_none_or(|img| splittable[img]))
+            {
+                splittable[at] = true;
+            }
+        }
+        let mut feeds_blur = vec![false; n];
+        for at in (0..n).rev() {
+            let is_blur = matches!(self.nodes[at].does, Does::Blur(..)) || feeds_blur[at];
+            if is_blur {
+                for read in &self.reads[self.nodes[at].reads.clone()] {
+                    if let Some(img) = read.image {
+                        feeds_blur[img] = true;
+                    }
+                }
+            }
+        }
+        let min_gap = 2 * BAND as i64;
+        for at in (0..last).rev() {
+            if !splittable[at]
+                || !feeds_blur[at]
+                || self.nodes[at].live.is_none()
+                || self.nodes[at].window.is_empty()
+            {
+                continue;
+            }
+            // Collect `(read_index_opt, demanded_row)` for every consumer of `at`.
+            // When consumer `c` is itself split, its early pass demands `c.live[0]`
+            // and its late pass demands `c.late_live[0]` (no read_index rewrite
+            // needed for the late eval because `late_eval` always reads upstream
+            // split nodes from `late_images`).
+            let mut demands: Vec<(Option<usize>, i64)> = Vec::new();
+            for c in (at + 1)..n {
+                let cnode = &self.nodes[c];
+                let Some([c_ahead, c_kept]) = cnode.live else {
+                    continue;
+                };
+                let past = match &cnode.does {
+                    Does::Blur(pass, _) => i64::from(pass.past()),
+                    _ => 0,
+                };
+                for r_idx in cnode.reads.clone() {
+                    let read = self.reads[r_idx];
+                    if read.image != Some(at) {
+                        continue;
+                    }
+                    let row = c_ahead
+                        .saturating_sub(i64::from(read.by[1]))
+                        .saturating_add(past);
+                    demands.push((Some(r_idx), row));
+                    if c_kept < c_ahead && past == 0 {
+                        let krow = c_kept.saturating_sub(i64::from(read.by[1]));
+                        demands.push((Some(r_idx), krow));
+                    }
+                    if let Some([c_late_ahead, c_late_kept]) = cnode.late_live {
+                        let lrow = c_late_ahead.saturating_sub(i64::from(read.by[1]));
+                        demands.push((None, lrow));
+                        if c_late_kept < c_late_ahead {
+                            let lkrow = c_late_kept.saturating_sub(i64::from(read.by[1]));
+                            demands.push((None, lkrow));
+                        }
+                    }
+                }
+            }
+            if demands.len() < 2 {
+                continue;
+            }
+            demands.sort_unstable_by_key(|&(_, row)| row);
+            let mut best_gap = 0_i64;
+            let mut split_at = 0usize;
+            for i in 1..demands.len() {
+                let gap = demands[i].1.saturating_sub(demands[i - 1].1);
+                if gap > best_gap {
+                    best_gap = gap;
+                    split_at = i;
+                }
+            }
+            if best_gap <= min_gap {
+                continue;
+            }
+            let late_min = floor(demands[0].1);
+            let late_max = ceil(demands[split_at - 1].1);
+            let early_min = floor(demands[split_at].1);
+            let early_max = ceil(demands.last().expect("len >= 2").1);
+            if early_min <= late_max {
+                continue;
+            }
+            // Only split if two tiny live ranges strictly beat the single span.
+            let old_span = early_max.saturating_sub(late_min);
+            let new_span = early_max
+                .saturating_sub(early_min)
+                .saturating_add(late_max.saturating_sub(late_min))
+                .saturating_add(BAND as i64);
+            if new_span >= old_span {
+                continue;
+            }
+            let node = &mut self.nodes[at];
+            node.live = Some([early_max, early_min]);
+            node.late_live = Some([late_max, late_min]);
+            for &(r_opt, _) in &demands[..split_at] {
+                if let Some(r_idx) = r_opt {
+                    self.reads[r_idx].late = true;
+                }
+            }
+            self.split = true;
+        }
+    }
+
+    /// Whether this flow splits any wide live range across two cursors. O(1).
+    pub(super) fn is_split(&self) -> bool {
+        self.split
     }
 
     /// The pixels of its result, all others being transparent. O(1).
@@ -488,7 +685,15 @@ impl<'a> Flow<'a> {
             if let Does::Blur(pass, _) = &node.does {
                 kept = kept.saturating_add(pass.bytes());
             }
-            let bytes = tiles(at, node, range);
+            let bytes = if let Some(late_range) = node.late_live {
+                if whole {
+                    tiles(at, node, [range[0], late_range[1]])
+                } else {
+                    tiles(at, node, range).saturating_add(tiles(at, node, late_range))
+                }
+            } else {
+                tiles(at, node, range)
+            };
             if node.once(at, last, whole) {
                 live = live.saturating_add(bytes);
                 peak = peak.max(live);
@@ -520,6 +725,17 @@ impl<'a> Making<'a> {
     fn node(&mut self, window: Bounds, space: Space, does: Does<'a>, reads: &[Read]) -> usize {
         let first = self.flow.reads.len();
         self.flow.reads.extend(reads);
+        let alpha_only = match &does {
+            Does::Matrix(m) => matches!(MatrixKind::classify(m), MatrixKind::AlphaScale(_)),
+            Does::Move | Does::Sum(_) => {
+                !reads.is_empty()
+                    && reads
+                        .iter()
+                        .all(|r| r.alpha || r.image.is_some_and(|i| self.flow.nodes[i].alpha_only))
+            }
+            Does::Blur(pass, _) => pass.components() == (3..4),
+            _ => false,
+        };
         self.flow.nodes.push(Node {
             window,
             space,
@@ -527,6 +743,8 @@ impl<'a> Making<'a> {
             reads: first..first + reads.len(),
             live: None,
             last: 0,
+            alpha_only,
+            late_live: None,
         });
         self.others.push(None);
         self.flow.nodes.len() - 1
@@ -548,6 +766,7 @@ impl<'a> Making<'a> {
             image: Some(image),
             alpha: false,
             by: [0; 2],
+            late: false,
         };
         let other = self.node(window, space, Does::Convert(own), &[read]);
         self.others[image] = Some(other);
@@ -590,6 +809,7 @@ impl<'a> Making<'a> {
                 }),
                 alpha,
                 by: [0; 2],
+                late: false,
             }
         };
         let (does, reads) = match &primitive.kind {
@@ -614,12 +834,13 @@ impl<'a> Making<'a> {
                     ..from
                 };
                 let shadowed = under(target, *offset).intersect(&Bounds::new(filter.region));
-                let tint = After::Tint(premultiply(*color, primitive.space));
-                let blurred = self.blur(alpha, *sigma, shadowed, primitive.space, tint);
+                let premul = premultiply(*color, primitive.space);
+                let blurred = self.blur(alpha, *sigma, shadowed, primitive.space, After::Clamp);
                 let shadow = Read {
                     image: blurred,
                     alpha: false,
                     by: [0; 2],
+                    late: false,
                 };
                 let below = match whole(*offset) {
                     Some(by) => Read { by, ..shadow },
@@ -631,7 +852,7 @@ impl<'a> Making<'a> {
                         Read { image, ..shadow }
                     }
                 };
-                (Does::Merge, vec![below, from])
+                (Does::DropShadow(premul), vec![below, from])
             }
             Kind::Flood { color } => {
                 let color = premultiply(*color, Space::Srgb);
@@ -652,7 +873,22 @@ impl<'a> Making<'a> {
                 input,
                 input2,
                 mode,
-            } => (Does::Onto(*mode), vec![read(*input), read(*input2)]),
+            } => {
+                let (above, below) = (read(*input), read(*input2));
+                let fits = |img: usize| {
+                    self.flow.nodes[img].window.intersect(&target) == self.flow.nodes[img].window
+                };
+                match (above.image, below.image) {
+                    (Some(img), None) if !above.alpha && mode.keeps_backdrop() && fits(img) => {
+                        return Some(img);
+                    }
+                    (None, Some(img)) if !below.alpha && mode.keeps_backdrop() && fits(img) => {
+                        return Some(img);
+                    }
+                    (None, None) => return None,
+                    _ => (Does::Onto(*mode), vec![above, below]),
+                }
+            }
             Kind::Merge { inputs } => {
                 let reads = inputs.iter().map(|input| read(*input));
                 (Does::Merge, reads.collect())
@@ -703,13 +939,10 @@ impl<'a> Making<'a> {
             return None;
         }
         if blur.is_none() {
-            let does = match after {
-                After::Tint(color) => Does::Tint(color),
-                _ => Does::Merge,
-            };
-            return Some(self.node(target, space, does, &[read]));
+            return Some(self.node(target, space, Does::Merge, &[read]));
         }
-        let components = if read.alpha { 3..4 } else { 0..4 };
+        let is_alpha = read.alpha || self.flow.nodes[read.image?].alpha_only;
+        let components = if is_alpha { 3..4 } else { 0..4 };
         let ink = blur.around(target).intersect(&window);
         let pass = Pass::new(blur, components, ink, target);
         self.work = self.work.saturating_add(pass.operations());
@@ -717,12 +950,19 @@ impl<'a> Making<'a> {
     }
 }
 
+/// Return value of [`Running::run_direct_move`].
+pub(super) type DirectMove<'r, 'a> = (&'r mut Tiles<'a>, [i32; 2], Bounds);
+
 /// The images of a [`Flow`] while their rows come and go.
 #[derive(Debug)]
 pub(super) struct Running<'a> {
     images: Vec<Tiles<'a>>,
     /// The first row of tiles past those each image has held.
     ends: Vec<i32>,
+    /// Secondary late-cursor tile buffers for nodes with `late_live.is_some()`.
+    late_images: Vec<Option<Tiles<'a>>>,
+    /// First row of tiles past those each late image has held.
+    late_ends: Vec<i32>,
     /// Tiles freed once read only in the step that made them.
     spare: Vec<Tiles<'a>>,
     /// Those that are blurs.
@@ -741,6 +981,13 @@ impl<'a> Running<'a> {
             tiles
         };
         let end = |node: &Node| places(&node.window)[1].start;
+        let late_image = |node: &Node| {
+            node.late_live.map(|_| {
+                let mut tiles = Tiles::default();
+                tiles.begin(node.window);
+                tiles
+            })
+        };
         let blur = |node: &Node| match &node.does {
             Does::Blur(pass, after) if node.live.is_some() => {
                 Some(Box::new(Blurring::new(pass.clone(), *after)))
@@ -750,6 +997,16 @@ impl<'a> Running<'a> {
         Running {
             images: flow.nodes.iter().map(image).collect(),
             ends: flow.nodes.iter().map(end).collect(),
+            late_images: if flow.split {
+                flow.nodes.iter().map(late_image).collect()
+            } else {
+                Vec::new()
+            },
+            late_ends: if flow.split {
+                flow.nodes.iter().map(end).collect()
+            } else {
+                Vec::new()
+            },
             spare: Vec::new(),
             blurs: flow.nodes.iter().map(blur).collect(),
             y: flow.start,
@@ -765,7 +1022,7 @@ impl<'a> Running<'a> {
         rows: Range<i32>,
         whole: bool,
         mut draw: impl FnMut(&mut Tiles<'a>, Bounds) -> Result<(), Error>,
-    ) -> Result<Option<(&mut Tiles<'a>, [i32; 2], Bounds)>, Error> {
+    ) -> Result<Option<DirectMove<'_, 'a>>, Error> {
         let Some((by, moved_window)) = flow.direct_move() else {
             return Ok(None);
         };
@@ -797,25 +1054,25 @@ impl<'a> Running<'a> {
         Ok(Some((&mut self.images[0], by, moved_window)))
     }
 
-    /// The result of `flow` in `rows`, past those it was asked for before. `draw` draws
-    /// the group's content on its image in the rows it is given, all of them at once if
-    /// `whole`. O(p) for the p pixels that the images make on the way there, and for the
-    /// drawing.
-    pub fn run(
+    /// The result of `flow` in `rows`, past those it was asked for before,
+    /// calling `draw(is_late, image, part)` so split flows can drive a second
+    /// independent source cursor when `is_late` is `true`. O(p).
+    pub fn run_split(
         &mut self,
         flow: &Flow<'a>,
         rows: Range<i32>,
         whole: bool,
-        mut draw: impl FnMut(&mut Tiles<'a>, Bounds) -> Result<(), Error>,
+        mut draw: impl FnMut(bool, &mut Tiles<'a>, Bounds) -> Result<(), Error>,
     ) -> Result<&mut Tiles<'a>, Error> {
         let side = ROWS as i64;
         let last = flow.nodes.len() - 1;
         let rows_end = i64::from(rows.end);
+        let split = flow.split && !whole;
         while self.y < rows_end {
             let done = self.y;
             // Past the rows with which nothing is made, and no further than asked for but
             // for the rest of a row of tiles.
-            let from = self.next(flow).max(done).div_euclid(side) * side;
+            let from = self.next(flow, split).max(done).div_euclid(side) * side;
             let to = ((rows_end - 1).div_euclid(side) + 1) * side;
             self.y = from.saturating_add(BAND as i64).min(to);
             for (at, node) in flow.nodes.iter().enumerate() {
@@ -829,6 +1086,8 @@ impl<'a> Running<'a> {
                 }
                 let start = if at == last {
                     i64::from(rows.start)
+                } else if !split && let Some([_, late_kept]) = node.late_live {
+                    done.saturating_add(late_kept)
                 } else {
                     done.saturating_add(kept)
                 };
@@ -847,9 +1106,22 @@ impl<'a> Running<'a> {
                 let new = image.flow(start_tile, end_pixel);
                 self.ends[at] = image.down_end();
                 let reads = &flow.reads[node.reads.clone()];
+                let late_before = if split {
+                    &self.late_images[..at]
+                } else {
+                    &[][..]
+                };
                 if let Some(blur) = &mut self.blurs[at] {
                     if let Some(from) = reads[0].image {
-                        blur.run(Kernel::chosen(), &before[from], image, end);
+                        let src_tiles = if split && reads[0].late {
+                            late_before
+                                .get(from)
+                                .and_then(Option::as_ref)
+                                .unwrap_or(&before[from])
+                        } else {
+                            &before[from]
+                        };
+                        blur.run(Kernel::chosen(), src_tiles, image, end);
                     }
                 } else if !new.is_empty() {
                     if matches!(node.does, Does::Source) {
@@ -858,7 +1130,7 @@ impl<'a> Running<'a> {
                             y1: node.window.y1.min(new.end.saturating_mul(ROWS as i32)),
                             ..node.window
                         };
-                        draw(image, part)?;
+                        draw(false, image, part)?;
                         image.settle(new);
                     } else {
                         let kernel = Kernel::chosen();
@@ -867,13 +1139,54 @@ impl<'a> Running<'a> {
                             node,
                             reads,
                             before,
+                            late_before,
+                            late_eval: false,
                             image,
                             rows: new,
                         });
                     }
                 }
+                if split
+                    && let Some([late_ahead, late_kept]) = node.late_live
+                    && let (late_prev, late_rest) = self.late_images.split_at_mut(at)
+                    && let Some(late_img) = late_rest[0].as_mut()
+                {
+                    let lstart = done.saturating_add(late_kept);
+                    let lend = self.y.saturating_add(late_ahead);
+                    let lstart_tile = lstart
+                        .div_euclid(side)
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                        as i32;
+                    let lend_pixel = lend.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                    let lnew = late_img.flow(lstart_tile, lend_pixel);
+                    self.late_ends[at] = late_img.down_end();
+                    if !lnew.is_empty() {
+                        if matches!(node.does, Does::Source) {
+                            let part = Bounds {
+                                y0: node.window.y0.max(lnew.start * ROWS as i32),
+                                y1: node.window.y1.min(lnew.end.saturating_mul(ROWS as i32)),
+                                ..node.window
+                            };
+                            draw(true, late_img, part)?;
+                            late_img.settle(lnew);
+                        } else {
+                            let kernel = Kernel::chosen();
+                            kernel.run(Points {
+                                kernel,
+                                node,
+                                reads,
+                                before,
+                                late_before: late_prev,
+                                late_eval: true,
+                                image: late_img,
+                                rows: lnew,
+                            });
+                        }
+                    }
+                }
                 for read in reads {
                     if let Some(i) = read.image
+                        && !read.late
                         && flow.nodes[i].last == at
                         && flow.nodes[i].once(i, last, whole)
                         && !self.images[i].window().is_empty()
@@ -890,20 +1203,28 @@ impl<'a> Running<'a> {
 
     /// The row of the result with which something is next made or read. O(n) for its n
     /// images.
-    fn next(&self, flow: &Flow) -> i64 {
-        let next = |((node, &end), blur): ((&Node, &i32), &Option<Box<Blurring>>)| {
-            let [ahead, _] = node.live?;
-            let made = i64::from(end) * ROWS as i64;
+    fn next(&self, flow: &Flow, split: bool) -> i64 {
+        let mut earliest = i64::MAX;
+        for (at, node) in flow.nodes.iter().enumerate() {
+            let Some([ahead, _]) = node.live else {
+                continue;
+            };
+            let made = i64::from(self.ends[at]) * ROWS as i64;
             let own = if made < i64::from(node.window.y1) {
                 made
             } else {
                 i64::MAX
             };
-            let read = blur.as_ref().map_or(i64::MAX, |blur| blur.next());
-            Some(own.min(read).saturating_sub(ahead))
-        };
-        let nodes = flow.nodes.iter().zip(&self.ends).zip(&self.blurs);
-        nodes.filter_map(next).min().unwrap_or(i64::MAX)
+            let read = self.blurs[at].as_ref().map_or(i64::MAX, |blur| blur.next());
+            earliest = earliest.min(own.min(read).saturating_sub(ahead));
+            if split && let Some([late_ahead, _]) = node.late_live {
+                let lmade = i64::from(self.late_ends[at]) * ROWS as i64;
+                if lmade < i64::from(node.window.y1) {
+                    earliest = earliest.min(lmade.saturating_sub(late_ahead));
+                }
+            }
+        }
+        earliest
     }
 }
 
@@ -914,6 +1235,8 @@ struct Points<'r, 'a> {
     node: &'r Node<'a>,
     reads: &'r [Read],
     before: &'r [Tiles<'a>],
+    late_before: &'r [Option<Tiles<'a>>],
+    late_eval: bool,
     image: &'r mut Tiles<'a>,
     /// The rows of tiles.
     rows: Range<i32>,
@@ -946,7 +1269,8 @@ impl Points<'_, '_> {
             Does::Fill(color) => own[0] = Block::splat(*color),
             Does::Merge => {
                 for read in self.reads {
-                    let from = read.look(self.before, place, first);
+                    let from =
+                        read.look(self.before, self.late_before, self.late_eval, place, first);
                     count = spread(own, count, from.len());
                     for i in 0..count {
                         let from = &from[i & (from.len() - 1)];
@@ -956,9 +1280,24 @@ impl Points<'_, '_> {
                     }
                 }
             }
+            Does::DropShadow(color) => {
+                let shadow =
+                    self.reads[0].look(self.before, self.late_before, self.late_eval, place, first);
+                let src = self.reads[1].look(
+                    self.before,
+                    self.late_before,
+                    self.late_eval,
+                    place,
+                    second,
+                );
+                count = shadow.len().max(src.len());
+                drop_shadow_tile(self.kernel, shadow, src, own, count, *color);
+                return count;
+            }
             Does::Sum(shares) => {
                 for (read, share) in self.reads.iter().zip(shares) {
-                    let from = read.look(self.before, place, first);
+                    let from =
+                        read.look(self.before, self.late_before, self.late_eval, place, first);
                     count = spread(own, count, from.len());
                     for i in 0..count {
                         let (sum, from) = (own[i].0, &from[i & (from.len() - 1)].0);
@@ -967,8 +1306,15 @@ impl Points<'_, '_> {
                 }
             }
             Does::Onto(mode) => {
-                let above = self.reads[0].look(self.before, place, first);
-                let below = self.reads[1].look(self.before, place, second);
+                let above =
+                    self.reads[0].look(self.before, self.late_before, self.late_eval, place, first);
+                let below = self.reads[1].look(
+                    self.before,
+                    self.late_before,
+                    self.late_eval,
+                    place,
+                    second,
+                );
                 count = above.len().max(below.len());
                 for i in 0..count {
                     let below = &below[i & (below.len() - 1)];
@@ -976,32 +1322,35 @@ impl Points<'_, '_> {
                 }
             }
             Does::Move => {
-                let from = self.reads[0].look(self.before, place, first);
+                let from =
+                    self.reads[0].look(self.before, self.late_before, self.late_eval, place, first);
                 own[..from.len()].copy_from_slice(from);
                 return from.len();
             }
             Does::Arithmetic(k) => {
-                let above = self.reads[0].look(self.before, place, first);
-                let below = self.reads[1].look(self.before, place, second);
+                let above =
+                    self.reads[0].look(self.before, self.late_before, self.late_eval, place, first);
+                let below = self.reads[1].look(
+                    self.before,
+                    self.late_before,
+                    self.late_eval,
+                    place,
+                    second,
+                );
                 count = above.len().max(below.len());
                 arithmetic_tile(self.kernel, above, below, own, count, *k);
                 return count;
             }
             Does::Matrix(matrix) => {
-                let from = self.reads[0].look(self.before, place, first);
+                let from =
+                    self.reads[0].look(self.before, self.late_before, self.late_eval, place, first);
                 count = from.len();
                 color_matrix_tile(self.kernel, from, own, count, matrix);
                 return count;
             }
-            Does::Tint(color) => {
-                let from = self.reads[0].look(self.before, place, first);
-                for i in 0..from.len() {
-                    own[i] = from[i].tinted(color);
-                }
-                return from.len();
-            }
             Does::Convert(space) => {
-                let from = self.reads[0].look(self.before, place, first);
+                let from =
+                    self.reads[0].look(self.before, self.late_before, self.late_eval, place, first);
                 for i in 0..from.len() {
                     // Dearer than the comparison, and shapes are mostly flat.
                     if i > 0 && from[i].same(&from[i - 1]) {
@@ -1036,10 +1385,25 @@ impl Read {
     /// The blocks it reads for a tile, one where all are like it, maybe put in `own`.
     /// O(1).
     #[inline(always)]
-    fn look<'r>(&self, images: &'r [Tiles], place: Place, own: &'r mut Pixels) -> &'r [Block] {
-        let Some(image) = self.image.map(|image| &images[image]) else {
+    fn look<'r>(
+        &self,
+        images: &'r [Tiles],
+        late_images: &'r [Option<Tiles>],
+        late_eval: bool,
+        place: Place,
+        own: &'r mut Pixels,
+    ) -> &'r [Block] {
+        let Some(idx) = self.image else {
             own[0] = CLEAR;
             return &own[..1];
+        };
+        let image = if self.late || late_eval {
+            late_images
+                .get(idx)
+                .and_then(Option::as_ref)
+                .unwrap_or(&images[idx])
+        } else {
+            &images[idx]
         };
         if self.by == [0; 2] && !self.alpha {
             return image.look(place, &mut own[0]);
@@ -1132,17 +1496,10 @@ fn has_avx512() -> bool {
 /// Whether `kernel` may dispatch to AVX-512F/BW/VL fast paths (respects
 /// `Kernel::choose` so lower-kernel tests never jump to AVX-512, and compiles
 /// out on Rust 1.88 where AVX-512 intrinsics are unstable). O(1).
+#[cfg(all(target_arch = "x86_64", has_avx512))]
 #[inline(always)]
 pub(super) fn use_avx512_for(kernel: Kernel) -> bool {
-    #[cfg(all(target_arch = "x86_64", has_avx512))]
-    {
-        matches!(kernel.level(), Level::Avx2) && has_avx512()
-    }
-    #[cfg(not(all(target_arch = "x86_64", has_avx512)))]
-    {
-        let _ = kernel;
-        false
-    }
+    matches!(kernel.level(), Level::Avx2) && has_avx512()
 }
 
 /// Algebraic classification of a 4×5 `feColorMatrix` for zero-divide fast paths.
@@ -1255,9 +1612,35 @@ fn arithmetic_tile(
     }
 }
 
+/// AVX-512F 16-wide pack of two 8-lane `__m256` vectors into one `__m512`
+/// without requiring `avx512dq`. O(1).
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+#[inline]
+unsafe fn pack_512(
+    lo: std::arch::x86_64::__m256,
+    hi: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    _mm512_shuffle_f32x4::<0x44>(_mm512_castps256_ps512(lo), _mm512_castps256_ps512(hi))
+}
+
+/// AVX-512F extract of the upper 8 lanes of a `__m512` without requiring
+/// `avx512dq`. O(1).
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+#[inline]
+unsafe fn hi_256(v: std::arch::x86_64::__m512) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xEE>(v, v))
+}
+
 /// AVX-512 16-wide `feComposite` arithmetic over 2 blocks per ZMM. O(count × LANES).
 #[cfg(all(target_arch = "x86_64", has_avx512))]
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+#[allow(clippy::incompatible_msrv)]
 unsafe fn arithmetic_tile_avx512(
     above: &[Block],
     below: &[Block],
@@ -1281,12 +1664,12 @@ unsafe fn arithmetic_tile_avx512(
             let s1 = &above[(i + 1) & amask].0;
             let d0 = &below[i & bmask].0;
             let d1 = &below[(i + 1) & bmask].0;
-            let sa = _mm512_insertf32x8::<1>(
-                _mm512_castps256_ps512(_mm256_loadu_ps(s0[3].as_ptr())),
+            let sa = pack_512(
+                _mm256_loadu_ps(s0[3].as_ptr()),
                 _mm256_loadu_ps(s1[3].as_ptr()),
             );
-            let da = _mm512_insertf32x8::<1>(
-                _mm512_castps256_ps512(_mm256_loadu_ps(d0[3].as_ptr())),
+            let da = pack_512(
+                _mm256_loadu_ps(d0[3].as_ptr()),
                 _mm256_loadu_ps(d1[3].as_ptr()),
             );
             let oa = _mm512_min_ps(
@@ -1303,17 +1686,14 @@ unsafe fn arithmetic_tile_avx512(
                 one,
             );
             _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), _mm512_castps512_ps256(oa));
-            _mm256_storeu_ps(
-                own[i + 1].0[3].as_mut_ptr(),
-                _mm512_extractf32x8_ps::<1>(oa),
-            );
+            _mm256_storeu_ps(own[i + 1].0[3].as_mut_ptr(), hi_256(oa));
             for c in 0..3 {
-                let sc = _mm512_insertf32x8::<1>(
-                    _mm512_castps256_ps512(_mm256_loadu_ps(s0[c].as_ptr())),
+                let sc = pack_512(
+                    _mm256_loadu_ps(s0[c].as_ptr()),
                     _mm256_loadu_ps(s1[c].as_ptr()),
                 );
-                let dc = _mm512_insertf32x8::<1>(
-                    _mm512_castps256_ps512(_mm256_loadu_ps(d0[c].as_ptr())),
+                let dc = pack_512(
+                    _mm256_loadu_ps(d0[c].as_ptr()),
                     _mm256_loadu_ps(d1[c].as_ptr()),
                 );
                 let oc = _mm512_min_ps(
@@ -1330,10 +1710,7 @@ unsafe fn arithmetic_tile_avx512(
                     oa,
                 );
                 _mm256_storeu_ps(own[i].0[c].as_mut_ptr(), _mm512_castps512_ps256(oc));
-                _mm256_storeu_ps(
-                    own[i + 1].0[c].as_mut_ptr(),
-                    _mm512_extractf32x8_ps::<1>(oc),
-                );
+                _mm256_storeu_ps(own[i + 1].0[c].as_mut_ptr(), hi_256(oc));
             }
         }
         i += 2;
@@ -1476,10 +1853,159 @@ fn color_matrix_tile(
     }
 }
 
+/// Fused alpha-only `feDropShadow`: tints `shadow[3]` by premultiplied `color`
+/// and composites `src` `SourceOver` it in one pass (AVX-512 / AVX2 / scalar).
+/// O(count × LANES).
+#[inline(always)]
+fn drop_shadow_tile(
+    kernel: Kernel,
+    shadow: &[Block],
+    src: &[Block],
+    own: &mut Pixels,
+    count: usize,
+    color: Pixel,
+) {
+    #[cfg(all(target_arch = "x86_64", has_avx512))]
+    if use_avx512_for(kernel) {
+        // SAFETY: `use_avx512_for` verified AVX-512F/BW/VL and AVX2 kernel selection.
+        unsafe { drop_shadow_tile_avx512(shadow, src, own, count, color) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(kernel.level(), Level::Avx2) {
+        // SAFETY: `Level::Avx2` is constructed only when AVX2 is detected.
+        unsafe { drop_shadow_tile_avx2(shadow, src, own, count, color) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernel;
+    let (shmask, smask) = (shadow.len() - 1, src.len() - 1);
+    for i in 0..count {
+        let sh = &shadow[i & shmask].0[3];
+        let s = &src[i & smask].0;
+        let out = std::array::from_fn(|c| {
+            lanes(|l| {
+                let sa = fraction(sh[l]);
+                let inv_a = 1.0 - s[3][l];
+                fraction(s[c][l] + (color[c] * sa) * inv_a)
+            })
+        });
+        own[i] = Block(out);
+    }
+}
+
+/// AVX-512 16-wide fused alpha-only `feDropShadow` over 2 blocks per ZMM.
+/// O(count × LANES).
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn drop_shadow_tile_avx512(
+    shadow: &[Block],
+    src: &[Block],
+    own: &mut Pixels,
+    count: usize,
+    color: Pixel,
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_ps();
+    let one = _mm512_set1_ps(1.0);
+    let vc: [__m512; 4] = std::array::from_fn(|c| _mm512_set1_ps(color[c]));
+    let (shmask, smask) = (shadow.len() - 1, src.len() - 1);
+    let mut i = 0usize;
+    while i + 2 <= count {
+        // SAFETY: `i + 1 < count <= own.len()`, masked indices stay in bounds.
+        unsafe {
+            let sh0 = &shadow[i & shmask].0[3];
+            let sh1 = &shadow[(i + 1) & shmask].0[3];
+            let s0 = &src[i & smask].0;
+            let s1 = &src[(i + 1) & smask].0;
+            let sha = _mm512_min_ps(
+                _mm512_max_ps(
+                    pack_512(_mm256_loadu_ps(sh0.as_ptr()), _mm256_loadu_ps(sh1.as_ptr())),
+                    zero,
+                ),
+                one,
+            );
+            let sa = pack_512(
+                _mm256_loadu_ps(s0[3].as_ptr()),
+                _mm256_loadu_ps(s1[3].as_ptr()),
+            );
+            let inv_a = _mm512_sub_ps(one, sa);
+            for (c, &vcc) in vc.iter().enumerate() {
+                let sc = pack_512(
+                    _mm256_loadu_ps(s0[c].as_ptr()),
+                    _mm256_loadu_ps(s1[c].as_ptr()),
+                );
+                let oc = _mm512_min_ps(
+                    _mm512_max_ps(
+                        _mm512_add_ps(sc, _mm512_mul_ps(_mm512_mul_ps(vcc, sha), inv_a)),
+                        zero,
+                    ),
+                    one,
+                );
+                _mm256_storeu_ps(own[i].0[c].as_mut_ptr(), _mm512_castps512_ps256(oc));
+                _mm256_storeu_ps(own[i + 1].0[c].as_mut_ptr(), hi_256(oc));
+            }
+        }
+        i += 2;
+    }
+    if i < count {
+        // SAFETY: `count == 1` tail uses AVX2 on the single remaining block.
+        unsafe {
+            drop_shadow_tile_avx2(
+                &shadow[i & shmask..=i & shmask],
+                &src[i & smask..=i & smask],
+                &mut own[i..i + 1],
+                1,
+                color,
+            );
+        }
+    }
+}
+
+/// AVX2 8-wide fused alpha-only `feDropShadow` over 1 block per YMM.
+/// O(count × LANES).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn drop_shadow_tile_avx2(
+    shadow: &[Block],
+    src: &[Block],
+    own: &mut [Block],
+    count: usize,
+    color: Pixel,
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let vc: [__m256; 4] = std::array::from_fn(|c| _mm256_set1_ps(color[c]));
+    let (shmask, smask) = (shadow.len() - 1, src.len() - 1);
+    for (i, dst) in own.iter_mut().enumerate().take(count) {
+        // SAFETY: `i < count`, masked indices stay in bounds of `shadow`/`src`.
+        unsafe {
+            let sh = &shadow[i & shmask].0[3];
+            let s = &src[i & smask].0;
+            let sha = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sh.as_ptr()), zero), one);
+            let inv_a = _mm256_sub_ps(one, _mm256_loadu_ps(s[3].as_ptr()));
+            for (c, &vcc) in vc.iter().enumerate() {
+                let sc = _mm256_loadu_ps(s[c].as_ptr());
+                let oc = _mm256_min_ps(
+                    _mm256_max_ps(
+                        _mm256_add_ps(sc, _mm256_mul_ps(_mm256_mul_ps(vcc, sha), inv_a)),
+                        zero,
+                    ),
+                    one,
+                );
+                _mm256_storeu_ps(dst.0[c].as_mut_ptr(), oc);
+            }
+        }
+    }
+}
+
 /// AVX-512 16-wide `feColorMatrix` over 2 blocks per ZMM with zero-divide
 /// linear-commuting and alpha-scale fast paths. O(count × LANES).
 #[cfg(all(target_arch = "x86_64", has_avx512))]
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+#[allow(clippy::incompatible_msrv)]
 unsafe fn color_matrix_tile_avx512(
     from: &[Block],
     own: &mut Pixels,
@@ -1497,8 +2023,8 @@ unsafe fn color_matrix_tile_avx512(
             while i + 2 <= count {
                 // SAFETY: `i + 1 < count <= from.len().min(own.len())`.
                 unsafe {
-                    let a = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[3].as_ptr())),
+                    let a = pack_512(
+                        _mm256_loadu_ps(from[i].0[3].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[3].as_ptr()),
                     );
                     let oa = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(a, vs), zero), one);
@@ -1507,10 +2033,7 @@ unsafe fn color_matrix_tile_avx512(
                         _mm256_storeu_ps(own[i + 1].0[c].as_mut_ptr(), _mm256_setzero_ps());
                     }
                     _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), _mm512_castps512_ps256(oa));
-                    _mm256_storeu_ps(
-                        own[i + 1].0[3].as_mut_ptr(),
-                        _mm512_extractf32x8_ps::<1>(oa),
-                    );
+                    _mm256_storeu_ps(own[i + 1].0[3].as_mut_ptr(), hi_256(oa));
                 }
                 i += 2;
             }
@@ -1521,20 +2044,20 @@ unsafe fn color_matrix_tile_avx512(
             while i + 2 <= count {
                 // SAFETY: `i + 1 < count <= from.len().min(own.len())`.
                 unsafe {
-                    let r = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[0].as_ptr())),
+                    let r = pack_512(
+                        _mm256_loadu_ps(from[i].0[0].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[0].as_ptr()),
                     );
-                    let g = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[1].as_ptr())),
+                    let g = pack_512(
+                        _mm256_loadu_ps(from[i].0[1].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[1].as_ptr()),
                     );
-                    let b = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[2].as_ptr())),
+                    let b = pack_512(
+                        _mm256_loadu_ps(from[i].0[2].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[2].as_ptr()),
                     );
-                    let a = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[3].as_ptr())),
+                    let a = pack_512(
+                        _mm256_loadu_ps(from[i].0[3].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[3].as_ptr()),
                     );
                     let oa = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(a, vs), zero), one);
@@ -1554,16 +2077,10 @@ unsafe fn color_matrix_tile_avx512(
                             oa,
                         );
                         _mm256_storeu_ps(own[i].0[row].as_mut_ptr(), _mm512_castps512_ps256(oc));
-                        _mm256_storeu_ps(
-                            own[i + 1].0[row].as_mut_ptr(),
-                            _mm512_extractf32x8_ps::<1>(oc),
-                        );
+                        _mm256_storeu_ps(own[i + 1].0[row].as_mut_ptr(), hi_256(oc));
                     }
                     _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), _mm512_castps512_ps256(oa));
-                    _mm256_storeu_ps(
-                        own[i + 1].0[3].as_mut_ptr(),
-                        _mm512_extractf32x8_ps::<1>(oa),
-                    );
+                    _mm256_storeu_ps(own[i + 1].0[3].as_mut_ptr(), hi_256(oa));
                 }
                 i += 2;
             }
@@ -1573,20 +2090,20 @@ unsafe fn color_matrix_tile_avx512(
             while i + 2 <= count {
                 // SAFETY: `i + 1 < count <= from.len().min(own.len())`.
                 unsafe {
-                    let pr = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[0].as_ptr())),
+                    let pr = pack_512(
+                        _mm256_loadu_ps(from[i].0[0].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[0].as_ptr()),
                     );
-                    let pg = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[1].as_ptr())),
+                    let pg = pack_512(
+                        _mm256_loadu_ps(from[i].0[1].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[1].as_ptr()),
                     );
-                    let pb = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[2].as_ptr())),
+                    let pb = pack_512(
+                        _mm256_loadu_ps(from[i].0[2].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[2].as_ptr()),
                     );
-                    let a = _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[3].as_ptr())),
+                    let a = pack_512(
+                        _mm256_loadu_ps(from[i].0[3].as_ptr()),
                         _mm256_loadu_ps(from[i + 1].0[3].as_ptr()),
                     );
                     let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, zero);
@@ -1631,16 +2148,10 @@ unsafe fn color_matrix_tile_avx512(
                         );
                         let oc = _mm512_mul_ps(_mm512_min_ps(_mm512_max_ps(v, zero), one), oa);
                         _mm256_storeu_ps(own[i].0[row].as_mut_ptr(), _mm512_castps512_ps256(oc));
-                        _mm256_storeu_ps(
-                            own[i + 1].0[row].as_mut_ptr(),
-                            _mm512_extractf32x8_ps::<1>(oc),
-                        );
+                        _mm256_storeu_ps(own[i + 1].0[row].as_mut_ptr(), hi_256(oc));
                     }
                     _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), _mm512_castps512_ps256(oa));
-                    _mm256_storeu_ps(
-                        own[i + 1].0[3].as_mut_ptr(),
-                        _mm512_extractf32x8_ps::<1>(oa),
-                    );
+                    _mm256_storeu_ps(own[i + 1].0[3].as_mut_ptr(), hi_256(oa));
                 }
                 i += 2;
             }
@@ -1674,8 +2185,8 @@ unsafe fn color_matrix_tile_avx2(
                 unsafe {
                     let a = _mm256_loadu_ps(from[i].0[3].as_ptr());
                     let oa = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(a, vs), zero), one);
-                    for c in 0..3 {
-                        _mm256_storeu_ps(own[i].0[c].as_mut_ptr(), zero);
+                    for plane in own[i].0.iter_mut().take(3) {
+                        _mm256_storeu_ps(plane.as_mut_ptr(), zero);
                     }
                     _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), oa);
                 }
@@ -1692,7 +2203,7 @@ unsafe fn color_matrix_tile_avx2(
                     let b = _mm256_loadu_ps(from[i].0[2].as_ptr());
                     let a = _mm256_loadu_ps(from[i].0[3].as_ptr());
                     let oa = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(a, vs), zero), one);
-                    for row in 0..3 {
+                    for (row, plane) in own[i].0.iter_mut().enumerate().take(3) {
                         let base = row * 3;
                         let oc = _mm256_min_ps(
                             _mm256_max_ps(
@@ -1707,7 +2218,7 @@ unsafe fn color_matrix_tile_avx2(
                             ),
                             oa,
                         );
-                        _mm256_storeu_ps(own[i].0[row].as_mut_ptr(), oc);
+                        _mm256_storeu_ps(plane.as_mut_ptr(), oc);
                     }
                     _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), oa);
                 }
@@ -1747,7 +2258,7 @@ unsafe fn color_matrix_tile_avx2(
                         ),
                         one,
                     );
-                    for row in 0..3 {
+                    for (row, plane) in own[i].0.iter_mut().enumerate().take(3) {
                         let base = row * 5;
                         let v = _mm256_add_ps(
                             _mm256_add_ps(
@@ -1763,7 +2274,7 @@ unsafe fn color_matrix_tile_avx2(
                             vm[base + 4],
                         );
                         let oc = _mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(v, zero), one), oa);
-                        _mm256_storeu_ps(own[i].0[row].as_mut_ptr(), oc);
+                        _mm256_storeu_ps(plane.as_mut_ptr(), oc);
                     }
                     _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), oa);
                 }

@@ -401,7 +401,17 @@ impl<'a> Planner<'a, '_> {
             return;
         };
         let draft = self.scenes.pop().expect("the content's");
-        let own = [false, true].map(|whole| flow.bytes(whole));
+        let own = [false, true].map(|whole| {
+            let mut bytes = flow.bytes(whole);
+            // When a split flow runs a second `late_content` cursor alongside
+            // `content`, account for nested filters inside the late cursor too.
+            if !whole && flow.is_split() && !draft.filters.is_empty() {
+                bytes = bytes
+                    .saturating_add(draft.peak[0])
+                    .saturating_add(draft.together());
+            }
+            bytes
+        });
         let turns = self.turns;
         let (content, bytes) = draft.scene(own, |[bands, whole]| turns || whole < bands);
         let at = self.scene().filters.len();

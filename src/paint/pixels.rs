@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use super::{Bounds, Pixel, blend, blend::Mode, fraction};
+use super::{Bounds, blend, blend::Mode, fraction};
 pub(super) use crate::image::pixels::{Block, Form, LANES, encode_block, encoded, lanes};
 
 /// The coverage of eight neighbouring pixels, of 255.
@@ -48,13 +48,6 @@ impl Block {
         let alpha = lanes(|i| fraction(of[3][i]));
         let color = |c: usize| lanes(|i| fraction(of[c][i]).min(alpha[i]));
         Block([color(0), color(1), color(2), alpha])
-    }
-
-    /// The part of `color` that each alpha is. O(1).
-    #[inline(always)]
-    pub fn tinted(&self, color: &Pixel) -> Block {
-        let alpha = &self.0[3];
-        Block::of(|c| lanes(|i| color[c] * fraction(alpha[i])))
     }
 
     /// Composites `source`, weighted by `cover`, source-over. O(1).
