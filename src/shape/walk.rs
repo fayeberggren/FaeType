@@ -55,9 +55,16 @@ fn changes(job: &mut Job, end: u16, step: impl FnOnce(&mut Job)) {
 /// every 64 of them and for each that may act somewhere, and what it costs there.
 pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
     if job.held.is_none() {
+        let mut row_switches: Option<u32> = None;
         for number in entries {
             if may_begin(job, number) {
-                pass(job, number);
+                let entry_switches = job.recipe.entries[usize::from(number)].switches;
+                let switches = if entry_switches != 0 {
+                    Some(*row_switches.get_or_insert_with(|| all_switches(job)))
+                } else {
+                    None
+                };
+                pass(job, number, switches);
             }
         }
         return;
@@ -75,7 +82,7 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
             let entry = (64 * word + number) as u16;
             // All are marked for a glyph of which nothing is known.
             if marked != ASK || may_begin(job, entry) {
-                pass(job, entry);
+                pass(job, entry, None);
             }
             left &= !1 << number;
             if left != 0 && job.row.has_changed() {
@@ -87,8 +94,19 @@ pub(super) fn walk(job: &mut Job, entries: Range<u16>) {
     }
 }
 
+/// OR of all switches across the row. O(glyphs). Computed at most once per
+/// `walk` because lookups never set new switch bits (only script steps do).
+fn all_switches(job: &Job) -> u32 {
+    let mut switches = 0_u32;
+    for place in 0..job.row.len() {
+        switches |= job.row[place].switches;
+    }
+    switches
+}
+
 /// Whether entry `number` may begin at one of the row's glyphs, by the sieves
 /// alone. O(as for the row's `may_hold`).
+#[inline(always)]
 fn may_begin(job: &mut Job, number: u16) -> bool {
     let entry = &job.recipe.entries[usize::from(number)];
     let begins = job.row.may_hold(&entry.sieve);
@@ -101,15 +119,29 @@ fn may_begin(job: &mut Job, number: u16) -> bool {
 /// Tries entry `number` where the marks say that it may act, or at every glyph
 /// if there is no box to mark them by.
 #[inline(always)]
-fn pass(job: &mut Job, number: u16) {
+fn pass(job: &mut Job, number: u16, row_switches: Option<u32>) {
     job.entry = number;
     let entry = &job.recipe.entries[usize::from(number)];
-    let Some(open) = job.open(entry.flags, entry.mark_set) else {
-        return;
+    let has_table = if number < job.recipe.placing {
+        job.gsub.is_some()
+    } else {
+        job.gpos.is_some()
     };
+    if !has_table {
+        return;
+    }
     if !job.work.pass(16 + job.row.len() as u64) {
         return;
     }
+    if let Some(switches) = row_switches
+        && entry.switches != 0
+        && switches & entry.switches == 0
+    {
+        return;
+    }
+    let Some(open) = job.open(entry.flags, entry.mark_set) else {
+        return;
+    };
     if job.row.notes.is_some() {
         // What stays inside a syllable is nothing to the others before an entry may look
         // across.
@@ -155,6 +187,9 @@ fn go_on(job: &mut Job, entry: &Entry, open: &Open, place: Place, learns: bool) 
         return place + 1;
     }
     let glyph = record.glyph;
+    if glyph < entry.min_glyph || glyph > entry.max_glyph {
+        return place + 1;
+    }
     if let Some(notes) = &job.row.notes {
         notes.begin(job.row.point(place), entry.inside);
     }

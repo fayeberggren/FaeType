@@ -340,6 +340,7 @@ impl Subtable {
     }
 
     /// Whether `glyph` lies between the first glyph that it begins at and the last.
+    #[inline(always)]
     pub fn spans(&self, glyph: u16) -> bool {
         (self.first..=self.last).contains(&glyph)
     }

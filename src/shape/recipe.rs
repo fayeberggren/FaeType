@@ -776,6 +776,10 @@ impl Recipe {
         let mut plain = layout.positions && matches!(lookup.kind, 2 | 9);
         let mut pair = plain;
         let mut picks = false;
+        let mut min_glyph = u16::MAX;
+        let mut max_glyph = 0_u16;
+        let mut disjoint = true;
+        let mut prev_last = None::<u16>;
         for offset in numbers(lookup.offsets) {
             let before = self.subtables[first..].last();
             if let Some(subtable) = lookup.subtable_into(offset, before, 64, &mut sieve) {
@@ -788,6 +792,12 @@ impl Recipe {
                 if check_picks {
                     picks |= matches!(subtable.kind, 3 | 5 | 6);
                 }
+                min_glyph = min_glyph.min(subtable.first);
+                max_glyph = max_glyph.max(subtable.last);
+                if disjoint {
+                    disjoint = prev_last.is_none_or(|prev| prev < subtable.first);
+                    prev_last = Some(subtable.last);
+                }
                 self.subtables.push(subtable);
             }
         }
@@ -797,9 +807,12 @@ impl Recipe {
                 lookup: number,
                 flags: lookup.flags,
                 mark_set: lookup.mark_set,
+                min_glyph,
+                max_glyph,
                 backwards: first_sub.kind == 8 && !layout.positions,
                 plain,
                 pair,
+                disjoint,
                 subtables: first as u32..self.subtables.len() as u32,
                 sieve,
                 ..Entry::default()

@@ -656,19 +656,31 @@ impl Recipe {
         &self.subtables[entry.subtables.start as usize..entry.subtables.end as usize]
     }
 
-    /// Those of them whose sieves have `glyph`, in the same order. O(subtables).
+    /// Those of them whose range and sieve have `glyph`, in the same order.
+    /// O(log subtables) when [`Entry::disjoint`] and there are at least 8, else
+    /// O(subtables).
+    #[inline(always)]
     fn that_may_begin(
         &self,
         entry: &Entry,
         glyph: u16,
         work: &Work,
     ) -> impl Iterator<Item = &Subtable> {
-        let subtables = self.subtables_of(entry);
+        let mut subtables = self.subtables_of(entry);
         if subtables.len() >= 8 {
             work.pass(subtables.len() as u64 / 8);
         }
-        let bit = 1 << (glyph & 63);
-        subtables.iter().filter(move |its| its.glyphs & bit != 0)
+        if entry.disjoint && subtables.len() >= 8 {
+            let at = subtables.partition_point(|its| its.last < glyph);
+            subtables = match subtables.get(at) {
+                Some(its) if its.spans(glyph) => &subtables[at..at + 1],
+                _ => &[],
+            };
+        }
+        let bit = 1_u64 << (glyph & 63);
+        subtables
+            .iter()
+            .filter(move |its| its.glyphs & bit != 0 && its.spans(glyph))
     }
 
     /// The bytes that it holds.
@@ -694,12 +706,15 @@ struct Setting {
 }
 
 /// A lookup in a stage.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     lookup: u16,
     /// Its own flags, and the mark glyph set that they name.
     flags: u16,
     mark_set: u16,
+    /// The lowest and highest first glyphs across its subtables.
+    min_glyph: u16,
+    max_glyph: u16,
     /// Its part of [`Recipe::subtables`].
     subtables: Range<u32>,
     /// The glyphs that those begin at, and others.
@@ -710,6 +725,8 @@ struct Entry {
     plain: bool,
     /// Whether all its subtables are GPOS pair positioning (type 2).
     pair: bool,
+    /// Whether its subtables have strictly ascending, non-overlapping `[first, last]` ranges.
+    disjoint: bool,
     /// It is on where one of these is, or everywhere if this is 0.
     switches: u32,
     /// The bits of [`hidden`] that it steps over in its input.
@@ -720,6 +737,29 @@ struct Entry {
     inside: bool,
     /// Its part of [`Recipe::choices`], if it may come to an alternate.
     choices: Range<u16>,
+}
+
+impl Default for Entry {
+    fn default() -> Entry {
+        Entry {
+            lookup: 0,
+            flags: 0,
+            mark_set: 0,
+            min_glyph: 0,
+            max_glyph: u16::MAX,
+            subtables: 0..0,
+            sieve: Sieve::default(),
+            backwards: false,
+            plain: false,
+            pair: false,
+            disjoint: false,
+            switches: 0,
+            input: 0,
+            around: 0,
+            inside: false,
+            choices: 0..0,
+        }
+    }
 }
 
 /// Which alternate a lookup of type 3 picks (R3). Of an entry's choices the
