@@ -150,10 +150,14 @@ impl SoaAtoms {
         self.max_atom_fu = 0;
     }
 
-    /// Truncates all arrays to `len` and resets aggregate flags if emptied. O(1).
+    /// Truncates all arrays to `len`, recomputing aggregates when `0 < len < self.len()`.
+    /// O(1) when `len == 0` or `len >= self.len()`, else O(len).
     pub fn truncate(&mut self, len: usize) {
         if len == 0 {
             self.clear();
+            return;
+        }
+        if len >= self.end.len() {
             return;
         }
         self.end.truncate(len);
@@ -163,10 +167,65 @@ impl SoaAtoms {
             self.kern.truncate(len);
         }
         self.node.truncate(len);
+        self.monotone = true;
+        self.has_kern = self.kern.iter().any(|&k| k != 0);
+        if !self.has_kern {
+            self.kern.clear();
+        }
+        self.has_hang = self.hang.iter().any(|&h| h != 0);
+        self.total_content_fu = 0;
+        self.max_atom_fu = 0;
+        let mut prev_px = 0i32;
+        for i in 0..len {
+            let next_px = self.px[i];
+            let adv = next_px.saturating_sub(prev_px);
+            if adv < 0 {
+                self.monotone = false;
+            }
+            if adv > self.max_atom_fu {
+                self.max_atom_fu = adv;
+            }
+            if self.hang[i] != u16::MAX {
+                self.total_content_fu = next_px.saturating_sub(i32::from(self.hang[i]));
+            }
+            prev_px = next_px;
+        }
+    }
+
+    /// Captures the current length and aggregate flags for O(1) rollback via [`Self::restore`].
+    /// O(1).
+    pub fn snapshot(&self) -> SoaSnapshot {
+        SoaSnapshot {
+            len: self.end.len(),
+            monotone: self.monotone,
+            has_kern: self.has_kern,
+            has_hang: self.has_hang,
+            total_content_fu: self.total_content_fu,
+            max_atom_fu: self.max_atom_fu,
+        }
+    }
+
+    /// Restores arrays and aggregate flags to a prior [`Self::snapshot`]. O(1).
+    pub fn restore(&mut self, snap: SoaSnapshot) {
+        self.end.truncate(snap.len);
+        self.px.truncate(snap.len);
+        self.hang.truncate(snap.len);
+        if snap.has_kern {
+            self.kern.truncate(snap.len);
+        } else {
+            self.kern.clear();
+        }
+        self.node.truncate(snap.len);
+        self.monotone = snap.monotone;
+        self.has_kern = snap.has_kern;
+        self.has_hang = snap.has_hang;
+        self.total_content_fu = snap.total_content_fu;
+        self.max_atom_fu = snap.max_atom_fu;
     }
 
     /// Appends one atom, updating cumulative prefix sum and aggregate flags. Returns `false` if
-    /// the cumulative font-unit advance overflows `i32`. O(1) amortised.
+    /// the cumulative font-unit advance overflows `i32`. Leaves `total_content_fu` unchanged for
+    /// all-hang atoms (`hang == u16::MAX`). O(1) amortised.
     pub fn push_atom(&mut self, end: u32, adv: i16, hang: u16, kern: i16, node: Node) -> bool {
         let prev_px = self.px.last().copied().unwrap_or(0);
         let Some(next_px) = prev_px.checked_add(i32::from(adv)) else {
@@ -191,17 +250,27 @@ impl SoaAtoms {
         if adv_i32 > self.max_atom_fu {
             self.max_atom_fu = adv_i32;
         }
-        self.total_content_fu = if hang == u16::MAX {
-            prev_px
-        } else {
-            next_px.saturating_sub(i32::from(hang))
-        };
+        if hang != u16::MAX {
+            self.total_content_fu = next_px.saturating_sub(i32::from(hang));
+        }
         self.end.push(end);
         self.px.push(next_px);
         self.hang.push(hang);
         self.node.push(node);
         true
     }
+}
+
+/// Saved state for O(1) rollback of [`SoaAtoms`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SoaSnapshot {
+    len: usize,
+    monotone: bool,
+    has_kern: bool,
+    has_hang: bool,
+    total_content_fu: i32,
+    max_atom_fu: i32,
 }
 
 /// Sink receiving breakable atoms from [`Machine::atoms_of_once`].
@@ -875,10 +944,9 @@ impl Machine {
                             let Some((_, prev_unit)) = cur_run.last else {
                                 break;
                             };
-                            if let Some(bits) = tail_second
-                                && self.units.units[prev_unit as usize].tail
-                                    == crate::shape::Tail::Cluster
-                                && units::Units::glyph_tail_safe(bits, single.glyph)
+                            if self
+                                .units
+                                .single_tail_safe(tail_second, prev_unit, single.glyph)
                             {
                                 0
                             } else if let Some([own, next_s]) =
@@ -1944,13 +2012,13 @@ impl Machine {
         let Some(single_level) = self.check_atom_para(road, start, end) else {
             return Ok(None);
         };
-        let saved = out.len();
+        let saved = out.snapshot();
         let res = self.steady(|machine| {
-            out.truncate(saved);
+            out.restore(saved);
             machine.atoms_of_once(road, start, end, out)
         })?;
         let Some((scale, then)) = res else {
-            out.truncate(saved);
+            out.restore(saved);
             return Ok(None);
         };
         Ok(Some((
@@ -2078,10 +2146,9 @@ impl Machine {
                             let Some((_, prev_unit)) = cur_run.last else {
                                 break;
                             };
-                            if let Some(bits) = tail_second
-                                && self.units.units[prev_unit as usize].tail
-                                    == crate::shape::Tail::Cluster
-                                && units::Units::glyph_tail_safe(bits, single.glyph)
+                            if self
+                                .units
+                                .single_tail_safe(tail_second, prev_unit, single.glyph)
                             {
                                 0
                             } else if let Some([own, next_s]) =
@@ -2453,6 +2520,34 @@ mod tests {
         soa.px[2] = i32::MAX - 5;
         assert!(!soa.push_atom(7, 10, 0, 0, node));
         assert_eq!(soa.len(), 3);
+        soa.px[2] = 215;
+
+        // Consecutive all-hang atoms must leave total_content_fu unchanged.
+        let before_hang = soa.snapshot();
+        assert!(soa.push_atom(8, 20, u16::MAX, 0, node));
+        assert_eq!(soa.total_content_fu, before_hang.total_content_fu);
+        assert!(soa.push_atom(9, 25, u16::MAX, 0, node));
+        assert_eq!(soa.total_content_fu, before_hang.total_content_fu);
+
+        // Non-zero truncate recomputes all aggregates cleanly.
+        soa.truncate(1);
+        assert_eq!(soa.len(), 1);
+        assert!(soa.monotone);
+        assert!(!soa.has_kern);
+        assert!(soa.kern.is_empty());
+        assert!(soa.has_hang);
+        assert_eq!(soa.total_content_fu, 100);
+        assert_eq!(soa.max_atom_fu, 120);
+
+        // Snapshot/restore rolls back aggregates in O(1).
+        let snap = soa.snapshot();
+        assert!(soa.push_atom(10, -5, 0, 7, node));
+        assert!(!soa.monotone && soa.has_kern);
+        soa.restore(snap);
+        assert_eq!(soa.len(), 1);
+        assert!(soa.monotone && !soa.has_kern && soa.kern.is_empty());
+        assert_eq!(soa.total_content_fu, 100);
+
         soa.clear();
         assert!(soa.is_empty() && soa.monotone && !soa.has_kern && !soa.has_hang);
     }

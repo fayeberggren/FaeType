@@ -83,7 +83,9 @@ impl Machine {
             set.parts = exact;
         }
         parts.clear();
-        self.parts_scratch = parts;
+        if parts.capacity() <= 256 {
+            self.parts_scratch = parts;
+        }
         res
     }
 
@@ -182,10 +184,9 @@ impl Machine {
                                 let Some((_, prev_unit)) = cur_run.last else {
                                     break;
                                 };
-                                if let Some(bits) = tail_second
-                                    && self.units.units[prev_unit as usize].tail
-                                        == crate::shape::Tail::Cluster
-                                    && units::Units::glyph_tail_safe(bits, single.glyph)
+                                if self
+                                    .units
+                                    .single_tail_safe(tail_second, prev_unit, single.glyph)
                                 {
                                     [0, 0]
                                 } else if let Some(sums) = self.units.sum(prev_unit, single.unit) {

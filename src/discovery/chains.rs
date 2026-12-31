@@ -142,30 +142,18 @@ impl<K, V: Clone> DirectCache<K, V> {
         self.len
     }
 
-    /// Looks up an entry matching `hash` and `matches`, applying `map` under the slot borrow
-    /// without cloning `V` unnecessarily. O(1) expected.
+    /// Looks up an entry matching `hash` and `matches`. O(1) expected.
     #[inline]
-    fn get_with<R>(
-        &self,
-        hash: u64,
-        mut matches: impl FnMut(&K) -> bool,
-        map: impl FnOnce(&V) -> R,
-    ) -> Option<R> {
+    fn get(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<V> {
         let mask = self.slots.len().checked_sub(1)?;
         let mut idx = (hash as usize) & mask;
         loop {
             match &self.slots[idx] {
                 None => return None,
-                Some((h, k, v)) if *h == hash && matches(k) => return Some(map(v)),
+                Some((h, k, v)) if *h == hash && matches(k) => return Some(v.clone()),
                 Some(_) => idx = (idx + 1) & mask,
             }
         }
-    }
-
-    /// Looks up an entry matching `hash` and `matches`. O(1) expected.
-    #[inline]
-    fn get(&self, hash: u64, matches: impl FnMut(&K) -> bool) -> Option<V> {
-        self.get_with(hash, matches, Clone::clone)
     }
 
     /// Inserts `(hash, key, value)`, clearing when `len >= most`, and returns
@@ -514,8 +502,9 @@ impl FontCollection {
             && query_eq(&k.query, query)
     }
 
-    /// Returns the first face of [`FontCollection::chain`] without cloning the `Arc<Chain>` on a
-    /// cache hit. O(k) expected on hit, else as for [`FontCollection::chain`].
+    /// Returns the first face of [`FontCollection::chain`], dropping the `self.kept` lock before
+    /// calling `Chain::first()` so lazy font I/O never runs under the lock. O(k) expected on hit,
+    /// else as for [`FontCollection::chain`].
     pub(crate) fn chain_first(
         &self,
         query: &Query,
@@ -527,17 +516,12 @@ impl FontCollection {
         let kind = self.run_kind(script, language, emoji);
         let hash = Self::chain_hash(query, variations, &kind);
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(first) = kept.chains.get_with(
-            hash,
-            |k| Self::chain_eq(k, query, variations, &kind),
-            |c| c.first().cloned(),
-        ) {
-            return first;
-        }
+        let hit = kept
+            .chains
+            .get(hash, |k| Self::chain_eq(k, query, variations, &kind));
         drop(kept);
-        self.chain(query, variations, script, language, emoji)
-            .first()
-            .cloned()
+        let chain = hit.unwrap_or_else(|| self.chain(query, variations, script, language, emoji));
+        chain.first().cloned()
     }
 
     /// The faces a run of `script` in `language` tries in the style of

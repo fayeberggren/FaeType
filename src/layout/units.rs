@@ -14,13 +14,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::marks::Lay;
 use super::rules::{Node, clings, goes_on, joining, own_script};
 use super::shaped::{is_break, is_space};
-use crate::face::{Face, FaceInstance};
+#[path = "tail_second.rs"]
+mod tail_second;
+
+use crate::face::FaceInstance;
 use crate::lookup::{Seed, Table, same_bytes};
 use crate::shape::{
     CONTEXT, Direction, Feature, Run, ShapedGlyph, Tail, is_default_ignorable, joins,
     native_direction, own_shaper, shape_direct, shape_units,
 };
-use crate::tables::{Tag, u16_at, u32_at};
 use crate::unicode::props::{BidiClass, Class, LineBreak, Place, Script};
 use crate::unicode::segment::{BREAK, GRAPHEMES};
 
@@ -99,14 +101,6 @@ impl Default for Single {
             class: Class(0),
         }
     }
-}
-
-/// Slot in a `mask + 1`-entry [`Single`] table for character `ch`. Retained for callers outside
-/// this track; prefer [`lookup_single`] for 2-way tables. O(1).
-#[allow(dead_code)]
-#[inline(always)]
-pub fn single_slot(ch: u32, mask: usize) -> usize {
-    (ch.wrapping_mul(0x9E37_79B9) >> 20) as usize & mask
 }
 
 /// Even starting slot of the 2-way bucket for `ch` in a `mask + 1`-entry [`Single`] table
@@ -483,22 +477,30 @@ impl Units {
     }
 
     /// Returns the per-voice second-glyph bitset if already built and sound for `Tail::Cluster`
-    /// skipping. O(1).
+    /// skipping (disabled for RTL and vertical directions where legacy `kern` reverses pairs).
+    /// O(1).
     #[inline(always)]
     pub fn tail_second(&self, voice: u16) -> Option<&[u64]> {
-        let idx = self.voices[usize::from(voice)].tail_second?;
+        let v = &self.voices[usize::from(voice)];
+        if v.direction != Direction::LeftToRight {
+            return None;
+        }
+        let idx = v.tail_second?;
         self.tail_seconds[usize::from(idx)].bits.as_deref()
     }
 
     /// Ensures the per-face second-glyph bitset for `voice` is populated (lazily, at most once
-    /// per face), returning it if sound for `Tail::Cluster` skipping. O(lookups) on first call,
-    /// O(1) thereafter.
+    /// per face), returning it if sound for `Tail::Cluster` skipping. Disabled for RTL and
+    /// vertical voices. O(lookups) on first call, O(1) thereafter.
     pub fn ensure_tail_second(
         &mut self,
         voice: u16,
         instance: Option<&FaceInstance>,
     ) -> Option<&[u64]> {
         let v_idx = usize::from(voice);
+        if self.voices[v_idx].direction != Direction::LeftToRight {
+            return None;
+        }
         if let Some(idx) = self.voices[v_idx].tail_second {
             return self.tail_seconds[usize::from(idx)].bits.as_deref();
         }
@@ -510,7 +512,7 @@ impl Units {
             if instance.face().id() != face_id || self.tail_seconds.len() >= usize::from(u16::MAX) {
                 return None;
             }
-            let bits = build_tail_second(instance.face());
+            let bits = tail_second::build_tail_second(instance.face());
             self.tail_seconds.push(TailSecond {
                 face: face_id,
                 bits,
@@ -529,6 +531,22 @@ impl Units {
             Some(&word) => (word >> (glyph & 63)) & 1 == 0,
             None => true,
         }
+    }
+
+    /// Whether `single_glyph` after `prev_unit` is guaranteed to add `[0, 0]` under `tail_second`
+    /// without probing `Units::sums`. Callers must guarantee `single_glyph` comes from a plain
+    /// standalone non-hidden, non-mark single-character [`Single`]. O(1).
+    #[inline(always)]
+    pub fn single_tail_safe(
+        &self,
+        tail_second: Option<&[u64]>,
+        prev_unit: u32,
+        single_glyph: u16,
+    ) -> bool {
+        tail_second.is_some_and(|bits| {
+            self.units[prev_unit as usize].tail == Tail::Cluster
+                && Self::glyph_tail_safe(bits, single_glyph)
+        })
     }
 
     /// Returns or allocates the shared single-character table index for `voice`.
@@ -1338,13 +1356,15 @@ impl Units {
         let has_tails = its.tails;
         let has_singles = its.singles.is_some();
         let v_script = its.script;
+        let is_ltr = its.direction == Direction::LeftToRight;
         if !was_whole && now_whole {
             self.clear_singles(voice);
         }
-        // Only build the second-glyph bitset for voices that actually populate `singles`
+        // Only build the second-glyph bitset for LTR voices that actually populate `singles`
         // (non-joining, non-whole scripts with standalone >= 0xE3 glyphs such as CJK).
         if has_tails
             && has_singles
+            && is_ltr
             && !now_whole
             && !joins(v_script)
             && self.voices[usize::from(voice)].tail_second.is_none()
@@ -1480,6 +1500,9 @@ impl Units {
                     && next_u.left == ANY
                     && next_u.right == ANY
                     && next_u.glyphs[1] - next_u.glyphs[0] == 1
+                    && is_plain_single_char(
+                        &self.texts[next_u.text[0] as usize..next_u.text[1] as usize],
+                    )
                     && let Some(bits) = self.tail_second(its.voice)
                     && Self::glyph_tail_safe(bits, self.glyphs[next_u.glyphs[0] as usize].glyph)
                 {
@@ -1674,979 +1697,30 @@ fn is_indic(script: Script) -> bool {
     )
 }
 
+/// Whether `bytes` encodes exactly one non-hidden, non-mark Unicode scalar value.
+/// Used to guard `Units::sum`'s `TailSecond` fast path against hidden joiners/spaces
+/// (`U+200B`, `U+00AD`, `U+FEFF`), marks without `GDEF`, and multi-character units. O(1).
+#[inline(always)]
+fn is_plain_single_char(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 4 {
+        return false;
+    }
+    let (ch_u32, next_at) = read_char(bytes, 0);
+    if next_at != bytes.len() || is_default_ignorable(ch_u32) {
+        return false;
+    }
+    let Some(ch) = char::from_u32(ch_u32) else {
+        return false;
+    };
+    !Place::of(ch).properties().general_category.is_mark()
+}
+
 /// Whether a paragraph begins at `at`.
 fn begins(text: &str, at: usize) -> bool {
     text[..at]
         .chars()
         .next_back()
         .is_none_or(|its| Place::of(its).class().bidi() == BidiClass::B)
-}
-
-/// Dynamic bitset growing on demand up to 65.536 glyphs (8 KiB max).
-struct GlyphBits {
-    words: Vec<u64>,
-    ops: usize,
-}
-
-const TAIL_BIT_MAX_OPS: usize = 200_000;
-
-impl GlyphBits {
-    fn new() -> GlyphBits {
-        GlyphBits {
-            words: Vec::new(),
-            ops: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn mark(&mut self, glyph: u16) -> bool {
-        self.ops += 1;
-        if self.ops > TAIL_BIT_MAX_OPS {
-            return false;
-        }
-        let word = (glyph as usize) >> 6;
-        if word >= self.words.len() {
-            self.words.resize(word + 1, 0);
-        }
-        self.words[word] |= 1u64 << (glyph & 63);
-        true
-    }
-
-    #[inline(always)]
-    fn mark_range(&mut self, first: u16, last: u16) -> bool {
-        if first > last {
-            return true;
-        }
-        let count = usize::from(last - first) + 1;
-        self.ops += count.min(64);
-        if self.ops > TAIL_BIT_MAX_OPS {
-            return false;
-        }
-        let end_word = (last as usize) >> 6;
-        if end_word >= self.words.len() {
-            self.words.resize(end_word + 1, 0);
-        }
-        let mut cur = first as usize;
-        let end = last as usize;
-        while cur <= end {
-            let w = cur >> 6;
-            let lo = cur & 63;
-            let hi = (end - (w << 6)).min(63);
-            let mask = if lo == 0 && hi == 63 {
-                u64::MAX
-            } else {
-                ((1u64 << (hi - lo + 1)) - 1) << lo
-            };
-            self.words[w] |= mask;
-            cur = (w + 1) << 6;
-        }
-        true
-    }
-
-    #[inline(always)]
-    fn has(&self, glyph: u16) -> bool {
-        self.words
-            .get((glyph as usize) >> 6)
-            .is_some_and(|&w| (w >> (glyph & 63)) & 1 != 0)
-    }
-
-    fn into_boxed(mut self) -> Box<[u64]> {
-        while self.words.last() == Some(&0) {
-            self.words.pop();
-        }
-        self.words.into_boxed_slice()
-    }
-}
-
-/// Calls `f` for each covered glyph in an OpenType Coverage table at `data`. Returns `false` if
-/// malformed or if `f` returns `false`. O(covered glyphs).
-fn for_each_coverage(data: &[u8], mut f: impl FnMut(u16) -> bool) -> bool {
-    let Ok(fmt) = u16_at(data, 0) else {
-        return false;
-    };
-    let Ok(count) = u16_at(data, 2) else {
-        return false;
-    };
-    match fmt {
-        1 => {
-            for i in 0..usize::from(count) {
-                let Ok(g) = u16_at(data, 4 + i * 2) else {
-                    return false;
-                };
-                if !f(g) {
-                    return false;
-                }
-            }
-            true
-        }
-        2 => {
-            for i in 0..usize::from(count) {
-                let at = 4 + i * 6;
-                let (Ok(first), Ok(last)) = (u16_at(data, at), u16_at(data, at + 2)) else {
-                    return false;
-                };
-                if first > last {
-                    return false;
-                }
-                let mut g = first;
-                loop {
-                    if !f(g) {
-                        return false;
-                    }
-                    if g == last {
-                        break;
-                    }
-                    g += 1;
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Marks every covered glyph of an OpenType Coverage table at `data`. O(ranges).
-fn mark_coverage(data: &[u8], bits: &mut GlyphBits) -> bool {
-    let Ok(fmt) = u16_at(data, 0) else {
-        return false;
-    };
-    let Ok(count) = u16_at(data, 2) else {
-        return false;
-    };
-    match fmt {
-        1 => {
-            for i in 0..usize::from(count) {
-                let Ok(g) = u16_at(data, 4 + i * 2) else {
-                    return false;
-                };
-                if !bits.mark(g) {
-                    return false;
-                }
-            }
-            true
-        }
-        2 => {
-            for i in 0..usize::from(count) {
-                let at = 4 + i * 6;
-                let (Ok(first), Ok(last)) = (u16_at(data, at), u16_at(data, at + 2)) else {
-                    return false;
-                };
-                if first > last || !bits.mark_range(first, last) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Marks every glyph mapped to a class where `pred(class)` holds. Returns `false` if malformed.
-/// O(entries or ranges).
-fn mark_class_def(data: &[u8], bits: &mut GlyphBits, mut pred: impl FnMut(u16) -> bool) -> bool {
-    let Ok(fmt) = u16_at(data, 0) else {
-        return false;
-    };
-    match fmt {
-        1 => {
-            let (Ok(start), Ok(count)) = (u16_at(data, 2), u16_at(data, 4)) else {
-                return false;
-            };
-            for i in 0..usize::from(count) {
-                let Ok(cls) = u16_at(data, 6 + i * 2) else {
-                    return false;
-                };
-                if pred(cls) {
-                    let Some(g) = start.checked_add(i as u16) else {
-                        return false;
-                    };
-                    if !bits.mark(g) {
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-        2 => {
-            let Ok(count) = u16_at(data, 2) else {
-                return false;
-            };
-            for i in 0..usize::from(count) {
-                let at = 4 + i * 6;
-                let (Ok(first), Ok(last), Ok(cls)) =
-                    (u16_at(data, at), u16_at(data, at + 2), u16_at(data, at + 4))
-                else {
-                    return false;
-                };
-                if first > last {
-                    return false;
-                }
-                if pred(cls) && !bits.mark_range(first, last) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Scans a `Context` / `ContextPos` subtable (OpenType types GSUB 5 / GPOS 7) and marks glyphs
-/// appearing in `input[1..]`. Returns `false` if malformed or class 0 is referenced. O(rules).
-fn mark_context_subtable(sub: &[u8], bits: &mut GlyphBits) -> bool {
-    let Ok(fmt) = u16_at(sub, 0) else {
-        return false;
-    };
-    match fmt {
-        1 => {
-            let Ok(rs_count) = u16_at(sub, 4) else {
-                return false;
-            };
-            for i in 0..usize::from(rs_count) {
-                let Ok(rs_off) = u16_at(sub, 6 + i * 2) else {
-                    return false;
-                };
-                if rs_off == 0 {
-                    continue;
-                }
-                let Some(rs) = sub.get(usize::from(rs_off)..) else {
-                    return false;
-                };
-                let Ok(r_count) = u16_at(rs, 0) else {
-                    return false;
-                };
-                for j in 0..usize::from(r_count) {
-                    let Ok(r_off) = u16_at(rs, 2 + j * 2) else {
-                        return false;
-                    };
-                    let Some(rule) = rs.get(usize::from(r_off)..) else {
-                        return false;
-                    };
-                    let Ok(g_count) = u16_at(rule, 0) else {
-                        return false;
-                    };
-                    for k in 1..usize::from(g_count) {
-                        let Ok(g) = u16_at(rule, 4 + (k - 1) * 2) else {
-                            return false;
-                        };
-                        if !bits.mark(g) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        }
-        2 => {
-            let (Ok(cd_off), Ok(cs_count)) = (u16_at(sub, 4), u16_at(sub, 6)) else {
-                return false;
-            };
-            let Some(cd) = sub.get(usize::from(cd_off)..) else {
-                return false;
-            };
-            let mut classes = Vec::new();
-            for i in 0..usize::from(cs_count) {
-                let Ok(cs_off) = u16_at(sub, 8 + i * 2) else {
-                    return false;
-                };
-                if cs_off == 0 {
-                    continue;
-                }
-                let Some(cs) = sub.get(usize::from(cs_off)..) else {
-                    return false;
-                };
-                let Ok(r_count) = u16_at(cs, 0) else {
-                    return false;
-                };
-                for j in 0..usize::from(r_count) {
-                    let Ok(r_off) = u16_at(cs, 2 + j * 2) else {
-                        return false;
-                    };
-                    let Some(rule) = cs.get(usize::from(r_off)..) else {
-                        return false;
-                    };
-                    let Ok(g_count) = u16_at(rule, 0) else {
-                        return false;
-                    };
-                    for k in 1..usize::from(g_count) {
-                        let Ok(c) = u16_at(rule, 4 + (k - 1) * 2) else {
-                            return false;
-                        };
-                        if c == 0 {
-                            return false;
-                        }
-                        if !classes.contains(&c) {
-                            classes.push(c);
-                        }
-                    }
-                }
-            }
-            if classes.is_empty() {
-                true
-            } else {
-                classes.sort_unstable();
-                mark_class_def(cd, bits, |c| classes.binary_search(&c).is_ok())
-            }
-        }
-        3 => {
-            let Ok(g_count) = u16_at(sub, 2) else {
-                return false;
-            };
-            for k in 1..usize::from(g_count) {
-                let Ok(cov_off) = u16_at(sub, 6 + k * 2) else {
-                    return false;
-                };
-                let Some(cov) = sub.get(usize::from(cov_off)..) else {
-                    return false;
-                };
-                if !mark_coverage(cov, bits) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Scans a `ChainedContext` / `ChainedContextPos` subtable (OpenType types GSUB 6 / GPOS 8) and
-/// marks glyphs appearing in `input[1..]` and `lookahead`. Returns `false` if malformed or class
-/// 0 is referenced. O(rules).
-fn mark_chained_context_subtable(sub: &[u8], bits: &mut GlyphBits) -> bool {
-    let Ok(fmt) = u16_at(sub, 0) else {
-        return false;
-    };
-    match fmt {
-        1 => {
-            let Ok(rs_count) = u16_at(sub, 4) else {
-                return false;
-            };
-            for i in 0..usize::from(rs_count) {
-                let Ok(rs_off) = u16_at(sub, 6 + i * 2) else {
-                    return false;
-                };
-                if rs_off == 0 {
-                    continue;
-                }
-                let Some(rs) = sub.get(usize::from(rs_off)..) else {
-                    return false;
-                };
-                let Ok(r_count) = u16_at(rs, 0) else {
-                    return false;
-                };
-                for j in 0..usize::from(r_count) {
-                    let Ok(r_off) = u16_at(rs, 2 + j * 2) else {
-                        return false;
-                    };
-                    let Some(rule) = rs.get(usize::from(r_off)..) else {
-                        return false;
-                    };
-                    let Ok(bt_count) = u16_at(rule, 0) else {
-                        return false;
-                    };
-                    let mut pos = 2 + usize::from(bt_count) * 2;
-                    let Ok(in_count) = u16_at(rule, pos) else {
-                        return false;
-                    };
-                    pos += 2;
-                    for k in 1..usize::from(in_count) {
-                        let Ok(g) = u16_at(rule, pos + (k - 1) * 2) else {
-                            return false;
-                        };
-                        if !bits.mark(g) {
-                            return false;
-                        }
-                    }
-                    pos += usize::from(in_count.saturating_sub(1)) * 2;
-                    let Ok(la_count) = u16_at(rule, pos) else {
-                        return false;
-                    };
-                    pos += 2;
-                    for k in 0..usize::from(la_count) {
-                        let Ok(g) = u16_at(rule, pos + k * 2) else {
-                            return false;
-                        };
-                        if !bits.mark(g) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        }
-        2 => {
-            let (Ok(in_cd_off), Ok(la_cd_off), Ok(cs_count)) =
-                (u16_at(sub, 6), u16_at(sub, 8), u16_at(sub, 10))
-            else {
-                return false;
-            };
-            let mut in_classes = Vec::new();
-            let mut la_classes = Vec::new();
-            for i in 0..usize::from(cs_count) {
-                let Ok(cs_off) = u16_at(sub, 12 + i * 2) else {
-                    return false;
-                };
-                if cs_off == 0 {
-                    continue;
-                }
-                let Some(cs) = sub.get(usize::from(cs_off)..) else {
-                    return false;
-                };
-                let Ok(r_count) = u16_at(cs, 0) else {
-                    return false;
-                };
-                for j in 0..usize::from(r_count) {
-                    let Ok(r_off) = u16_at(cs, 2 + j * 2) else {
-                        return false;
-                    };
-                    let Some(rule) = cs.get(usize::from(r_off)..) else {
-                        return false;
-                    };
-                    let Ok(bt_count) = u16_at(rule, 0) else {
-                        return false;
-                    };
-                    let mut pos = 2 + usize::from(bt_count) * 2;
-                    let Ok(in_count) = u16_at(rule, pos) else {
-                        return false;
-                    };
-                    pos += 2;
-                    for k in 1..usize::from(in_count) {
-                        let Ok(c) = u16_at(rule, pos + (k - 1) * 2) else {
-                            return false;
-                        };
-                        if c == 0 {
-                            return false;
-                        }
-                        if !in_classes.contains(&c) {
-                            in_classes.push(c);
-                        }
-                    }
-                    pos += usize::from(in_count.saturating_sub(1)) * 2;
-                    let Ok(la_count) = u16_at(rule, pos) else {
-                        return false;
-                    };
-                    pos += 2;
-                    for k in 0..usize::from(la_count) {
-                        let Ok(c) = u16_at(rule, pos + k * 2) else {
-                            return false;
-                        };
-                        if c == 0 {
-                            return false;
-                        }
-                        if !la_classes.contains(&c) {
-                            la_classes.push(c);
-                        }
-                    }
-                }
-            }
-            if !in_classes.is_empty() {
-                let Some(cd) = sub.get(usize::from(in_cd_off)..) else {
-                    return false;
-                };
-                in_classes.sort_unstable();
-                if !mark_class_def(cd, bits, |c| in_classes.binary_search(&c).is_ok()) {
-                    return false;
-                }
-            }
-            if !la_classes.is_empty() {
-                let Some(cd) = sub.get(usize::from(la_cd_off)..) else {
-                    return false;
-                };
-                la_classes.sort_unstable();
-                if !mark_class_def(cd, bits, |c| la_classes.binary_search(&c).is_ok()) {
-                    return false;
-                }
-            }
-            true
-        }
-        3 => {
-            let Ok(bt_count) = u16_at(sub, 2) else {
-                return false;
-            };
-            let mut pos = 4 + usize::from(bt_count) * 2;
-            let Ok(in_count) = u16_at(sub, pos) else {
-                return false;
-            };
-            pos += 2;
-            for k in 1..usize::from(in_count) {
-                let Ok(cov_off) = u16_at(sub, pos + k * 2) else {
-                    return false;
-                };
-                let Some(cov) = sub.get(usize::from(cov_off)..) else {
-                    return false;
-                };
-                if !mark_coverage(cov, bits) {
-                    return false;
-                }
-            }
-            pos += usize::from(in_count) * 2;
-            let Ok(la_count) = u16_at(sub, pos) else {
-                return false;
-            };
-            pos += 2;
-            for k in 0..usize::from(la_count) {
-                let Ok(cov_off) = u16_at(sub, pos + k * 2) else {
-                    return false;
-                };
-                let Some(cov) = sub.get(usize::from(cov_off)..) else {
-                    return false;
-                };
-                if !mark_coverage(cov, bits) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Calls `f(inner_type, subtable)` for every subtable in a `GSUB`/`GPOS` lookup, unwrapping one
-/// level of extension subtable (`ext_type`). Returns `false` on malformed or nested extensions.
-fn for_each_subtable<'a>(
-    lookup: &'a [u8],
-    ext_type: u16,
-    mut f: impl FnMut(u16, &'a [u8]) -> bool,
-) -> bool {
-    let (Ok(ltype), Ok(sub_count)) = (u16_at(lookup, 0), u16_at(lookup, 4)) else {
-        return false;
-    };
-    for s in 0..usize::from(sub_count) {
-        let Ok(off) = u16_at(lookup, 6 + s * 2) else {
-            return false;
-        };
-        let Some(sub) = lookup.get(usize::from(off)..) else {
-            return false;
-        };
-        if ltype == ext_type {
-            let (Ok(fmt), Ok(inner_type), Ok(ext_off)) =
-                (u16_at(sub, 0), u16_at(sub, 2), u32_at(sub, 4))
-            else {
-                return false;
-            };
-            if fmt != 1 || inner_type == ext_type {
-                return false;
-            }
-            let Some(inner) = sub.get(ext_off as usize..) else {
-                return false;
-            };
-            if !f(inner_type, inner) {
-                return false;
-            }
-        } else if !f(ltype, sub) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Builds the sound per-face bitset of glyphs that may be inspected as a second or lookahead glyph
-/// by any `GPOS`, `GSUB`, or `kern` lookup. Returns `None` if the face has tables we decline to
-/// analyse (`morx`, `kerx`, `GPOS` cursive positioning, non-zero class-0 PairPos, malformed data,
-/// or work cap exceeded). O(lookup subtable entries).
-fn build_tail_second(face: &Face) -> Option<Box<[u64]>> {
-    let font = face.font();
-    if font.table(Tag::new(b"morx")).is_some() || font.table(Tag::new(b"kerx")).is_some() {
-        return None;
-    }
-    let mut bits = GlyphBits::new();
-    // 1. Scan GPOS.
-    if let Some(gpos) = font.table(Tag::new(b"GPOS")) {
-        if crate::tables::layout::Table::parse(gpos).is_err() {
-            return None;
-        }
-        let ll_off = usize::from(u16_at(gpos, 8).ok()?);
-        let ll = gpos.get(ll_off..)?;
-        let l_count = usize::from(u16_at(ll, 0).ok()?);
-        for i in 0..l_count {
-            let l_off = usize::from(u16_at(ll, 2 + i * 2).ok()?);
-            let lookup = ll.get(l_off..)?;
-            let ok = for_each_subtable(lookup, 9, |ltype, sub| match ltype {
-                1 => true,
-                2 => {
-                    let Ok(fmt) = u16_at(sub, 0) else {
-                        return false;
-                    };
-                    match fmt {
-                        1 => {
-                            let (Ok(vf1), Ok(vf2), Ok(ps_count)) =
-                                (u16_at(sub, 4), u16_at(sub, 6), u16_at(sub, 8))
-                            else {
-                                return false;
-                            };
-                            let val_size = ((vf1 & 0xFF).count_ones() + (vf2 & 0xFF).count_ones())
-                                as usize
-                                * 2;
-                            let rec_size = 2 + val_size;
-                            for p in 0..usize::from(ps_count) {
-                                let Ok(ps_off) = u16_at(sub, 10 + p * 2) else {
-                                    return false;
-                                };
-                                let Some(ps) = sub.get(usize::from(ps_off)..) else {
-                                    return false;
-                                };
-                                let Ok(pair_count) = u16_at(ps, 0) else {
-                                    return false;
-                                };
-                                let end = match usize::from(pair_count)
-                                    .checked_mul(rec_size)
-                                    .and_then(|n| n.checked_add(2))
-                                {
-                                    Some(n) if n <= ps.len() => n,
-                                    _ => return false,
-                                };
-                                let _ = end;
-                                for r in 0..usize::from(pair_count) {
-                                    let rec_at = 2 + r * rec_size;
-                                    let Ok(sec) = u16_at(ps, rec_at) else {
-                                        return false;
-                                    };
-                                    let val_slice = &ps[rec_at + 2..rec_at + rec_size];
-                                    if val_slice.iter().any(|&b| b != 0) && !bits.mark(sec) {
-                                        return false;
-                                    }
-                                }
-                            }
-                            true
-                        }
-                        2 => {
-                            let (Ok(vf1), Ok(vf2), Ok(c2_off), Ok(n1), Ok(n2)) = (
-                                u16_at(sub, 4),
-                                u16_at(sub, 6),
-                                u16_at(sub, 10),
-                                u16_at(sub, 12),
-                                u16_at(sub, 14),
-                            ) else {
-                                return false;
-                            };
-                            let val_size = ((vf1 & 0xFF).count_ones() + (vf2 & 0xFF).count_ones())
-                                as usize
-                                * 2;
-                            let (n1, n2) = (usize::from(n1), usize::from(n2));
-                            let matrix_len = match n1
-                                .checked_mul(n2)
-                                .and_then(|n| n.checked_mul(val_size))
-                                .and_then(|n| n.checked_add(16))
-                            {
-                                Some(n) if n <= sub.len() => n,
-                                _ => return false,
-                            };
-                            let matrix = &sub[16..matrix_len];
-                            if n2 == 0 || val_size == 0 {
-                                return true;
-                            }
-                            let mut nz_cols = vec![false; n2];
-                            let row_stride = n2 * val_size;
-                            for r in 0..n1 {
-                                let row = &matrix[r * row_stride..(r + 1) * row_stride];
-                                // Class 0 covers all unmapped glyphs; bail if it can be non-zero.
-                                if row[..val_size].iter().any(|&b| b != 0) {
-                                    return false;
-                                }
-                                for c in 1..n2 {
-                                    if !nz_cols[c]
-                                        && row[c * val_size..(c + 1) * val_size]
-                                            .iter()
-                                            .any(|&b| b != 0)
-                                    {
-                                        nz_cols[c] = true;
-                                    }
-                                }
-                            }
-                            let Some(cd2) = sub.get(usize::from(c2_off)..) else {
-                                return false;
-                            };
-                            mark_class_def(cd2, &mut bits, |c| {
-                                let ci = usize::from(c);
-                                ci > 0 && ci < n2 && nz_cols[ci]
-                            })
-                        }
-                        _ => false,
-                    }
-                }
-                3 => false,
-                4..=6 => {
-                    let Ok(fmt) = u16_at(sub, 0) else {
-                        return false;
-                    };
-                    if fmt != 1 {
-                        return false;
-                    }
-                    let Ok(m_cov_off) = u16_at(sub, 2) else {
-                        return false;
-                    };
-                    let Some(m_cov) = sub.get(usize::from(m_cov_off)..) else {
-                        return false;
-                    };
-                    mark_coverage(m_cov, &mut bits)
-                }
-                7 => mark_context_subtable(sub, &mut bits),
-                8 => mark_chained_context_subtable(sub, &mut bits),
-                _ => false,
-            });
-            if !ok {
-                return None;
-            }
-        }
-    }
-    // 2. Scan GSUB: mark ligature components and contextual input[1..]/lookahead glyphs.
-    let mut gsub_has_ctx = false;
-    let mut gsub_has_simple = false;
-    if let Some(gsub) = font.table(Tag::new(b"GSUB")) {
-        if crate::tables::layout::Table::parse(gsub).is_err() {
-            return None;
-        }
-        let ll_off = usize::from(u16_at(gsub, 8).ok()?);
-        let ll = gsub.get(ll_off..)?;
-        let l_count = usize::from(u16_at(ll, 0).ok()?);
-        for i in 0..l_count {
-            let l_off = usize::from(u16_at(ll, 2 + i * 2).ok()?);
-            let lookup = ll.get(l_off..)?;
-            let ok = for_each_subtable(lookup, 7, |ltype, sub| match ltype {
-                1..=3 => {
-                    gsub_has_simple = true;
-                    true
-                }
-                4 => {
-                    gsub_has_ctx = true;
-                    let Ok(ls_count) = u16_at(sub, 4) else {
-                        return false;
-                    };
-                    for p in 0..usize::from(ls_count) {
-                        let Ok(ls_off) = u16_at(sub, 6 + p * 2) else {
-                            return false;
-                        };
-                        let Some(ls) = sub.get(usize::from(ls_off)..) else {
-                            return false;
-                        };
-                        let Ok(lig_count) = u16_at(ls, 0) else {
-                            return false;
-                        };
-                        for q in 0..usize::from(lig_count) {
-                            let Ok(lig_off) = u16_at(ls, 2 + q * 2) else {
-                                return false;
-                            };
-                            let Some(lig) = ls.get(usize::from(lig_off)..) else {
-                                return false;
-                            };
-                            let Ok(comp_count) = u16_at(lig, 2) else {
-                                return false;
-                            };
-                            for c in 1..usize::from(comp_count) {
-                                let Ok(g) = u16_at(lig, 4 + (c - 1) * 2) else {
-                                    return false;
-                                };
-                                if !bits.mark(g) {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    true
-                }
-                5 => {
-                    gsub_has_ctx = true;
-                    mark_context_subtable(sub, &mut bits)
-                }
-                6 => {
-                    gsub_has_ctx = true;
-                    mark_chained_context_subtable(sub, &mut bits)
-                }
-                // ReverseChainingContextSingleSubst looks ahead at the next glyph; handle conservatively.
-                8 => false,
-                _ => false,
-            });
-            if !ok {
-                return None;
-            }
-        }
-        // Close over GSUB type 1/2/3 outputs whose inputs are already marked, so a pre-GSUB
-        // lookahead glyph substituted later into `single.glyph` cannot slip past the bitset.
-        if gsub_has_ctx && gsub_has_simple {
-            for _pass in 0..4 {
-                let mut changed = false;
-                for i in 0..l_count {
-                    let l_off = usize::from(u16_at(ll, 2 + i * 2).ok()?);
-                    let lookup = ll.get(l_off..)?;
-                    let ok = for_each_subtable(lookup, 7, |ltype, sub| match ltype {
-                        1 => {
-                            let (Ok(fmt), Ok(cov_off)) = (u16_at(sub, 0), u16_at(sub, 2)) else {
-                                return false;
-                            };
-                            let Some(cov) = sub.get(usize::from(cov_off)..) else {
-                                return false;
-                            };
-                            match fmt {
-                                1 => {
-                                    let Ok(delta) = u16_at(sub, 4) else {
-                                        return false;
-                                    };
-                                    for_each_coverage(cov, |g| {
-                                        if bits.has(g) {
-                                            let out = g.wrapping_add(delta);
-                                            if !bits.has(out) {
-                                                changed = true;
-                                                return bits.mark(out);
-                                            }
-                                        }
-                                        true
-                                    })
-                                }
-                                2 => {
-                                    let Ok(count) = u16_at(sub, 4) else {
-                                        return false;
-                                    };
-                                    let mut idx = 0usize;
-                                    for_each_coverage(cov, |g| {
-                                        if idx >= usize::from(count) {
-                                            return false;
-                                        }
-                                        if bits.has(g) {
-                                            let Ok(out) = u16_at(sub, 6 + idx * 2) else {
-                                                return false;
-                                            };
-                                            if !bits.has(out) {
-                                                changed = true;
-                                                if !bits.mark(out) {
-                                                    return false;
-                                                }
-                                            }
-                                        }
-                                        idx += 1;
-                                        true
-                                    })
-                                }
-                                _ => false,
-                            }
-                        }
-                        2 => {
-                            let (Ok(cov_off), Ok(seq_count)) = (u16_at(sub, 2), u16_at(sub, 4))
-                            else {
-                                return false;
-                            };
-                            let Some(cov) = sub.get(usize::from(cov_off)..) else {
-                                return false;
-                            };
-                            let mut idx = 0usize;
-                            for_each_coverage(cov, |g| {
-                                if idx >= usize::from(seq_count) {
-                                    return false;
-                                }
-                                if bits.has(g) {
-                                    let Ok(seq_off) = u16_at(sub, 6 + idx * 2) else {
-                                        return false;
-                                    };
-                                    let Some(seq) = sub.get(usize::from(seq_off)..) else {
-                                        return false;
-                                    };
-                                    let Ok(sc) = u16_at(seq, 0) else {
-                                        return false;
-                                    };
-                                    for k in 0..usize::from(sc) {
-                                        let Ok(out) = u16_at(seq, 2 + k * 2) else {
-                                            return false;
-                                        };
-                                        if !bits.has(out) {
-                                            changed = true;
-                                            if !bits.mark(out) {
-                                                return false;
-                                            }
-                                        }
-                                    }
-                                }
-                                idx += 1;
-                                true
-                            })
-                        }
-                        3 => {
-                            let (Ok(cov_off), Ok(set_count)) = (u16_at(sub, 2), u16_at(sub, 4))
-                            else {
-                                return false;
-                            };
-                            let Some(cov) = sub.get(usize::from(cov_off)..) else {
-                                return false;
-                            };
-                            let mut idx = 0usize;
-                            for_each_coverage(cov, |g| {
-                                if idx >= usize::from(set_count) {
-                                    return false;
-                                }
-                                if bits.has(g) {
-                                    let Ok(set_off) = u16_at(sub, 6 + idx * 2) else {
-                                        return false;
-                                    };
-                                    let Some(set) = sub.get(usize::from(set_off)..) else {
-                                        return false;
-                                    };
-                                    let Ok(ac) = u16_at(set, 0) else {
-                                        return false;
-                                    };
-                                    for k in 0..usize::from(ac) {
-                                        let Ok(out) = u16_at(set, 2 + k * 2) else {
-                                            return false;
-                                        };
-                                        if !bits.has(out) {
-                                            changed = true;
-                                            if !bits.mark(out) {
-                                                return false;
-                                            }
-                                        }
-                                    }
-                                }
-                                idx += 1;
-                                true
-                            })
-                        }
-                        _ => true,
-                    });
-                    if !ok {
-                        return None;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-        }
-    }
-    // 3. Scan legacy `kern` table if present.
-    if let Some(kern) = font.table(Tag::new(b"kern")) {
-        let (Ok(ver), Ok(n_tables)) = (u16_at(kern, 0), u16_at(kern, 2)) else {
-            return None;
-        };
-        if ver != 0 {
-            return None;
-        }
-        let mut at = 4usize;
-        for _ in 0..usize::from(n_tables) {
-            let (Ok(len), Ok(cov)) = (u16_at(kern, at + 2), u16_at(kern, at + 4)) else {
-                return None;
-            };
-            let len = usize::from(len);
-            if len < 6 || at + len > kern.len() {
-                return None;
-            }
-            let fmt = cov >> 8;
-            if fmt != 0 {
-                return None;
-            }
-            let body = &kern[at + 6..at + len];
-            let Ok(n_pairs) = u16_at(body, 0) else {
-                return None;
-            };
-            for p in 0..usize::from(n_pairs) {
-                let p_at = 8 + p * 6;
-                let (Ok(right), Ok(val)) = (u16_at(body, p_at + 2), u16_at(body, p_at + 4)) else {
-                    return None;
-                };
-                if val != 0 && !bits.mark(right) {
-                    return None;
-                }
-            }
-            at += len;
-        }
-    }
-    Some(bits.into_boxed())
 }
 
 #[cfg(test)]
@@ -2735,5 +1809,96 @@ mod tests {
         assert!(!Units::glyph_tail_safe(&bits, 64 + 5));
         assert!(Units::glyph_tail_safe(&bits, 64 + 6));
         assert!(Units::glyph_tail_safe(&bits, 5000));
+    }
+
+    #[test]
+    fn plain_single_char_rejects_hidden_marks_and_multi_char() {
+        assert!(is_plain_single_char("a".as_bytes()));
+        assert!(is_plain_single_char("漢".as_bytes()));
+        assert!(!is_plain_single_char("".as_bytes()));
+        assert!(!is_plain_single_char("fi".as_bytes()));
+        assert!(!is_plain_single_char("\u{200B}".as_bytes()));
+        assert!(!is_plain_single_char("\u{00AD}".as_bytes()));
+        assert!(!is_plain_single_char("\u{FEFF}".as_bytes()));
+        assert!(!is_plain_single_char("\u{0301}".as_bytes()));
+    }
+
+    #[test]
+    fn sum_and_tail_second_skip_hidden_chars_and_rtl_voices() {
+        let mut units = Units::default();
+        let look = Arc::new(Look {
+            nr: 0,
+            face: 1,
+            coords: Box::new([]),
+            size: 16,
+            language: "".into(),
+            features: Box::new([]),
+        });
+        // Add an empty (all-safe) TailSecond entry for face 1.
+        units.tail_seconds.push(TailSecond {
+            face: 1,
+            bits: Some(Box::new([])),
+        });
+        units.voices.push(Voice {
+            look: Arc::clone(&look),
+            script: Script::Latin,
+            direction: Direction::LeftToRight,
+            letters: true,
+            whole: false,
+            tails: true,
+            bound: false,
+            count: 0,
+            open: 0,
+            singles: None,
+            tail_second: Some(0),
+        });
+        units.voices.push(Voice {
+            look,
+            script: Script::Hebrew,
+            direction: Direction::RightToLeft,
+            letters: true,
+            whole: false,
+            tails: true,
+            bound: false,
+            count: 0,
+            open: 0,
+            singles: None,
+            tail_second: Some(0),
+        });
+        // RTL voice must never expose `tail_second` or `ensure_tail_second`.
+        assert!(units.tail_second(0).is_some());
+        assert!(units.tail_second(1).is_none());
+        assert!(units.ensure_tail_second(1, None).is_none());
+
+        // Add shaped units for LTR voice 0: prev (Tail::Cluster), plain 'a', hidden U+200B.
+        let g = ShapedGlyph {
+            glyph: 5,
+            cluster: 0,
+            x_advance: 500,
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+            unsafe_to_break: false,
+        };
+        let add_shaped = |units: &mut Units, voice: u16, text: &str, tail: Tail| {
+            let nr = units.put(voice, [ANY, ANY], text, State::Shaped);
+            let (kept, adv, _) = units.keep(&[g], 0);
+            let u = &mut units.units[nr as usize];
+            (u.glyphs, u.advance, u.tail) = (kept, adv, tail);
+            nr
+        };
+        let prev = add_shaped(&mut units, 0, "V", Tail::Cluster);
+        let plain = add_shaped(&mut units, 0, "a", Tail::None);
+        let zwsp = add_shaped(&mut units, 0, "\u{200B}", Tail::None);
+        let comb = add_shaped(&mut units, 0, "\u{0301}", Tail::None);
+        let rtl_prev = add_shaped(&mut units, 1, "א", Tail::Cluster);
+        let rtl_next = add_shaped(&mut units, 1, "ב", Tail::None);
+
+        // Plain LTR single char bypasses `sums` and returns Some([0, 0]).
+        assert_eq!(units.sum(prev, plain), Some([0, 0]));
+        // Hidden char, combining mark, and RTL voice must NOT bypass `sums` (no entry => None).
+        assert_eq!(units.sum(prev, zwsp), None);
+        assert_eq!(units.sum(prev, comb), None);
+        assert_eq!(units.sum(rtl_prev, rtl_next), None);
     }
 }
