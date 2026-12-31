@@ -222,7 +222,7 @@ pub(crate) mod tests {
         for (flags, format, body) in subtables {
             match apple {
                 true => out.u32(8 + body.len() as u32).u8(*flags).u8(*format).u16(0),
-                false => (out.u16(0).u16(6 + body.len() as u16))
+                false => (out.u16(0).u16((6 + body.len()) as u16))
                     .u8(*format)
                     .u8(*flags),
             };
