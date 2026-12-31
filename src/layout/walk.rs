@@ -89,6 +89,150 @@ pub(super) struct Atom {
     pub node: Node,
 }
 
+/// Structure-of-Arrays breakable atom buffer for a uniform-scale paragraph, ready for
+/// sub-linear prefix-sum line breaking in `RebreakCache`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(super) struct SoaAtoms {
+    /// Byte offset in the paragraph's text where each atom ends; bit 31 ([`ATOM_UNSAFE`]) marks an unsafe break.
+    pub end: Vec<u32>,
+    /// Cumulative advance in font units from paragraph start (`px[i] = sum_{j<=i} adv[j]`).
+    pub px: Vec<i32>,
+    /// Trailing hanging space in font units (`0 <= hang <= adv`, or `u16::MAX` when all-hang).
+    pub hang: Vec<u16>,
+    /// Inter-atom kerning adjustment in font units; allocated lazily only when `has_kern` is true.
+    pub kern: Vec<i16>,
+    /// Restarted line-break state at `end`, read only at the chosen line break.
+    pub node: Vec<Node>,
+    /// True when every atom advance is non-negative (`px` is monotonically non-decreasing).
+    pub monotone: bool,
+    /// True when at least one atom carries a non-zero inter-atom kerning adjustment.
+    pub has_kern: bool,
+    /// True when at least one atom carries non-zero trailing hanging space.
+    pub has_hang: bool,
+    /// Paragraph total content advance in font units (`px.last() - trailing hang`).
+    pub total_content_fu: i32,
+    /// Maximum single-atom advance in font units.
+    pub max_atom_fu: i32,
+}
+
+#[allow(dead_code)]
+impl SoaAtoms {
+    /// Creates an empty collector. O(1).
+    pub fn new() -> SoaAtoms {
+        SoaAtoms {
+            monotone: true,
+            ..SoaAtoms::default()
+        }
+    }
+
+    /// Number of collected atoms. O(1).
+    pub fn len(&self) -> usize {
+        self.end.len()
+    }
+
+    /// Whether no atoms are held. O(1).
+    pub fn is_empty(&self) -> bool {
+        self.end.is_empty()
+    }
+
+    /// Clears all arrays while retaining capacity. O(1).
+    pub fn clear(&mut self) {
+        self.end.clear();
+        self.px.clear();
+        self.hang.clear();
+        self.kern.clear();
+        self.node.clear();
+        self.monotone = true;
+        self.has_kern = false;
+        self.has_hang = false;
+        self.total_content_fu = 0;
+        self.max_atom_fu = 0;
+    }
+
+    /// Truncates all arrays to `len` and resets aggregate flags if emptied. O(1).
+    pub fn truncate(&mut self, len: usize) {
+        if len == 0 {
+            self.clear();
+            return;
+        }
+        self.end.truncate(len);
+        self.px.truncate(len);
+        self.hang.truncate(len);
+        if !self.kern.is_empty() {
+            self.kern.truncate(len);
+        }
+        self.node.truncate(len);
+    }
+
+    /// Appends one atom, updating cumulative prefix sum and aggregate flags. Returns `false` if
+    /// the cumulative font-unit advance overflows `i32`. O(1) amortised.
+    pub fn push_atom(&mut self, end: u32, adv: i16, hang: u16, kern: i16, node: Node) -> bool {
+        let prev_px = self.px.last().copied().unwrap_or(0);
+        let Some(next_px) = prev_px.checked_add(i32::from(adv)) else {
+            return false;
+        };
+        if adv < 0 {
+            self.monotone = false;
+        }
+        if kern != 0 {
+            if !self.has_kern {
+                self.kern.resize(self.end.len(), 0);
+                self.has_kern = true;
+            }
+            self.kern.push(kern);
+        } else if self.has_kern {
+            self.kern.push(0);
+        }
+        if hang != 0 {
+            self.has_hang = true;
+        }
+        let adv_i32 = i32::from(adv);
+        if adv_i32 > self.max_atom_fu {
+            self.max_atom_fu = adv_i32;
+        }
+        self.total_content_fu = if hang == u16::MAX {
+            prev_px
+        } else {
+            next_px.saturating_sub(i32::from(hang))
+        };
+        self.end.push(end);
+        self.px.push(next_px);
+        self.hang.push(hang);
+        self.node.push(node);
+        true
+    }
+}
+
+/// Sink receiving breakable atoms from [`Machine::atoms_of_once`].
+trait AtomSink {
+    fn push(&mut self, end: u32, adv: i16, hang: u16, kern: i16, node: Node) -> bool;
+}
+
+impl AtomSink for Vec<Atom> {
+    #[inline(always)]
+    fn push(&mut self, end: u32, adv: i16, hang: u16, kern: i16, node: Node) -> bool {
+        Vec::push(
+            self,
+            Atom {
+                end,
+                adv,
+                hang,
+                kern,
+                node,
+            },
+        );
+        true
+    }
+}
+
+impl AtomSink for SoaAtoms {
+    #[inline(always)]
+    fn push(&mut self, end: u32, adv: i16, hang: u16, kern: i16, node: Node) -> bool {
+        self.push_atom(end, adv, hang, kern, node)
+    }
+}
+
 /// What ends the last line that a text may have, if there is more.
 #[derive(Clone, Debug)]
 pub(super) struct Rest {
@@ -441,6 +585,8 @@ pub(crate) struct Machine {
     /// Those of the piece at work, and the state behind them.
     letters: Vec<Letter>,
     then: Option<Node>,
+    /// Reusable buffer for [`super::draw::Part`]s during [`Machine::put`].
+    pub(super) parts_scratch: Vec<super::draw::Part>,
 }
 
 /// Where a line may end.
@@ -1710,25 +1856,18 @@ impl Machine {
         })
     }
 
-    /// Collects compact breakable [`Atom`]s for a uniform-scale paragraph `[start..end]` into
-    /// `out`, returning `(scale, then, plain_hang)` if every break opportunity is safe and fits in
-    /// [`Atom`]. O(bytes of the paragraph).
-    pub(super) fn atoms_of(
-        &mut self,
-        road: &Road,
-        start: usize,
-        end: usize,
-        out: &mut Vec<Atom>,
-    ) -> Result<Option<(i64, Then, bool)>, Unmarked> {
+    /// Validates that `[start..end]` is a uniform-scale, non-spaced, non-mute text paragraph and
+    /// returns `(single_level)` or `None` if incompatible with fast atom re-breaking. O(spans).
+    fn check_atom_para(&self, road: &Road, start: usize, end: usize) -> Option<bool> {
         if start >= end || end >= ATOM_UNSAFE as usize || road.indent(start) < 0 {
-            return Ok(None);
+            return None;
         }
         let mut leg = road.leg(start);
         let first_lay = road.lay(&leg);
         let scale = first_lay.scale;
         let metrics = first_lay.metrics;
         if scale <= 0 {
-            return Ok(None);
+            return None;
         }
         let base_level = road.base(start);
         let mut single_level = true;
@@ -1739,7 +1878,7 @@ impl Machine {
                 || lay.scale != scale
                 || lay.metrics != metrics
             {
-                return Ok(None);
+                return None;
             }
             single_level &= road.level_of(&leg) == base_level;
             if leg.until >= end {
@@ -1747,6 +1886,35 @@ impl Machine {
             }
             road.pass(&mut leg);
         }
+        Some(single_level)
+    }
+
+    /// Computes whether paragraph `[start..end]` qualifies for fast plain hanging whitespace.
+    /// O(bytes of the paragraph) for non-ASCII, O(1) fast-path check for ASCII.
+    fn is_plain_hang(road: &Road, start: usize, end: usize, single_level: bool) -> bool {
+        let slice = &road.text[start..end];
+        single_level
+            && (slice.is_ascii()
+                || !slice.chars().any(|c| {
+                    let p = Place::of(c).properties();
+                    (p.default_ignorable && is_default_ignorable(u32::from(c)))
+                        || (is_space(c, p) && c != ' ')
+                }))
+    }
+
+    /// Collects compact breakable [`Atom`]s for a uniform-scale paragraph `[start..end]` into
+    /// `out`, returning `(scale, then, plain_hang)` if every break opportunity is safe and fits in
+    /// [`Atom`]. O(bytes of the paragraph).
+    pub(super) fn atoms_of(
+        &mut self,
+        road: &Road,
+        start: usize,
+        end: usize,
+        out: &mut Vec<Atom>,
+    ) -> Result<Option<(i64, Then, bool)>, Unmarked> {
+        let Some(single_level) = self.check_atom_para(road, start, end) else {
+            return Ok(None);
+        };
         let saved = out.len();
         let res = self.steady(|machine| {
             out.truncate(saved);
@@ -1756,24 +1924,50 @@ impl Machine {
             out.truncate(saved);
             return Ok(None);
         };
-        let slice = &road.text[start..end];
-        let plain_hang = single_level
-            && (slice.is_ascii()
-                || !slice.chars().any(|c| {
-                    let p = Place::of(c).properties();
-                    (p.default_ignorable && is_default_ignorable(u32::from(c)))
-                        || (is_space(c, p) && c != ' ')
-                }));
-        Ok(Some((scale, then, plain_hang)))
+        Ok(Some((
+            scale,
+            then,
+            Self::is_plain_hang(road, start, end, single_level),
+        )))
     }
 
-    /// Collects breakable [`Atom`]s for paragraph `[start..end]` in one walk. O(bytes of the paragraph).
-    fn atoms_of_once(
+    /// Collects Structure-of-Arrays prefix-sum atoms for a uniform-scale paragraph `[start..end]`
+    /// into `out`, returning `(scale, then, plain_hang)`. O(bytes of the paragraph).
+    #[allow(dead_code)]
+    pub(super) fn atoms_soa_of(
         &mut self,
         road: &Road,
         start: usize,
         end: usize,
-        out: &mut Vec<Atom>,
+        out: &mut SoaAtoms,
+    ) -> Result<Option<(i64, Then, bool)>, Unmarked> {
+        let Some(single_level) = self.check_atom_para(road, start, end) else {
+            return Ok(None);
+        };
+        let saved = out.len();
+        let res = self.steady(|machine| {
+            out.truncate(saved);
+            machine.atoms_of_once(road, start, end, out)
+        })?;
+        let Some((scale, then)) = res else {
+            out.truncate(saved);
+            return Ok(None);
+        };
+        Ok(Some((
+            scale,
+            then,
+            Self::is_plain_hang(road, start, end, single_level),
+        )))
+    }
+
+    /// Collects breakable atoms for paragraph `[start..end]` in one walk into `out`.
+    /// O(bytes of the paragraph).
+    fn atoms_of_once<S: AtomSink>(
+        &mut self,
+        road: &Road,
+        start: usize,
+        end: usize,
+        out: &mut S,
     ) -> Result<Option<(i64, Then)>, Hard> {
         let text = road.text;
         let start_node = Node::first(&text[start..]);
@@ -1816,13 +2010,9 @@ impl Machine {
                 return false;
             };
             let end_val = (at as u32) | if unsafe_cut { ATOM_UNSAFE } else { 0 };
-            out.push(Atom {
-                end: end_val,
-                adv,
-                hang,
-                kern: pending_kern,
-                node: node.restart(),
-            });
+            if !out.push(end_val, adv, hang, pending_kern, node.restart()) {
+                return false;
+            }
             atom_x = now_x;
             pending_kern = if unsafe_cut { 0 } else { next_kern };
             true
@@ -2236,5 +2426,34 @@ mod tests {
         assert_eq!(ceil_char_boundary(s, 7), 10);
         assert_eq!(ceil_char_boundary(s, 10), 10);
         assert_eq!(ceil_char_boundary(s, 99), 10);
+    }
+
+    #[test]
+    fn soa_atoms_tracks_prefix_sums_lazy_kern_and_flags() {
+        let mut soa = super::SoaAtoms::new();
+        let node = super::Node::first("ab cd");
+        assert!(soa.push_atom(3, 120, 20, 0, node));
+        assert!(soa.kern.is_empty());
+        assert!(!soa.has_kern);
+        assert!(soa.has_hang);
+        assert!(soa.monotone);
+        assert_eq!(soa.px, vec![120]);
+        assert_eq!(soa.total_content_fu, 100);
+        assert_eq!(soa.max_atom_fu, 120);
+
+        assert!(soa.push_atom(5, 100, 0, -10, node));
+        assert!(soa.has_kern);
+        assert_eq!(soa.kern, vec![0, -10]);
+        assert_eq!(soa.px, vec![120, 220]);
+        assert_eq!(soa.total_content_fu, 220);
+
+        assert!(soa.push_atom(6, -5, 0, 0, node));
+        assert!(!soa.monotone);
+        assert_eq!(soa.px, vec![120, 220, 215]);
+        soa.px[2] = i32::MAX - 5;
+        assert!(!soa.push_atom(7, 10, 0, 0, node));
+        assert_eq!(soa.len(), 3);
+        soa.clear();
+        assert!(soa.is_empty() && soa.monotone && !soa.has_kern && !soa.has_hang);
     }
 }

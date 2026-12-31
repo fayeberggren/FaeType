@@ -63,7 +63,8 @@ pub(super) struct Set {
 
 impl Machine {
     /// Puts the glyphs of `line` behind `out`. If `plainly`, runs from left to right in one style have no
-    /// parts. O(bytes of the line).
+    /// parts. Reuses [`Machine::parts_scratch`] so multi-run lines allocate one exact-size `Vec<Part>`.
+    /// O(bytes of the line).
     pub(super) fn put(
         &mut self,
         road: &Road,
@@ -71,6 +72,41 @@ impl Machine {
         plainly: bool,
         out: &mut Vec<Drawn>,
     ) -> Result<Set, Hard> {
+        let mut parts = std::mem::take(&mut self.parts_scratch);
+        parts.clear();
+        let res = self.put_into(road, line, plainly, out, &mut parts);
+        let out_parts = if res.is_ok() && !parts.is_empty() {
+            let mut exact = Vec::with_capacity(parts.len());
+            exact.extend_from_slice(&parts);
+            exact
+        } else {
+            Vec::new()
+        };
+        parts.clear();
+        self.parts_scratch = parts;
+        let (start, until, indent, width, cut, single_graphemes, ascii_only) = res?;
+        Ok(Set {
+            parts: out_parts,
+            start,
+            until,
+            indent,
+            width,
+            cut,
+            single_graphemes,
+            ascii_only,
+        })
+    }
+
+    /// Inner body of [`Machine::put`] writing parts into reusable `parts` scratch.
+    /// O(bytes of the line).
+    fn put_into(
+        &mut self,
+        road: &Road,
+        line: &Break,
+        plainly: bool,
+        out: &mut Vec<Drawn>,
+        parts: &mut Vec<Part>,
+    ) -> Result<(usize, u32, i64, i64, bool, bool, bool), Hard> {
         let (start, end) = (line.start as usize, line.end as usize);
         let mut walk = self.walk(road, start, line.state);
         let rest = road.rest.filter(|_| line.then == Then::Cut);
@@ -81,12 +117,17 @@ impl Machine {
             && road.level_of(&walk.leg) == base
             && road.lay(&walk.leg).back == (base % 2 == 1)
             && walk.leg.kind == Kind::Text;
-        let mut parts: Vec<Part> = Vec::new();
         let (indent, mut part) = (walk.x, (out.len(), walk.x, 0));
         let mut script = walk.node.script;
         let mut single_graphemes = true;
         let mut ascii_only = true;
-        out.reserve(end - start);
+        let span = end - start;
+        let est = if span > 0 && road.text.as_bytes()[start] >= 0x80 {
+            span / 2 + 4
+        } else {
+            span
+        };
+        out.reserve(est);
         let mut close = |walk: &Walk, script: Script, out: &[Drawn], within: bool| {
             let (at, lay) = ((walk.at - start) as u32, road.lay(&walk.leg));
             if within && at == part.2 {
@@ -328,16 +369,15 @@ impl Machine {
             });
             (walk.x, until) = (x, end);
         }
-        Ok(Set {
-            parts,
+        Ok((
             start,
             until,
             indent,
-            width: walk.x,
-            cut: rest.is_some(),
+            walk.x,
+            rest.is_some(),
             single_graphemes,
             ascii_only,
-        })
+        ))
     }
 }
 
