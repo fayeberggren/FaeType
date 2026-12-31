@@ -6,9 +6,8 @@
 //! [`Form::Texture`]: crate::image::Form::Texture
 
 use crate::image::color::{DECODE_U16, encode};
-use crate::simd::Kernel;
 #[cfg(target_arch = "x86_64")]
-use crate::simd::Level;
+use crate::simd::{Kernel, Level};
 
 /// Computes `((x + 128) + ((x + 128) >> 8)) >> 8`, equivalent to rounded `x / 255`
 /// for `0 <= x <= 65535 * 255`. O(1).

@@ -550,6 +550,7 @@ fn build_linear_palette(table: &[Pixel; 256]) -> ([[u32; 4]; 256], Option<u8>) {
 
 /// Accumulates an 8-bit Filter-None palette image through `pal` with `2^kx × 2^ky`
 /// box averaging in a single pass. O(width × height).
+#[allow(clippy::too_many_arguments)]
 fn palette_downsample(
     raw: &[u8],
     row_stride: usize,

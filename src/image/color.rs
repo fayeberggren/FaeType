@@ -81,6 +81,7 @@ fn polynomial(t: f32, c: [f32; 6]) -> f32 {
 }
 
 /// [`srgb_decode`] for every 8-bit sample in `.rodata` (no heap or cold init).
+#[allow(clippy::excessive_precision)]
 pub(crate) const DECODE_F32: [f32; 256] = [
     0.0,
     0.0003035269910469651,
