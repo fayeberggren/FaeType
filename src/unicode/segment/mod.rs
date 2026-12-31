@@ -272,8 +272,11 @@ impl<'a, const HOLDS: bool> Boundaries<'a, HOLDS> {
             if answers & (BREAK | HOLD | HELD | data::COMPLEX) == 0 {
                 continue;
             }
+            if answers & (HOLD | HELD | data::COMPLEX) == 0 {
+                return Some(self.here());
+            }
             if answers & data::COMPLEX != 0 && self.next < self.end {
-                if let Some(run) = Run::starting_at(self.text, self.at, purpose) {
+                if let Some(run) = start_run(self.text, self.at, purpose) {
                     *pending = Some(run);
                     if answers & (BREAK | HOLD | HELD) == 0 {
                         return None;
@@ -357,17 +360,11 @@ impl<const WORDS_PURPOSE: bool> Iterator for WithWords<'_, WORDS_PURPOSE> {
     #[inline(always)]
     fn next(&mut self) -> Option<Break> {
         loop {
-            if self.run.is_none() {
+            if self.run.is_none() || self.rules.due {
                 if let Some(boundary) = self.rules.next_fused::<WORDS_PURPOSE>(&mut self.run) {
                     return Some(boundary);
                 }
-                if self.run.is_none() {
-                    return None;
-                }
-            }
-            if self.rules.due {
-                self.rules.due = false;
-                return Some(self.rules.here());
+                self.run?;
             }
             if let Some(offset) = self.next_complex() {
                 return Some(Break {
@@ -377,6 +374,14 @@ impl<const WORDS_PURPOSE: bool> Iterator for WithWords<'_, WORDS_PURPOSE> {
             }
         }
     }
+}
+
+/// Outlined cold path so complex-script run initialization never spills
+/// registers inside [`Boundaries::next_fused`]'s hot loop.
+#[cold]
+#[inline(never)]
+fn start_run<'a>(text: &'a [u8], at: usize, purpose: Purpose) -> Option<Run<'a>> {
+    Run::starting_at(text, at, purpose)
 }
 
 /// A boundary before the character at `offset`, or at the end of the text; `mandatory`

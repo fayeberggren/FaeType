@@ -446,7 +446,10 @@ mod tests {
         assert_eq!(to_titlecase("ﬂour", ""), "Flour");
         // Letters of two bytes that follow one another change together, but no title.
         assert_eq!(to_titlecase("ΓΕΙΑ ΣΟΥ ΚΟΣΜΕ", ""), "Γεια Σου Κοσμε");
-        assert_eq!(to_titlecase("東京都hello wORLD ภาษาไทย", ""), "東京都Hello World ภาษาไทย");
+        assert_eq!(
+            to_titlecase("東京都hello wORLD ภาษาไทย", ""),
+            "東京都Hello World ภาษาไทย"
+        );
         assert_eq!(to_titlecase("", ""), "");
     }
 
