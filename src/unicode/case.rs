@@ -32,11 +32,11 @@ pub fn to_uppercase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
     map(text, language, Kind::Upper, &mut iter::empty())
 }
 
-/// The full titlecase mapping of `text` (Unicode, R3): in each word of UAX
-/// #29, the first cased character to titlecase and the rest of the word to
-/// lowercase, the text itself where no character is cased. Uses raw UAX #29
-/// word boundaries because no Thai, Lao, Khmer, Myanmar, Han, hiragana, or
-/// katakana word character is `Cased=Yes`. O(n).
+/// The full titlecase mapping of `text` (Unicode Section 3.13, R3): in each
+/// default UAX #29 word, the first cased character to titlecase and the rest of
+/// the word to lowercase, the text itself where no character is cased. Uses
+/// default UAX #29 word boundaries (skipping complex-script ML segmentation,
+/// which can split differently around `U+3005`). O(n).
 pub fn to_titlecase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
     let mut next = 0;
     let mut titles = segment::raw_words(text).filter_map(|end| {
@@ -295,7 +295,7 @@ mod tests {
     /// `text` mapped as the rules state it: each character on its own, in
     /// titlecase the first cased one of each word to titlecase.
     fn model(text: &str, language: &str, kind: Kind) -> String {
-        let words: Vec<usize> = segment::words(text).collect();
+        let words: Vec<usize> = segment::raw_words(text).collect();
         let mut out = String::new();
         let mut titled = true;
         for (at, c) in text.char_indices() {

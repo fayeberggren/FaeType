@@ -124,6 +124,13 @@ impl Cell {
     /// [`BREAK`], [`MANDATORY`], [`HOLD`], [`HELD`], and [`MARK`]. O(1).
     #[inline(always)]
     pub fn answers(self) -> u8 {
+        (self.0 & !(data::STATE as u16) & !(data::COMPLEX as u16)) as u8
+    }
+
+    /// As [`Cell::answers`], retaining the internal fused `COMPLEX` bit for
+    /// [`WithWords`]. O(1).
+    #[inline(always)]
+    fn raw_answers(self) -> u8 {
         (self.0 & !(data::STATE as u16)) as u8
     }
 }
@@ -161,6 +168,7 @@ impl Automaton {
         WithWords {
             rules: self.boundaries(text),
             run: None,
+            state: NORMAL,
         }
     }
 }
@@ -237,75 +245,9 @@ impl<const HOLDS: bool> Iterator for Boundaries<'_, HOLDS> {
     }
 }
 
-impl<'a, const HOLDS: bool> Boundaries<'a, HOLDS> {
-    /// Single-pass step for [`WithWords`]: inspects the fused `COMPLEX` bit
-    /// and sets `*pending` when a complex-script run starts at `self.at`.
-    /// O(bytes until the next boundary, complex-script run, or end of text).
-    #[inline(always)]
-    fn next_fused<const WORDS_PURPOSE: bool>(
-        &mut self,
-        pending: &mut Option<Run<'a>>,
-    ) -> Option<Break> {
-        if HOLDS && std::mem::take(&mut self.due) {
-            return Some(self.here());
-        }
-        let purpose = if WORDS_PURPOSE {
-            Purpose::Words
-        } else {
-            Purpose::Lines
-        };
-        loop {
-            self.at = self.next;
-            let class = match Place::read(self.text, self.at) {
-                Some((place, next)) => {
-                    self.next = next;
-                    Some(place.class())
-                }
-                None if self.at != self.end => return None,
-                None => {
-                    self.next = usize::MAX;
-                    None
-                }
-            };
-            self.cell = self.automaton.step(self.cell, class);
-            let answers = self.cell.answers();
-            if answers & (BREAK | HOLD | HELD | data::COMPLEX) == 0 {
-                continue;
-            }
-            if answers & (HOLD | HELD | data::COMPLEX) == 0 {
-                return Some(self.here());
-            }
-            if answers & data::COMPLEX != 0 && self.next < self.end {
-                if let Some(run) = start_run(self.text, self.at, purpose) {
-                    *pending = Some(run);
-                    if answers & (BREAK | HOLD | HELD) == 0 {
-                        return None;
-                    }
-                }
-            }
-            if answers & (BREAK | HOLD | HELD) == 0 {
-                continue;
-            }
-            if answers & (HOLD | HELD) == 0 {
-                return Some(self.here());
-            }
-            let offset = self.held;
-            if answers & HOLD != 0 {
-                self.held = self.at;
-            }
-            if answers & HELD != 0 {
-                self.due = answers & BREAK != 0;
-                return Some(Break {
-                    offset,
-                    mandatory: false,
-                });
-            }
-            if pending.is_some() {
-                return None;
-            }
-        }
-    }
-}
+const NORMAL: u8 = 0;
+const DUE: u8 = 1;
+const IN_RUN: u8 = 2;
 
 /// The boundaries of an automaton outside runs of scripts that write words
 /// without spaces, and in them the starts of their words.
@@ -313,25 +255,76 @@ struct WithWords<'a, const WORDS_PURPOSE: bool> {
     /// The automaton, whose `columns` carry the fused `COMPLEX` bit.
     rules: Boundaries<'a, true>,
     run: Option<Run<'a>>,
+    state: u8,
 }
 
 impl<const WORDS_PURPOSE: bool> WithWords<'_, WORDS_PURPOSE> {
+    /// Handles a cell carrying `HOLD`, `HELD`, or the fused `COMPLEX` bit.
+    /// Outlined so complex-script run initialization never spills registers
+    /// inside [`WithWords::next`]'s hot loop. O(first cluster length).
+    #[cold]
+    #[inline(never)]
+    fn handle_complex(&mut self, answers: u8) -> Option<Break> {
+        if answers & data::COMPLEX != 0 && self.rules.next < self.rules.end {
+            let purpose = if WORDS_PURPOSE {
+                Purpose::Words
+            } else {
+                Purpose::Lines
+            };
+            if let Some(run) = Run::starting_at(self.rules.text, self.rules.at, purpose) {
+                self.run = Some(run);
+                self.state = IN_RUN;
+            }
+        }
+        if answers & (BREAK | HOLD | HELD) == 0 {
+            return None;
+        }
+        if answers & (HOLD | HELD) == 0 {
+            return Some(self.rules.here());
+        }
+        let offset = self.rules.held;
+        if answers & HOLD != 0 {
+            self.rules.held = self.rules.at;
+        }
+        if answers & HELD != 0 {
+            if answers & BREAK != 0 {
+                self.state = DUE;
+            }
+            return Some(Break {
+                offset,
+                mandatory: false,
+            });
+        }
+        None
+    }
+
     /// Yields the next word's start inside the active run; when the run ends,
     /// advances the automaton over the run's last cluster and resumes normal
     /// scanning without any pre-scan. O(bytes read).
-    #[inline(always)]
-    fn next_complex(&mut self) -> Option<usize> {
+    #[inline(never)]
+    fn next_complex(&mut self) -> Option<Break> {
         let run = self.run.as_mut()?;
-        if let Some(word) = run.next() {
-            return Some(word);
+        let next = if WORDS_PURPOSE {
+            run.next()
+        } else {
+            run.next_sea()
+        };
+        if let Some(offset) = next {
+            return Some(Break {
+                offset,
+                mandatory: false,
+            });
         }
         self.finish_run();
         None
     }
 
+    /// Advances the automaton over the finished run's last cluster and resets
+    /// scanning to `NORMAL` right after it. O(1).
     #[cold]
     #[inline(never)]
     fn finish_run(&mut self) {
+        self.state = NORMAL;
         let Some(run) = self.run.take() else { return };
         // Only the last base letter of a run (if not already read as its
         // first) and any trailing mark on it matter to what follows.
@@ -359,29 +352,47 @@ impl<const WORDS_PURPOSE: bool> Iterator for WithWords<'_, WORDS_PURPOSE> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Break> {
-        loop {
-            if self.run.is_none() || self.rules.due {
-                if let Some(boundary) = self.rules.next_fused::<WORDS_PURPOSE>(&mut self.run) {
-                    return Some(boundary);
-                }
-                self.run?;
+        if self.state != NORMAL {
+            if self.state == DUE {
+                self.state = if self.run.is_some() { IN_RUN } else { NORMAL };
+                return Some(self.rules.here());
             }
-            if let Some(offset) = self.next_complex() {
-                return Some(Break {
-                    offset,
-                    mandatory: false,
-                });
+            if let Some(found) = self.next_complex() {
+                return Some(found);
+            }
+        }
+        loop {
+            let rules = &mut self.rules;
+            rules.at = rules.next;
+            let class = match Place::read(rules.text, rules.at) {
+                Some((place, next)) => {
+                    rules.next = next;
+                    Some(place.class())
+                }
+                None if rules.at != rules.end => return None,
+                None => {
+                    rules.next = usize::MAX;
+                    None
+                }
+            };
+            rules.cell = rules.automaton.step(rules.cell, class);
+            let answers = rules.cell.raw_answers();
+            if answers & (BREAK | HOLD | HELD | data::COMPLEX) == 0 {
+                continue;
+            }
+            if answers & (HOLD | HELD | data::COMPLEX) == 0 {
+                return Some(rules.here());
+            }
+            if let Some(found) = self.handle_complex(answers) {
+                return Some(found);
+            }
+            if self.state == IN_RUN
+                && let Some(found) = self.next_complex()
+            {
+                return Some(found);
             }
         }
     }
-}
-
-/// Outlined cold path so complex-script run initialization never spills
-/// registers inside [`Boundaries::next_fused`]'s hot loop.
-#[cold]
-#[inline(never)]
-fn start_run<'a>(text: &'a [u8], at: usize, purpose: Purpose) -> Option<Run<'a>> {
-    Run::starting_at(text, at, purpose)
 }
 
 /// A boundary before the character at `offset`, or at the end of the text; `mandatory`
@@ -419,9 +430,8 @@ pub fn words(text: &str) -> impl Iterator<Item = usize> {
     words.map(|found| found.offset)
 }
 
-/// The raw UAX #29 word boundaries of `text`, without complex-script word
-/// segmentation. Callers that only inspect cased characters (`to_titlecase`)
-/// get identical boundaries because no complex-script word character is cased.
+/// The default UAX #29 word boundaries of `text`, without complex-script word
+/// segmentation (used by `to_titlecase` per Unicode Section 3.13 R3).
 /// O(1); iterating is O(n) for n bytes.
 #[inline]
 pub(super) fn raw_words(text: &str) -> impl Iterator<Item = usize> {

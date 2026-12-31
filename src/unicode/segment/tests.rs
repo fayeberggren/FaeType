@@ -496,7 +496,7 @@ fn fused_complex_bit_covers_all_run_starts() {
 
         if Run::starting_at(s.as_bytes(), 0, Purpose::Words).is_some() {
             assert_ne!(
-                word_cell.answers() & data::COMPLEX,
+                word_cell.raw_answers() & data::COMPLEX,
                 0,
                 "WORD_FUSED missing COMPLEX for U+{:04X}",
                 c as u32
@@ -504,28 +504,33 @@ fn fused_complex_bit_covers_all_run_starts() {
         }
         if Run::starting_at(s.as_bytes(), 0, Purpose::Lines).is_some() {
             assert_ne!(
-                line_cell.answers() & data::COMPLEX,
+                line_cell.raw_answers() & data::COMPLEX,
                 0,
                 "LINE_FUSED missing COMPLEX for U+{:04X}",
                 c as u32
             );
             assert_ne!(
-                line_cj_cell.answers() & data::COMPLEX,
+                line_cj_cell.raw_answers() & data::COMPLEX,
                 0,
                 "LINE_CJ_FUSED missing COMPLEX for U+{:04X}",
                 c as u32
             );
         }
+        // Public `answers()` must never expose internal `COMPLEX` (which shares
+        // bit 2 with `segment::GRAPHEME`).
+        assert_eq!(word_cell.answers() & data::COMPLEX, 0);
+        assert_eq!(line_cell.answers() & data::COMPLEX, 0);
+        assert_eq!(line_cj_cell.answers() & data::COMPLEX, 0);
         // Normal Devanagari letters/marks (U+0900..=U+0963) must never trigger COMPLEX.
         if ('\u{0900}'..='\u{0963}').contains(&c) {
             assert_eq!(
-                word_cell.answers() & data::COMPLEX,
+                word_cell.raw_answers() & data::COMPLEX,
                 0,
                 "WORD_FUSED false positive on Indic U+{:04X}",
                 c as u32
             );
             assert_eq!(
-                line_cell.answers() & data::COMPLEX,
+                line_cell.raw_answers() & data::COMPLEX,
                 0,
                 "LINE_FUSED false positive on Indic U+{:04X}",
                 c as u32

@@ -199,56 +199,79 @@ pub fn compose(first: char, second: char) -> Option<char> {
     found.ok().map(|at| pairs[at].1)
 }
 
+/// Returns the byte offset of the character immediately before `at`, or `0`.
+/// O(1).
+#[inline]
+fn prev_char_start(text: &str, at: usize) -> usize {
+    if at > 0 {
+        at - text[..at].chars().next_back().map_or(0, char::len_utf8)
+    } else {
+        0
+    }
+}
+
+/// Outlined slow path for decomposing entries or Hangul in NFD/NFKD so
+/// `is_normalized` keeps a single `scan::look` call site that inlines cleanly.
+/// O(n log k) for the tail from `fallback_start`.
+#[cold]
+#[inline(never)]
+fn check_tail(text: &str, form: Form, fallback_start: usize) -> bool {
+    let tail = &text[fallback_start..];
+    let mut acts = Places::new(tail, &data::PAIRS[form as usize]);
+    acts.is_empty() || !Walk::new(tail, form).run(acts, true)
+}
+
 /// Whether `text` is in `form`: whether [`normalize`] returns it as it is.
 /// Scans candidate positions with SIMD `Places` and `Scan`, checking them
 /// directly without allocating `Walk`/`Edit`, and falls back to `Walk` only
 /// for decomposing entries or Hangul in NFD/NFKD.
 /// O(n) up to the first change.
 pub fn is_normalized(text: &str, form: Form) -> bool {
-    let mut acts = Places::new(text, &data::PAIRS[form as usize]);
-    if acts.is_empty() {
-        return true;
-    }
-    let mut scan = Scan::new(acts, data::set(form as usize));
+    let mut scan = Scan::new(
+        Places::new(text, &data::PAIRS[form as usize]),
+        data::set(form as usize),
+    );
     let composed = form.composed();
     let mut last_rank = 0u32;
     let mut prev_end = usize::MAX;
+    let mut run_begin = 0usize;
     let mut run_start = usize::MAX;
     while let Some(found) = scan.next() {
         let (at, end) = (found.start, found.end);
         let fate = Fate(found.value);
-        if fate.0 >= data::HANGUL {
-            let fallback_start = if at == prev_end && run_start != usize::MAX {
-                run_start
-            } else if at > 0 {
-                at - text[..at].chars().next_back().map_or(0, char::len_utf8)
-            } else {
-                0
-            };
-            let tail = &text[fallback_start..];
-            let mut tail_acts = Places::new(tail, &data::PAIRS[form as usize]);
-            return tail_acts.is_empty() || !Walk::new(tail, form).run(tail_acts, true);
-        }
         if at != prev_end {
             last_rank = 0;
-            run_start = if at > 0 {
-                at - text[..at].chars().next_back().map_or(0, char::len_utf8)
+            run_begin = at;
+            run_start = usize::MAX;
+        }
+        if fate.0 >= data::HANGUL {
+            let fallback_start = if run_start != usize::MAX {
+                run_start
             } else {
-                0
+                prev_char_start(text, run_begin)
             };
+            return check_tail(text, form, fallback_start);
         }
         let rank = fate.rank();
         if rank != 0 && rank < last_rank {
             return false;
         }
         if composed && fate.second() && (last_rank == 0 || last_rank < rank) && at > 0 {
-            let prev = text[run_start..].chars().next().unwrap_or_default();
+            let prev_at = if run_start != usize::MAX {
+                run_start
+            } else {
+                let start = prev_char_start(text, run_begin);
+                run_start = start;
+                start
+            };
+            let prev = text[prev_at..].chars().next().unwrap_or_default();
             let c = char::from_u32(found.c).unwrap_or_default();
             if compose(before(prev, rank), c).is_some() {
                 return false;
             }
         }
         if rank == 0 {
+            run_begin = at;
             run_start = at;
         }
         last_rank = rank;

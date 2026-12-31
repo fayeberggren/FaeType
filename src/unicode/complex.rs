@@ -163,6 +163,13 @@ impl<'a> Run<'a> {
         }
         None
     }
+
+    /// Advances over the SEA weights table directly without checking `HanKana`.
+    /// O(units until the next word start or the run's end).
+    #[inline(always)]
+    pub(super) fn next_sea(&mut self) -> Option<usize> {
+        self.next_in::<{ 1 << 19 }, 14>(WEIGHTS)
+    }
 }
 
 impl Iterator for Run<'_> {

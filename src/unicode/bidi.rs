@@ -751,7 +751,7 @@ fn canonical(opening: char) -> char {
     }
 }
 
-/// Finds the bracket `pairs` (BD16) from the opening bracket at `at`, where `explicit`
+/// Finds the bracket `pairs` (BD16) from the opening bracket at `at`, where `base_explicit`
 /// holds and `strong` is the last L, R, or AL, to the one that closes it, else to the end
 /// of its isolating run sequence, by their opening brackets; gives up to where those are
 /// all. O(bytes up to there) without those in isolates, which cost [`Ahead::isolate`], a
@@ -851,7 +851,7 @@ const REORDER_STACK_ITEMS: usize = 1024;
 /// deeply nested lines while using zero heap allocation up to 1.024 items.
 pub fn reorder<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
     let highest = items.iter().map(&level).max().unwrap_or(0);
-    if highest <= 4 || highest > MAX_DEPTH {
+    if highest <= 4 || highest > MAX_DEPTH || items.len() >= u32::MAX as usize {
         for least in (1..=highest).rev() {
             let reverses = |item: &T| level(item) >= least;
             for run in items.chunk_by_mut(|one, two| reverses(one) == reverses(two)) {
