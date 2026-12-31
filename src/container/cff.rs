@@ -147,7 +147,10 @@ pub(crate) fn lacking<'a>(
 /// units, none where every one leaves them within 1/4.096 as they are. A
 /// matrix with units outside `head`'s 16 to 16.384, or with an entry past
 /// ±1, counts as 0,001 upright. O(f) for f fonts.
-fn font_units(mut matrices: Vec<Affine>) -> (u16, Vec<Affine>) {
+pub(crate) fn font_units(mut matrices: Vec<Affine>) -> (u16, Vec<Affine>) {
+    if matrices.is_empty() {
+        return (1000, Vec::new());
+    }
     let units = |matrix: &Affine| (1.0 / matrix[2].abs().max(matrix[3].abs())).round();
     for matrix in &mut matrices {
         let possible = (16.0..=16_384.0).contains(&units(matrix));
@@ -594,9 +597,26 @@ pub(crate) mod tests {
             &[long],
             &fields,
         );
-        let advances = advances_of(&open(table));
-        let read = advances.iter().filter(|&&advance| advance != 600.0).count();
+        let Lacking { tables, .. } = lacking(
+            |tag| (tag == CFF).then_some(table.as_slice()),
+            &mut Work::new(MAX_WORK),
+        )
+        .unwrap()
+        .unwrap();
+        let hmtx = tables
+            .iter()
+            .find(|(t, _)| *t == HMTX)
+            .unwrap()
+            .1
+            .as_slice();
+        let advances: Vec<u16> = hmtx
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|entry| u16::from_be_bytes([entry[0], entry[1]]))
+            .collect();
+        let read = advances.iter().filter(|&&advance| advance != 600).count();
         assert_eq!(read, count - 2);
-        assert_eq!(advances.last(), Some(&600.0));
+        assert_eq!(advances.last(), Some(&600));
     }
 }

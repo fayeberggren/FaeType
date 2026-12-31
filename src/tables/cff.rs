@@ -11,7 +11,10 @@ use std::sync::OnceLock;
 
 pub use naming::Cids;
 use naming::StandardGlyphs;
-pub(crate) use naming::{STANDARD_STRINGS, Top};
+pub(crate) use naming::{
+    CharsetRuns, STANDARD_NAMES, STANDARD_STRINGS, Top, charset_glyph_of, charset_id_at, cids_of,
+    encoding_of, find_standard_sid, for_each_charset, naming_header, string_by_sid,
+};
 
 use super::var::Store;
 use super::{Error, Reader, Result, TRUNCATED, from, padded, slice, u16_at, u32_at};
@@ -318,6 +321,17 @@ fn deltas(operands: &[f64], limit: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Lazily allocated array of per-font Private DICTs. Parsing a `CFF ` table
+/// does zero heap allocations until the first `private()` lookup.
+#[derive(Clone, Debug, Default)]
+struct FontPrivates(OnceLock<Box<[OnceLock<Result<Private>>]>>);
+
+impl PartialEq for FontPrivates {
+    fn eq(&self, _: &FontPrivates) -> bool {
+        true
+    }
+}
+
 /// The parsed structure of a `CFF ` or `CFF2` table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cff {
@@ -328,8 +342,10 @@ pub struct Cff {
     fd_array: Index,
     /// The size and offset of that one's Private DICT.
     private: Option<[f64; 2]>,
-    /// The Private DICT of each font, once read.
-    fonts: Box<[OnceLock<Result<Private>>]>,
+    /// Number of fonts in the table (at least 1).
+    font_count: u16,
+    /// The Private DICT of each font, allocated and read on demand.
+    fonts: FontPrivates,
     /// FDSelect's offset and format, for a CID-keyed CFF or a CFF2 with
     /// several fonts.
     fd_select: Option<(u32, u8)>,
@@ -403,21 +419,27 @@ impl Cff {
                 *format = slice(data, *at as usize, 1)?[0];
             }
         }
-        let fonts = 0..cff.fd_array.count.max(1);
-        cff.fonts = fonts.map(|_| OnceLock::new()).collect();
+        cff.font_count = cff.fd_array.count.max(1) as u16;
         Ok(cff)
     }
 
     /// The fonts of the table, one at least. O(1).
     pub fn fonts(&self) -> usize {
-        self.fonts.len()
+        usize::from(self.font_count)
     }
 
     /// The Private DICT of font `font`, an empty one where it has none. O(d) for
     /// its d bytes on the first call for the font, then O(1).
     pub fn private(&self, data: &[u8], font: usize) -> Result<&Private> {
-        let read = self.fonts.get(font);
-        read.ok_or(Error::Malformed("font past FDArray"))?
+        let count = self.fonts();
+        if font >= count {
+            return Err(Error::Malformed("font past FDArray"));
+        }
+        let fonts = self
+            .fonts
+            .0
+            .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
+        fonts[font]
             .get_or_init(|| self.read_private(data, font))
             .as_ref()
             .map_err(|&error| error)
@@ -867,7 +889,7 @@ pub mod tests {
         let mut data = Bytes::default();
         data.u8(3).u16(2).u16(1).u8(1).u16(5).u8(0).u16(10);
         let cff = Cff {
-            fonts: [const { OnceLock::new() }; 2].into(),
+            font_count: 2,
             fd_select: Some((0, 3)),
             ..Cff::default()
         };
@@ -877,7 +899,7 @@ pub mod tests {
         assert_eq!(cff.font(&data.0, 10), Ok(0));
         // Format 0: a font per glyph.
         let cff = Cff {
-            fonts: [const { OnceLock::new() }; 2].into(),
+            font_count: 2,
             fd_select: Some((0, 0)),
             ..Cff::default()
         };

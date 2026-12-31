@@ -30,7 +30,7 @@ use super::paint::{Affine, multiply};
 use super::raster::{self, Drawer, Figure, FillRule, Raster};
 use super::shape::{Kept, script_tags};
 use super::tables::base::{self, BaseTable, Baseline, Baselines};
-use super::tables::cff::Cids;
+use super::tables::cff::{self, Cff, Cids};
 use super::tables::cmap::{self, Choice, Subtable, Variant};
 use super::tables::glyph_names::{self, GlyphNames};
 use super::tables::gvar::Gvar;
@@ -78,11 +78,22 @@ pub struct Face {
     choice: Choice,
     hmtx: Range<usize>,
     outlines: Outlines,
+    /// Parsed `CFF ` table for a bare CFF file (zero-copy, no synthetic SFNT).
+    bare_cff: Option<Cff>,
     /// What takes the charstrings of each font of a CFF table without a
     /// `head` to font units, none where all are in font units.
     matrices: Vec<Affine>,
-    os2: OnceLock<Option<Box<Os2>>>,
+    name_range: OnceLock<Option<Range<usize>>>,
+    os2: OnceLock<Option<Os2>>,
     vertical: OnceLock<Option<Box<Vertical>>>,
+    /// Parsed `fvar` and its byte range, loaded lazily without validating the
+    /// other variation tables.
+    fvar: OnceLock<Option<(Fvar, Range<usize>)>>,
+    avar: OnceLock<Option<Range<usize>>>,
+    gvar: OnceLock<Option<Range<usize>>>,
+    hvar: OnceLock<Option<Range<usize>>>,
+    vvar: OnceLock<Option<Range<usize>>>,
+    mvar: OnceLock<Option<Range<usize>>>,
     variations: OnceLock<Option<Box<Variations>>>,
     /// Whether an outline failure has been logged.
     logged: AtomicBool,
@@ -156,15 +167,10 @@ struct Vertical {
     vorg: Option<Range<usize>>,
 }
 
-/// What a face with `fvar` has: its axes, and where the valid ones of the
-/// tables lie that vary by them.
+/// What a face with `fvar` has for vertical origin variations (used by
+/// `face/vertical.rs`).
 struct Variations {
-    fvar: Fvar,
-    avar: Option<Range<usize>>,
-    gvar: Option<Range<usize>>,
-    hvar: Option<Range<usize>>,
     vvar: Option<Range<usize>>,
-    mvar: Option<Range<usize>>,
 }
 
 impl fmt::Debug for Face {
@@ -185,6 +191,7 @@ mod tag {
     pub const HMTX: Tag = Tag::new(b"hmtx");
     pub const MAXP: Tag = Tag::new(b"maxp");
     pub const OS2: Tag = Tag::new(b"OS/2");
+    pub const CFF: Tag = Tag::new(b"CFF ");
     pub const POST: Tag = Tag::new(b"post");
     pub const VHEA: Tag = Tag::new(b"vhea");
     pub const VMTX: Tag = Tag::new(b"vmtx");
@@ -202,6 +209,227 @@ mod tag {
     pub const MATH: Tag = Tag::new(b"MATH");
     pub const GDEF: Tag = Tag::new(b"GDEF");
     pub const BASE: Tag = Tag::new(b"BASE");
+}
+
+/// Single-pass core table ranges scanned directly from an sfnt directory.
+#[derive(Default)]
+struct CoreTables {
+    head: Option<Range<usize>>,
+    maxp: Option<Range<usize>>,
+    hhea: Option<Range<usize>>,
+    hmtx: Option<Range<usize>>,
+    cmap: Option<Range<usize>>,
+    os2: Option<Range<usize>>,
+}
+
+/// Scans `head`, `maxp`, `hhea`, `hmtx`, `cmap`, and `OS/2` in a single pass
+/// over the sfnt table directory at `offset`, keeping the first in-bounds
+/// record of each tag. O(t) for t tables (at most `MAX_TABLES`).
+fn scan_core(data: &[u8], offset: usize) -> CoreTables {
+    let mut core = CoreTables::default();
+    let Some(header) = data.get(offset..offset + 12) else {
+        return core;
+    };
+    let count = u16::from_be_bytes([header[4], header[5]]).min(super::tables::MAX_TABLES);
+    let start = offset + 12;
+    let Some(table_bytes) = data.get(start..start + 16 * usize::from(count)) else {
+        return core;
+    };
+    let size = data.len() as u64;
+    for rec in table_bytes.as_chunks::<16>().0 {
+        let slot = match &rec[..4] {
+            b"head" => &mut core.head,
+            b"maxp" => &mut core.maxp,
+            b"hhea" => &mut core.hhea,
+            b"hmtx" => &mut core.hmtx,
+            b"cmap" => &mut core.cmap,
+            b"OS/2" => &mut core.os2,
+            _ => continue,
+        };
+        if slot.is_some() {
+            continue;
+        }
+        let off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]);
+        let end = u64::from(off) + u64::from(len);
+        if end <= size {
+            *slot = Some(off as usize..end as usize);
+        }
+    }
+    core
+}
+
+/// A charstring sink that captures only the optional width operand.
+struct BareWidth(Option<f32>);
+
+impl crate::outline::Sink for BareWidth {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {}
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+    fn cubic_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn close(&mut self) {}
+}
+
+impl crate::outline::CffSink for BareWidth {
+    const WIDTH: bool = true;
+    #[inline(always)]
+    fn width(&mut self, operand: f32) {
+        self.0 = Some(operand);
+    }
+    fn set_offset(&mut self, _: Point) {}
+    fn len(&self) -> usize {
+        0
+    }
+}
+
+/// Computes the rounded horizontal advance of `glyph` in a bare CFF table
+/// without synthesising `hmtx`. O(min(o, MAX_WORK)) for o ops up to width.
+fn bare_advance(
+    data: &[u8],
+    cff: &Cff,
+    matrices: &[Affine],
+    glyph: u16,
+    scratch: &mut Scratch,
+) -> f32 {
+    let Ok(font) = cff.font(data, glyph) else {
+        scratch.work = 0;
+        return 0.0;
+    };
+    let Ok(private) = cff.private(data, font) else {
+        scratch.work = 0;
+        return 0.0;
+    };
+    let source = crate::outline::cff::Source {
+        data,
+        cff,
+        store: None,
+        scalars: &[],
+    };
+    let mut width = BareWidth(None);
+    let mut work = Work::new(MAX_WORK);
+    let _ = crate::outline::cff::outline_with(
+        &source,
+        glyph,
+        &mut scratch.outline.hints,
+        &mut scratch.cff,
+        &mut width,
+        &mut work,
+    );
+    scratch.work = work.spent;
+    let raw = match width.0 {
+        Some(operand) => private.nominal_width + operand,
+        None => private.default_width,
+    };
+    let matrix = matrices.get(font);
+    let advance = f64::from(raw) * matrix.map_or(1.0, |matrix| matrix[0]);
+    (advance.round() as u16) as f32
+}
+
+/// Clamping trace wrapper for bare CFF outlines (mirrors `outline::ClampedTrace`).
+struct BareTrace<'a> {
+    pen: crate::raster::edges::trace::Pen<'a>,
+    limit: f32,
+    limit_bits: u32,
+    offset: Point,
+    has_offset: bool,
+}
+
+impl<'a> BareTrace<'a> {
+    #[inline(always)]
+    fn new(pen: crate::raster::edges::trace::Pen<'a>, units_per_em: u16) -> Self {
+        let limit = outline::limit(units_per_em);
+        BareTrace {
+            pen,
+            limit,
+            limit_bits: limit.to_bits(),
+            offset: [0.0, 0.0],
+            has_offset: false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clamp_slow(&self, v: f32, off: f32) -> f32 {
+        let v = v + off;
+        let limit = self.limit;
+        let v = if v < -limit { -limit } else { v };
+        let v = if v > limit { limit } else { v };
+        (if v.is_nan() { 0.0 } else { v }) + 0.0
+    }
+
+    #[inline(always)]
+    fn map_point(&self, x: f32, y: f32) -> Point {
+        let max_bits = (x.to_bits() & 0x7fff_ffff).max(y.to_bits() & 0x7fff_ffff);
+        if !self.has_offset && max_bits <= self.limit_bits {
+            [x + 0.0, y + 0.0]
+        } else {
+            [
+                self.clamp_slow(x, self.offset[0]),
+                self.clamp_slow(y, self.offset[1]),
+            ]
+        }
+    }
+}
+
+impl crate::outline::Sink for BareTrace<'_> {
+    #[inline(always)]
+    fn move_to(&mut self, x: f32, y: f32) {
+        let [x, y] = self.map_point(x, y);
+        self.pen.move_to(x, y);
+    }
+    #[inline(always)]
+    fn line_to(&mut self, x: f32, y: f32) {
+        let [x, y] = self.map_point(x, y);
+        self.pen.line_to(x, y);
+    }
+    #[inline(always)]
+    fn quad_to(&mut self, bx: f32, by: f32, x: f32, y: f32) {
+        let max_bits = (bx.to_bits() & 0x7fff_ffff)
+            .max(by.to_bits() & 0x7fff_ffff)
+            .max(x.to_bits() & 0x7fff_ffff)
+            .max(y.to_bits() & 0x7fff_ffff);
+        if !self.has_offset && max_bits <= self.limit_bits {
+            self.pen.quad_to(bx + 0.0, by + 0.0, x + 0.0, y + 0.0);
+        } else {
+            let [bx, by] = self.map_point(bx, by);
+            let [x, y] = self.map_point(x, y);
+            self.pen.quad_to(bx, by, x, y);
+        }
+    }
+    #[inline(always)]
+    fn cubic_to(&mut self, bx: f32, by: f32, cx: f32, cy: f32, x: f32, y: f32) {
+        let max_bits = (bx.to_bits() & 0x7fff_ffff)
+            .max(by.to_bits() & 0x7fff_ffff)
+            .max(cx.to_bits() & 0x7fff_ffff)
+            .max(cy.to_bits() & 0x7fff_ffff)
+            .max(x.to_bits() & 0x7fff_ffff)
+            .max(y.to_bits() & 0x7fff_ffff);
+        if !self.has_offset && max_bits <= self.limit_bits {
+            self.pen
+                .cubic_to(bx + 0.0, by + 0.0, cx + 0.0, cy + 0.0, x + 0.0, y + 0.0);
+        } else {
+            let [bx, by] = self.map_point(bx, by);
+            let [cx, cy] = self.map_point(cx, cy);
+            let [x, y] = self.map_point(x, y);
+            self.pen.cubic_to(bx, by, cx, cy, x, y);
+        }
+    }
+    #[inline(always)]
+    fn close(&mut self) {
+        self.pen.close();
+    }
+}
+
+impl crate::outline::CffSink for BareTrace<'_> {
+    #[inline(always)]
+    fn set_offset(&mut self, offset: Point) {
+        self.offset = offset;
+        self.has_offset = offset != [0.0, 0.0];
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.pen.len()
+    }
 }
 
 /// `OS/2` of `font`, `None` without a valid one. O(t) for t tables.
@@ -234,7 +462,13 @@ impl Face {
     /// O(as for [`Face::parse`]).
     fn open(data: Bytes, index: u32) -> Result<Face> {
         let (mut data, offset) = match container::format(&data)? {
-            Format::Woff | Format::Woff2 | Format::Cff => (
+            Format::Cff => {
+                if index != 0 {
+                    return Err(Error::Malformed("face index past the file"));
+                }
+                return Face::open_bare_cff(data);
+            }
+            Format::Woff | Format::Woff2 => (
                 Bytes::Cow(Cow::Owned(container::open(&data, index)?.data.into_owned())),
                 0,
             ),
@@ -246,26 +480,115 @@ impl Face {
         let missing = Error::Malformed("a required table is missing");
         let mut directory = Directory::parse(&data, offset)?;
         let mut matrices = Vec::new();
-        let mut places = Face::required(&Font::new(&data, &directory));
+        let mut core = scan_core(&data, offset);
+        let mut places = match (&core.head, &core.maxp, &core.hhea, &core.hmtx) {
+            (Some(head), Some(maxp), Some(hhea), Some(hmtx)) => {
+                Some([head.clone(), maxp.clone(), hhea.clone(), hmtx.clone()])
+            }
+            _ => None,
+        };
         if places.is_none() {
             let completed = container::cff::complete(&data, &directory)?.ok_or(missing)?;
             data = Bytes::Cow(Cow::Owned(completed.data));
             directory = completed.directory;
             matrices = completed.matrices;
-            places = Face::required(&Font::new(&data, &directory));
+            let font = Font::new(&data, &directory);
+            core = CoreTables {
+                head: font.place(tag::HEAD),
+                maxp: font.place(tag::MAXP),
+                hhea: font.place(tag::HHEA),
+                hmtx: font.place(tag::HMTX),
+                cmap: font.place(tag::CMAP),
+                os2: font.place(tag::OS2),
+            };
+            places = match (&core.head, &core.maxp, &core.hhea, &core.hmtx) {
+                (Some(head), Some(maxp), Some(hhea), Some(hmtx)) => {
+                    Some([head.clone(), maxp.clone(), hhea.clone(), hmtx.clone()])
+                }
+                _ => None,
+            };
         }
-        Face::read(data, directory, places.ok_or(missing)?, matrices)
+        Face::read(
+            data,
+            directory,
+            places.ok_or(missing)?,
+            core.cmap,
+            core.os2,
+            matrices,
+        )
     }
 
-    /// Where `head`, `maxp`, `hhea`, and `hmtx` lie. O(t) for t tables.
-    fn required(font: &Font) -> Option<[Range<usize>; 4]> {
-        let place = |tag| font.place(tag);
-        Some([
-            place(tag::HEAD)?,
-            place(tag::MAXP)?,
-            place(tag::HHEA)?,
-            place(tag::HMTX)?,
-        ])
+    /// Opens a bare `CFF ` table zero-copy without copying the file or
+    /// running the charstring interpreter eagerly. O(d) for the Top DICT and
+    /// Font DICT headers.
+    fn open_bare_cff(data: Bytes) -> Result<Face> {
+        let bytes: &[u8] = &data;
+        let (cff, top) = Cff::parse_bare(bytes)?;
+        let bounds = top
+            .bounds
+            .filter(|[_, low, _, high]| low < high)
+            .map(|[x0, y0, x1, y1]| [x0.floor(), y0.floor(), x1.ceil(), y1.ceil()]);
+        let (units_per_em, matrices) = match top.bare_matrices(bytes) {
+            Some(list) => container::cff::font_units(list),
+            None => (1000, Vec::new()),
+        };
+        let em = f64::from(units_per_em);
+        let [_, low, _, high] = bounds.unwrap_or([0.0, -0.2 * em, 0.0, 0.8 * em]);
+        let head = Head {
+            units_per_em,
+            bounds: bounds.unwrap_or_default().map(|v| v as i16),
+            mac_style: 0,
+            long_loca: false,
+        };
+        let mut glyph_count = cff.charstrings.count as u16;
+        let hhea = Header {
+            ascender: high.max(0.0) as i16,
+            descender: low.min(0.0) as i16,
+            line_gap: 0,
+            caret_slope_rise: 1,
+            caret_slope_run: 0,
+            caret_offset: 0,
+            metrics: glyph_count,
+        };
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let directory = Directory::default();
+        let font = Font::new(bytes, &directory);
+        let outlines = Outlines::open(&font, id, &head, &hhea, 0..0, &mut glyph_count)?;
+        Ok(Face {
+            directory,
+            id,
+            head,
+            glyph_count,
+            hhea,
+            cmap: None,
+            choice: Choice::default(),
+            hmtx: 0..0,
+            outlines,
+            bare_cff: Some(cff),
+            matrices,
+            name_range: OnceLock::new(),
+            os2: OnceLock::new(),
+            vertical: OnceLock::new(),
+            fvar: OnceLock::new(),
+            avar: OnceLock::new(),
+            gvar: OnceLock::new(),
+            hvar: OnceLock::new(),
+            vvar: OnceLock::new(),
+            mvar: OnceLock::new(),
+            variations: OnceLock::new(),
+            logged: AtomicBool::new(false),
+            shaping: OnceLock::new(),
+            layout: OnceLock::new(),
+            math: OnceLock::new(),
+            base: OnceLock::new(),
+            svg: Default::default(),
+            formats: OnceLock::new(),
+            strikes: OnceLock::new(),
+            clean: OnceLock::new(),
+            glyf_ranges: OnceLock::new(),
+            data,
+        })
     }
 
     /// The bytes it was given to share, unless it was decoded from them. O(1).
@@ -278,12 +601,14 @@ impl Face {
     }
 
     /// Reads and checks what every text needs, of which `places` are the
-    /// [required](Face::required) tables. O(t + r) for t tables and r `cmap`
-    /// encoding records.
+    /// required tables (`head`, `maxp`, `hhea`, `hmtx`). O(t + r) for t tables
+    /// and r `cmap` encoding records.
     fn read(
         data: Bytes,
         directory: Directory,
         places: [Range<usize>; 4],
+        cmap: Option<Range<usize>>,
+        os2_range: Option<Range<usize>>,
         matrices: Vec<Affine>,
     ) -> Result<Face> {
         // Once: each reach through `Bytes` may call through `dyn AsRef`.
@@ -294,14 +619,18 @@ impl Face {
         let mut glyph_count = metrics::glyph_count(&bytes[maxp])?;
         let hhea = Header::parse(&bytes[hhea])?;
         Metrics::new(&bytes[hmtx.clone()], hhea.metrics)?;
-        let cmap = font.place(tag::CMAP);
         let choose = |page| cmap::choose(&bytes[cmap.clone()?], page).ok();
         let mut choice = choose(0).unwrap_or_default();
+        let os2_lock = OnceLock::new();
         // Only a face of symbols may have a font page.
         if let Some((_, _, cmap::Encoding::Symbol)) = choice.subtable
-            && let Some(os2) = os2(&font).filter(|os2| os2.font_page != 0)
+            && let Some(range) = os2_range
+            && let Ok(parsed) = Os2::parse(&bytes[range])
         {
-            choice = choose(os2.font_page).unwrap_or_default();
+            if parsed.font_page != 0 {
+                choice = choose(parsed.font_page).unwrap_or_default();
+            }
+            let _ = os2_lock.set(Some(parsed));
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -316,9 +645,17 @@ impl Face {
             choice,
             hmtx,
             outlines,
+            bare_cff: None,
             matrices,
-            os2: OnceLock::new(),
+            name_range: OnceLock::new(),
+            os2: os2_lock,
             vertical: OnceLock::new(),
+            fvar: OnceLock::new(),
+            avar: OnceLock::new(),
+            gvar: OnceLock::new(),
+            hvar: OnceLock::new(),
+            vvar: OnceLock::new(),
+            mvar: OnceLock::new(),
             variations: OnceLock::new(),
             logged: AtomicBool::new(false),
             shaping: OnceLock::new(),
@@ -403,15 +740,15 @@ impl Face {
     }
 
     pub fn axes(&self) -> &[Axis] {
-        self.variations().map_or(&[], |its| &its.fvar.axes)
+        self.fvar().map_or(&[], |(fvar, _)| &fvar.axes)
     }
 
-    /// The named instances, each read as it is asked for: O(t) for t
+    /// The named instances, each read as it is asked for: O(t) once for t
     /// tables, and O(a) for each instance of a axes.
     pub fn named_instances(&self) -> impl Iterator<Item = NamedInstance> + '_ {
-        let table = self.font().table(tag::FVAR).unwrap_or_default();
-        let fvar = self.variations().map(|its| &its.fvar);
-        fvar.into_iter().flat_map(|fvar| fvar.instances(table))
+        let fvar = self.fvar();
+        let table = fvar.map_or(&[][..], |(_, range)| &self.data[range.clone()]);
+        fvar.into_iter().flat_map(|(fvar, _)| fvar.instances(table))
     }
 
     fn bytes(&self, range: &Option<Range<usize>>) -> Option<&[u8]> {
@@ -442,10 +779,14 @@ impl Face {
         }
     }
 
-    /// The string of name ID `id`. O(t + r + l) for t tables, r name records
-    /// and l characters.
+    /// The string of name ID `id`. O(t + r + l) once for t tables, then
+    /// O(r + l) for r name records and l characters.
     pub fn name(&self, id: u16) -> Option<String> {
-        name::name(self.font().table(tag::NAME)?, id).ok().flatten()
+        let range = self
+            .name_range
+            .get_or_init(|| self.font().place(tag::NAME))
+            .as_ref()?;
+        name::name(&self.data[range.clone()], id).ok().flatten()
     }
 
     /// The `cmap` subtable of `platform` and `encoding`, read by its own
@@ -459,44 +800,67 @@ impl Face {
     }
 
     /// Calls `visit` with each character that the face maps and its glyph,
-    /// as [`Face::glyph`] gives it, in no order and some maybe twice. O(s +
-    /// c log s) for s segments or groups of `cmap` and the c codes they span.
+    /// as [`Face::glyph`] gives it, in no order and some maybe twice. O(s + n)
+    /// for s segments or groups of `cmap` and n covered code points.
     pub fn characters(&self, mut visit: impl FnMut(char, u16)) {
         let Some(table) = self.bytes(&self.cmap) else {
             return;
         };
-        cmap::coverage(table, &self.choice, self.glyph_count, |first, last| {
-            for c in (first..=last).filter_map(char::from_u32) {
-                if let Some(glyph) = self.glyph(c) {
-                    visit(c, glyph);
-                }
+        cmap::characters(table, &self.choice, self.glyph_count, |c, glyph| {
+            if let Some(ch) = char::from_u32(c) {
+                visit(ch, glyph);
             }
         });
     }
 
     /// The names of the glyphs, `None` for a face without any: those of a
-    /// name-keyed CFF font's charset, else those of `post`. They are read at
-    /// each call. O(g + b) for g glyphs and names of b bytes together.
+    /// name-keyed CFF font's charset, else those of `post`. Returned lazily
+    /// with zero heap allocations on creation. O(1) for `post`, O(d) for the
+    /// CFF Top DICT.
     pub fn glyph_names(&self) -> Option<GlyphNames<'_>> {
-        let names = self
-            .outlines
-            .glyph_names(&self.data)
-            .or_else(|| glyph_names::post(self.font().table(tag::POST)?, self.glyph_count))?;
-        Some(GlyphNames::new(names))
+        if let Some(cff_data) = self.cff1_bytes()
+            && let Some((count, charset, strings)) = cff::naming_header(cff_data)
+        {
+            return Some(GlyphNames::from_cff(cff_data, count, charset, strings));
+        }
+        glyph_names::GlyphNames::from_post(self.font().table(tag::POST)?, self.glyph_count)
+    }
+
+    /// The raw bytes of a bare or SFNT `CFF ` table (not `CFF2`, and only when
+    /// the face draws from `CFF ` rather than `glyf` or `CFF2`). O(1) for bare
+    /// CFF, O(t) for t tables.
+    fn cff1_bytes(&self) -> Option<&[u8]> {
+        if self.bare_cff.is_some() {
+            return Some(&self.data);
+        }
+        if self.outlines.is_glyf() {
+            return None;
+        }
+        let font = self.font();
+        if font.place(Tag::new(b"CFF2")).is_some() {
+            return None;
+        }
+        font.table(tag::CFF)
     }
 
     /// The built-in encoding of a name-keyed CFF font: the glyph of each
     /// code, 0 for a code without one. `None` for any other face. It is read
-    /// at each call. O(g) for g glyphs.
+    /// at each call with zero heap allocations. O(g) for g glyphs.
     pub fn encoding(&self) -> Option<[u16; 256]> {
-        self.outlines.encoding(&self.data)
+        if let Some(cff) = &self.bare_cff {
+            return cff.encoding(&self.data);
+        }
+        cff::encoding_of(self.cff1_bytes()?)
     }
 
     /// The glyphs of a CID-keyed CFF font by CID, `None` for any other face,
-    /// which tells the two kinds of CFF font apart. They are read at each
-    /// call. O(g + m) for g glyphs and the largest CID, m.
+    /// which tells the two kinds of CFF font apart. Stored compactly as runs.
+    /// O(r log r) for r charset runs.
     pub fn cids(&self) -> Option<Cids> {
-        self.outlines.cids(&self.data)
+        if let Some(cff) = &self.bare_cff {
+            return cff.cids(&self.data);
+        }
+        cff::cids_of(self.cff1_bytes()?)
     }
 
     /// `STAT`, when the face has a valid one. O(a + v).
@@ -571,30 +935,72 @@ impl Face {
         Metrics::checked(&self.data[self.hmtx.clone()], self.hhea.metrics)
     }
 
-    /// What the face has for its axes, `None` without a valid `fvar`. O(t + a)
-    /// for t tables and a axes on the first call, then O(1).
-    fn variations(&self) -> Option<&Variations> {
-        let read = || {
-            let font = self.font();
-            let fvar = Fvar::parse(font.table(tag::FVAR)?).ok()?;
-            let axes = fvar.axes.len();
-            let metrics = |tag| font.valid(tag, |t| axes > 0 && var::Metrics::new(t).is_ok());
-            Some(Box::new(Variations {
-                avar: font.valid(tag::AVAR, |t| axes > 0 && Avar::new(t, axes).is_ok()),
-                gvar: font.valid(tag::GVAR, |t| axes > 0 && Gvar::new(t, axes).is_ok()),
-                hvar: metrics(tag::HVAR),
-                vvar: metrics(tag::VVAR),
-                mvar: font.valid(tag::MVAR, |t| axes > 0 && Mvar::new(t).is_ok()),
-                fvar,
-            }))
-        };
-        self.variations.get_or_init(read).as_deref()
+    /// Parsed `fvar` and its byte range, `None` without a valid `fvar`.
+    /// O(t + a) once for t tables and a axes, then O(1).
+    fn fvar(&self) -> Option<(&Fvar, &Range<usize>)> {
+        self.fvar
+            .get_or_init(|| {
+                let font = self.font();
+                let range = font.place(tag::FVAR)?;
+                let fvar = Fvar::parse(&self.data[range.clone()]).ok()?;
+                Some((fvar, range))
+            })
+            .as_ref()
+            .map(|(fvar, range)| (fvar, range))
     }
 
-    /// `HVAR`, `None` without a valid one. O(1) after [`Face::variations`].
+    /// `avar` byte range, validated lazily. O(t + a) once, then O(1).
+    fn avar_range(&self) -> Option<&Range<usize>> {
+        self.avar
+            .get_or_init(|| {
+                let (fvar, _) = self.fvar()?;
+                let axes = fvar.axes.len();
+                (axes > 0).then_some(())?;
+                self.font().valid(tag::AVAR, |t| Avar::new(t, axes).is_ok())
+            })
+            .as_ref()
+    }
+
+    /// `variations()` shim kept solely for `face/vertical.rs`. O(t) once, then O(1).
+    fn variations(&self) -> Option<&Variations> {
+        self.variations
+            .get_or_init(|| {
+                self.fvar()?;
+                Some(Box::new(Variations {
+                    vvar: self.vvar_range().cloned(),
+                }))
+            })
+            .as_deref()
+    }
+
+    /// `HVAR` byte range, validated lazily. O(t) once, then O(1).
+    fn hvar_range(&self) -> Option<&Range<usize>> {
+        self.hvar
+            .get_or_init(|| {
+                let (fvar, _) = self.fvar()?;
+                (!fvar.axes.is_empty()).then_some(())?;
+                self.font()
+                    .valid(tag::HVAR, |t| var::Metrics::new(t).is_ok())
+            })
+            .as_ref()
+    }
+
+    /// `VVAR` byte range, validated lazily. O(t) once, then O(1).
+    fn vvar_range(&self) -> Option<&Range<usize>> {
+        self.vvar
+            .get_or_init(|| {
+                let (fvar, _) = self.fvar()?;
+                (!fvar.axes.is_empty()).then_some(())?;
+                self.font()
+                    .valid(tag::VVAR, |t| var::Metrics::new(t).is_ok())
+            })
+            .as_ref()
+    }
+
+    /// `HVAR`, `None` without a valid one. O(1) after first call.
     fn hvar(&self) -> Option<var::Metrics<'_>> {
-        let table = self.bytes(&self.variations()?.hvar);
-        table.map(var::Metrics::checked)
+        let range = self.hvar_range()?;
+        Some(var::Metrics::checked(&self.data[range.clone()]))
     }
 
     /// `gvar`, as [`Face::hvar`].
@@ -604,19 +1010,35 @@ impl Face {
 
     #[inline(always)]
     fn gvar_in<'a>(&self, data: &'a [u8]) -> Option<Gvar<'a>> {
-        let its = self.variations()?;
-        Gvar::new(&data[its.gvar.clone()?], its.fvar.axes.len()).ok()
+        let (fvar, _) = self.fvar()?;
+        let axes = fvar.axes.len();
+        let range = self
+            .gvar
+            .get_or_init(|| {
+                (axes > 0).then_some(())?;
+                self.font().valid(tag::GVAR, |t| Gvar::new(t, axes).is_ok())
+            })
+            .as_ref()?;
+        Gvar::new(&data[range.clone()], axes).ok()
     }
 
     /// `VVAR`, as [`Face::hvar`].
     fn vvar(&self) -> Option<var::Metrics<'_>> {
-        let table = self.bytes(&self.variations()?.vvar);
-        table.map(var::Metrics::checked)
+        let range = self.vvar_range()?;
+        Some(var::Metrics::checked(&self.data[range.clone()]))
     }
 
     /// `MVAR`, as [`Face::hvar`].
     fn mvar(&self) -> Option<Mvar<'_>> {
-        Mvar::new(self.bytes(&self.variations()?.mvar)?).ok()
+        let range = self
+            .mvar
+            .get_or_init(|| {
+                let (fvar, _) = self.fvar()?;
+                (!fvar.axes.is_empty()).then_some(())?;
+                self.font().valid(tag::MVAR, |t| Mvar::new(t).is_ok())
+            })
+            .as_ref()?;
+        Mvar::new(&self.data[range.clone()]).ok()
     }
 
     /// Where the vertical tables lie, `None` without any. O(t) for t tables on
@@ -654,8 +1076,7 @@ impl Face {
 
     /// `OS/2`, `None` without a valid one. O(t) for t tables once, then O(1).
     pub fn os2(&self) -> Option<&Os2> {
-        let read = || os2(&self.font()).map(Box::new);
-        self.os2.get_or_init(read).as_deref()
+        self.os2.get_or_init(|| os2(&self.font())).as_ref()
     }
 
     /// `post`, `None` without a valid one. O(t) for t tables.
@@ -674,17 +1095,30 @@ impl Face {
     /// first call, and then O(f) for the f fonts within it up to the first that can be
     /// read. Without outlines, O(t + r + s) for t tables, r `SVG ` records and s strikes.
     pub fn can_draw(&self) -> bool {
-        self.outlines.can_draw(&self.data)
+        let bare_ok = self
+            .bare_cff
+            .as_ref()
+            .is_some_and(|cff| (0..cff.fonts()).any(|font| cff.private(&self.data, font).is_ok()));
+        bare_ok
+            || self.outlines.can_draw(&self.data)
             || crate::color::has_pictures(self)
             || crate::bitmap::coverage_sizes(self).contains(&true)
+    }
+
+    /// The CFF font index of `glyph`, restricted to `CFF ` (not `CFF2`) when
+    /// `cff1` is set. O(log r) for r FDSelect ranges.
+    fn cff_font(&self, glyph: u16, cff1: bool) -> Option<usize> {
+        if let Some(cff) = &self.bare_cff {
+            return Some(cff.font(&self.data, glyph).unwrap_or(0));
+        }
+        self.outlines.font(&self.data, glyph, cff1)
     }
 
     /// The matrix that takes `glyph`'s charstring to font units, `None` for
     /// one in font units. O(log r) for r FDSelect ranges.
     #[cold]
     fn matrix(&self, glyph: u16) -> Option<&Affine> {
-        self.matrices
-            .get(self.outlines.font(&self.data, glyph, true)?)
+        self.matrices.get(self.cff_font(glyph, true)?)
     }
 
     /// Puts before `transform` what takes `glyph`'s charstring to font
@@ -818,6 +1252,7 @@ pub(crate) struct Advances<'a> {
     glyph_count: u16,
     plain: bool,
     vertical: bool,
+    bare_cff: bool,
     hvar: Option<var::Metrics<'a>>,
     /// Whether an advance is read from the glyph's outline, which takes
     /// [`Scratch::work`], unless the instance keeps it.
@@ -834,6 +1269,9 @@ impl Advances<'_> {
         // name, advances nothing, as in HarfBuzz.
         if glyph >= self.glyph_count {
             return 0.0;
+        }
+        if self.bare_cff && !self.vertical {
+            return self.instance.advance(glyph, scratch);
         }
         let base = f32::from(self.table.advance(glyph));
         if self.plain {
@@ -904,6 +1342,7 @@ impl Default for FastGlyf {
 #[derive(Debug, Default)]
 pub struct Scratch {
     outline: outline::Scratch,
+    cff: outline::cff::Scratch,
     commands: Vec<Command>,
     fit: fit::Scratch,
     /// The fitting metrics of the instance, size, in bits of device pixels
@@ -967,17 +1406,37 @@ impl Scratch {
         let mut outline = outline::Scratch::default();
         let mut work = Work::new(MAX_WORK);
         let trace = figure.trace();
-        let drawn = face.outlines.trace(
-            &face.data,
-            None,
-            |d| face.vmtx_in(d),
-            |d| face.gvar_in(d),
-            p.glyph,
-            &mut outline,
-            &mut work,
-            trace,
-            false,
-        );
+        let mut cff_scratch = outline::cff::Scratch::default();
+        let drawn = if let Some(cff) = &face.bare_cff {
+            let source = crate::outline::cff::Source {
+                data: &face.data,
+                cff,
+                store: None,
+                scalars: &[],
+            };
+            let mut pen = BareTrace::new(trace.pen(), face.head.units_per_em);
+            crate::outline::cff::outline_with(
+                &source,
+                p.glyph,
+                &mut outline.hints,
+                &mut cff_scratch,
+                &mut pen,
+                &mut work,
+            )
+            .map(|()| pen.pen.finish_unnumbered())
+        } else {
+            face.outlines.trace(
+                &face.data,
+                None,
+                |d| face.vmtx_in(d),
+                |d| face.gvar_in(d),
+                p.glyph,
+                &mut outline,
+                &mut work,
+                trace,
+                false,
+            )
+        };
         if drawn.is_ok() {
             let most = raster::max_fill(p.size);
             let _ = figure.finish(&to, FillRule::NonZero, most);
@@ -1137,9 +1596,9 @@ impl FaceInstance {
     /// the face's stores and `gvar`'s shared tuples.
     pub fn new(face: Arc<Face>, settings: &[Setting]) -> FaceInstance {
         let place = || {
-            let its = face.variations()?;
-            let axes = &its.fvar.axes;
-            let avar = face.bytes(&its.avar);
+            let (fvar, _) = face.fvar()?;
+            let axes = &fvar.axes;
+            let avar = face.avar_range().map(|range| &face.data[range.clone()]);
             let avar = avar.and_then(|table| Avar::new(table, axes.len()).ok());
             let coords = variation::normalize(axes, avar.as_ref(), settings);
             let varied = coords.iter().any(|&coord| coord != 0);
@@ -1335,6 +1794,9 @@ impl FaceInstance {
         if glyph >= face.glyph_count {
             return 0.0;
         }
+        if let Some(cff) = &face.bare_cff {
+            return bare_advance(&face.data, cff, &face.matrices, glyph, scratch);
+        }
         let base = f32::from(face.hmtx().advance(glyph));
         if !self.varied() {
             return base;
@@ -1347,13 +1809,15 @@ impl FaceInstance {
     pub(crate) fn advances(&self) -> Advances<'_> {
         let face = &self.0.face;
         let varied = self.varied();
+        let bare_cff = face.bare_cff.is_some();
         let hvar = if varied { face.hvar() } else { None };
         Advances {
             instance: self,
             table: face.hmtx(),
             glyph_count: face.glyph_count,
-            plain: !varied,
+            plain: !varied && !bare_cff,
             vertical: false,
+            bare_cff,
             by_outlines: varied && hvar.is_none() && face.gvar().is_some(),
             hvar,
         }
@@ -1523,17 +1987,35 @@ impl FaceInstance {
         }
         face.place(glyph, &mut transform);
         let mut work = Work::new(limit);
-        let drawn = face.outlines.commands(
-            &face.data,
-            self.at(),
-            |d| face.vmtx_in(d),
-            |d| face.gvar_in(d),
-            glyph,
-            transform,
-            &mut scratch.outline,
-            &mut work,
-            out,
-        );
+        let drawn = if let Some(cff) = &face.bare_cff {
+            let source = crate::outline::cff::Source {
+                data: &face.data,
+                cff,
+                store: None,
+                scalars: &[],
+            };
+            let mut pen = crate::outline::Pen::new(out, transform, face.head.units_per_em);
+            crate::outline::cff::outline_into(
+                &source,
+                glyph,
+                &mut scratch.outline.hints,
+                &mut scratch.cff,
+                &mut pen,
+                &mut work,
+            )
+        } else {
+            face.outlines.commands(
+                &face.data,
+                self.at(),
+                |d| face.vmtx_in(d),
+                |d| face.gvar_in(d),
+                glyph,
+                transform,
+                &mut scratch.outline,
+                &mut work,
+                out,
+            )
+        };
         scratch.work = work.spent;
         drawn
     }
@@ -1543,9 +2025,20 @@ impl FaceInstance {
     pub fn fit_globals(&self) -> &Globals {
         self.0.fit.get_or_init(|| {
             let (face, limit) = (&self.0.face, self.limit());
-            let blues = face.outlines.hint_values(&face.data, self.at(), |values| {
-                values.map_or_else(Blues::default, |values| Blues::new(values, limit))
-            });
+            let blues = if let Some(cff) = &face.bare_cff {
+                (0..cff.fonts())
+                    .map(|font| {
+                        cff.hint_values(&face.data, font, &[])
+                            .ok()
+                            .as_ref()
+                            .map_or_else(Blues::default, |values| Blues::new(values, limit))
+                    })
+                    .collect()
+            } else {
+                face.outlines.hint_values(&face.data, self.at(), |values| {
+                    values.map_or_else(Blues::default, |values| Blues::new(values, limit))
+                })
+            };
             Globals::new(face.head.units_per_em, blues)
         })
     }
@@ -1622,7 +2115,7 @@ impl FaceInstance {
         }
         // Stem hints are in the units of their charstring.
         if face.matrices.is_empty()
-            && let Some(font) = face.outlines.font(&face.data, glyph, false)
+            && let Some(font) = face.cff_font(glyph, false)
         {
             let blues = globals.blues(font);
             let (commands, hints) = (&mut out[start..], &mut scratch.outline.hints);
@@ -1700,7 +2193,9 @@ impl FaceInstance {
     pub fn extents(&self, glyph: u16, scratch: &mut Scratch) -> Option<Extents> {
         scratch.work = 0;
         let face = &self.0.face;
-        if glyph >= face.glyph_count || !face.outlines.present(&face.data) {
+        if glyph >= face.glyph_count
+            || (face.bare_cff.is_none() && !face.outlines.present(&face.data))
+        {
             return None;
         }
         if !self.varied()
@@ -1972,17 +2467,42 @@ impl FaceInstance {
         let certified = bits.get(glyph);
         let trace = scratch.figure.trace();
         let mut work = Work::new(MAX_WORK);
-        let drawn = face.outlines.trace(
-            &face.data,
-            self.at(),
-            |d| face.vmtx_in(d),
-            |d| face.gvar_in(d),
-            glyph,
-            &mut scratch.outline,
-            &mut work,
-            trace,
-            !certified,
-        );
+        let drawn = if let Some(cff) = &face.bare_cff {
+            let source = crate::outline::cff::Source {
+                data: &face.data,
+                cff,
+                store: None,
+                scalars: &[],
+            };
+            let mut pen = BareTrace::new(trace.pen(), face.head.units_per_em);
+            crate::outline::cff::outline_with(
+                &source,
+                glyph,
+                &mut scratch.outline.hints,
+                &mut scratch.cff,
+                &mut pen,
+                &mut work,
+            )
+            .map(|()| {
+                if !certified {
+                    pen.pen.finish();
+                } else {
+                    pen.pen.finish_unnumbered();
+                }
+            })
+        } else {
+            face.outlines.trace(
+                &face.data,
+                self.at(),
+                |d| face.vmtx_in(d),
+                |d| face.gvar_in(d),
+                glyph,
+                &mut scratch.outline,
+                &mut work,
+                trace,
+                !certified,
+            )
+        };
         scratch.work = work.spent;
         if drawn.is_ok() && !certified && !trace.numbered() {
             bits.set(glyph);
@@ -2026,17 +2546,36 @@ impl FaceInstance {
             return Err(Error::Malformed("glyph past maxp's count"));
         }
         let mut work = Work::new(limit);
-        let drawn = face.outlines.trace(
-            &face.data,
-            self.at(),
-            |d| face.vmtx_in(d),
-            |d| face.gvar_in(d),
-            glyph,
-            &mut scratch.outline,
-            &mut work,
-            trace,
-            true,
-        );
+        let drawn = if let Some(cff) = &face.bare_cff {
+            let source = crate::outline::cff::Source {
+                data: &face.data,
+                cff,
+                store: None,
+                scalars: &[],
+            };
+            let mut pen = BareTrace::new(trace.pen(), face.head.units_per_em);
+            crate::outline::cff::outline_with(
+                &source,
+                glyph,
+                &mut scratch.outline.hints,
+                &mut scratch.cff,
+                &mut pen,
+                &mut work,
+            )
+            .map(|()| pen.pen.finish())
+        } else {
+            face.outlines.trace(
+                &face.data,
+                self.at(),
+                |d| face.vmtx_in(d),
+                |d| face.gvar_in(d),
+                glyph,
+                &mut scratch.outline,
+                &mut work,
+                trace,
+                true,
+            )
+        };
         scratch.work = work.spent;
         drawn
     }
