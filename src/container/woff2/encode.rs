@@ -101,11 +101,31 @@ pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
     }
     let glyf_limits = transform(&mut tables, &listed);
     let mut stream = Vec::new();
+    let mut hints = Vec::new();
     let mut rebuilt_hmtx = 0u64;
     let mut reconstructed_size = size;
     let mut glyf_iter = glyf_limits.iter();
     for table in &tables {
+        let base = stream.len();
+        if base > 0 {
+            hints.push(base);
+        }
         stream.extend(&*table.stored);
+        let stored_len = table.stored.len();
+        if table.tag == GLYF && table.transformed && stored_len >= 36 {
+            let mut cur = 36usize;
+            for i in 0..7 {
+                let off = base + 8 + 4 * i;
+                let sl = u32::from_be_bytes(stream[off..off + 4].try_into().unwrap()) as usize;
+                if cur < stored_len {
+                    hints.push(base + cur);
+                }
+                let Some(next) = cur.checked_add(sl) else {
+                    break;
+                };
+                cur = next;
+            }
+        }
         if table.tag == HMTX && table.transformed {
             rebuilt_hmtx += u64::from(table.length);
         }
@@ -126,7 +146,7 @@ pub fn to_woff2(data: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::Limit("font file size"));
     }
     let stream_uncompressed = stream.len() as u64;
-    let (stream, brotli_work) = to_brotli_with_work(&stream);
+    let (stream, brotli_work) = to_brotli_with_work(&stream, &hints);
 
     let flavor = match listed[..] {
         [(version, _)] if !collection => version.to_be_bytes(),
@@ -351,6 +371,17 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Alig
     if !loca.len().is_multiple_of(size) {
         return Err(COUNT);
     }
+    let read_loca = |idx: usize| -> usize {
+        if long {
+            u32::from_be_bytes(loca[4 * idx..4 * idx + 4].try_into().unwrap()) as usize
+        } else {
+            usize::from(u16::from_be_bytes([loca[2 * idx], loca[2 * idx + 1]])) * 2
+        }
+    };
+    let mut start = read_loca(0);
+    if start > glyf.len() {
+        return Err(Error::Malformed("loca back or past glyf"));
+    }
     let mut streams = Streams {
         contours: Vec::with_capacity(2 * count),
         points: Vec::with_capacity(count * 2),
@@ -367,14 +398,6 @@ fn transform_glyf(glyf: &[u8], loca: &[u8], long: bool) -> Result<(Vec<u8>, Alig
     let mut rebuilt_2_len = 0u64;
     let mut rebuilt_4_len = 0usize;
 
-    let read_loca = |idx: usize| -> usize {
-        if long {
-            u32::from_be_bytes(loca[4 * idx..4 * idx + 4].try_into().unwrap()) as usize
-        } else {
-            usize::from(u16::from_be_bytes([loca[2 * idx], loca[2 * idx + 1]])) * 2
-        }
-    };
-    let mut start = read_loca(0);
     for index in 0..count {
         let next = read_loca(index + 1);
         if next < start || next > glyf.len() {

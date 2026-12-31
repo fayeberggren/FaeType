@@ -10,7 +10,7 @@
 
 use super::bits::BitWriter;
 use super::checksum::adler32;
-use super::entropy::{BIT, FINE, add, price, symbol_costs_into};
+use super::entropy::{FINE, add, price, symbol_costs_into};
 use super::huffman::{MAX_LENGTH, canonical_codes, fast_code_lengths};
 use super::inflate::{
     CODE_LENGTH_ORDER, DISTANCE_BASE, DISTANCE_EXTRA, LENGTH_BASE, LENGTH_EXTRA, WINDOW,
@@ -19,15 +19,8 @@ use super::inflate::{
 /// Super-block size for DP parsing and entropy block splitting (64 KiB).
 const SUPER_BLOCK: usize = 65_536;
 
-/// Minimum estimated bit savings required to split a DEFLATE block, accounting
-/// for the real RFC 1951 dynamic header overhead beyond `entropy::price`.
-const MIN_SPLIT_GAIN: u64 = 64 * BIT as u64;
-
 /// Token piece size checked when merging/splitting DEFLATE blocks.
 const SPLIT_PIECE: usize = 1_024;
-
-/// Maximum tokens accumulated in one merged DEFLATE block (`64 KiB`).
-const MAX_BLOCK_TOKENS: usize = 16_384;
 
 /// Maximum 4-byte hash-chain links inspected per position.
 const MAX_CHAIN: usize = 64;
@@ -365,7 +358,7 @@ impl Deflate {
             dp_len: Vec::with_capacity(sb_cap + 1),
             dp_dist: Vec::with_capacity(sb_cap + 1),
             cache: Vec::with_capacity(sb_cap),
-            tokens: Vec::with_capacity(sb_cap),
+            tokens: Vec::with_capacity(sb_cap / 2),
         }
     }
 
@@ -428,7 +421,7 @@ impl Deflate {
     /// `pos + 4 <= data.len()`.
     #[inline(always)]
     unsafe fn insert_one(&mut self, ptr: *const u8, pos: usize, base: u32) {
-        let max_dist = WINDOW.min(self.win_mask + 1);
+        let max_dist = self.win_mask + 1;
         // SAFETY: caller guarantees `pos + 4 <= data.len()`.
         let v = unsafe { read_u32_unchecked(ptr, pos) };
         let epoch = base + pos as u32;
@@ -464,7 +457,7 @@ impl Deflate {
         if max_len < 4 {
             return res;
         }
-        let max_dist = WINDOW.min(self.win_mask + 1);
+        let max_dist = self.win_mask + 1;
         let win_mask = self.win_mask;
         // SAFETY: `max_len >= 4` ensures `at + 4 <= end <= data.len()`.
         let cur4 = unsafe { read_u32_unchecked(ptr, at) };
@@ -528,7 +521,7 @@ impl Deflate {
                         }
                     }
                     let step = usize::from(*prev4.add(cand & win_mask));
-                    if step == 0 || dist + step > max_dist || dist + step > at {
+                    if step == 0 || dist + step > max_dist {
                         break;
                     }
                     dist += step;
@@ -703,7 +696,7 @@ impl Deflate {
         let ptr = data.as_ptr();
         let limit4 = len.saturating_sub(3);
         let mut costs = DefCost::initial(&data[..len.min(SUPER_BLOCK)]);
-        let mut splitter = BlockSplitter::new();
+        let mut blocks = 0u64;
 
         let mut bstart = 0usize;
         let mut pending_m: Option<[u32; 3]> = None;
@@ -777,7 +770,11 @@ impl Deflate {
                 }
                 if h_len >= SKIP_LEN {
                     cont_dist = if h_len == 258 { h_dist } else { 0 };
-                    let jump = h_len;
+                    let jump = if h_len == 258 || at + h_len > bend {
+                        h_len
+                    } else {
+                        h_len - 2
+                    };
                     let ins_e = (at + jump).min(limit4);
                     // SAFETY: `p < ins_e <= limit4`, so `p + 4 <= data.len()`.
                     unsafe {
@@ -797,10 +794,10 @@ impl Deflate {
 
             costs.fit_from_counts(&g_lits, &g_dists);
             self.run_dp_pass(data, bstart, bend, &costs);
-            splitter.push(bw, &self.tokens, data);
+            blocks += emit_tokens_split(bw, &self.tokens, &data[bstart..bend], bend == len);
             bstart = bend;
         }
-        splitter.finish(bw, data)
+        blocks
     }
 }
 
@@ -813,111 +810,97 @@ pub fn to_zlib(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Merges 1.024-token pieces across super-block boundaries into entropy-optimal
-/// DEFLATE blocks capped at [`MAX_BLOCK_TOKENS`] tokens (`64 KiB`).
-struct BlockSplitter {
-    toks: Vec<u32>,
-    byte_start: usize,
-    byte_end: usize,
-    lits: [u32; 286],
-    dists: [u32; 30],
-    price: u64,
-    emitted: u64,
-}
-
-impl BlockSplitter {
-    fn new() -> Self {
-        BlockSplitter {
-            toks: Vec::new(),
-            byte_start: 0,
-            byte_end: 0,
-            lits: [0u32; 286],
-            dists: [0u32; 30],
-            price: 0,
-            emitted: 0,
-        }
-    }
-
-    /// Feeds `tokens` covering the next contiguous bytes of `data`, emitting
-    /// completed non-final blocks as entropy shifts or [`MAX_BLOCK_TOKENS`] is
-    /// reached. O(t) for t tokens.
-    fn push(&mut self, bw: &mut BitWriter<'_>, tokens: &[u32], data: &[u8]) {
-        let mut pos = 0usize;
-        while pos < tokens.len() {
-            let p_end = (pos + SPLIT_PIECE).min(tokens.len());
-            let piece = &tokens[pos..p_end];
-            let mut p_lits = [0u32; 286];
-            let mut p_dists = [0u32; 30];
-            let mut p_bytes = 0usize;
-            for &tok in piece {
-                if tok & MATCH_BIT == 0 {
-                    p_lits[tok as usize] += 1;
-                    p_bytes += 1;
-                } else {
-                    let l = ((tok >> 16) & 0xff) as usize + 3;
-                    let d = (tok & 0x7fff) as usize + 1;
-                    p_lits[END + 1 + usize::from(LENGTH_SYM[l])] += 1;
-                    p_dists[dist_sym(d)] += 1;
-                    p_bytes += l;
-                }
-            }
-            let p_price = price(&p_lits) + price(&p_dists);
-            if self.toks.is_empty() {
-                self.toks.extend_from_slice(piece);
-                self.lits = p_lits;
-                self.dists = p_dists;
-                self.price = p_price;
-                self.byte_end += p_bytes;
+/// Splits a token slice directly in place into entropy-optimal DEFLATE blocks
+/// (merging [`SPLIT_PIECE`]-token chunks while `combined_price <= left + right`)
+/// and emits each block, returning the number of Huffman-coded blocks emitted.
+/// O(t) for t tokens.
+fn emit_tokens_split(bw: &mut BitWriter<'_>, tokens: &[u32], raw: &[u8], final_chunk: bool) -> u64 {
+    if tokens.len() <= SPLIT_PIECE * 2 {
+        let mut lc = [0u32; 286];
+        let mut dc = [0u32; 30];
+        for &tok in tokens {
+            if tok & MATCH_BIT == 0 {
+                lc[tok as usize] += 1;
             } else {
-                let too_big = self.toks.len() + piece.len() > MAX_BLOCK_TOKENS;
-                let mut both_l = self.lits;
-                let mut both_d = self.dists;
-                add(&mut both_l, &p_lits);
-                add(&mut both_d, &p_dists);
-                let comb = price(&both_l) + price(&both_d);
-                if too_big
-                    || (piece.len() == SPLIT_PIECE && comb > self.price + p_price + MIN_SPLIT_GAIN)
-                {
-                    self.emitted += emit_block_fast(
-                        bw,
-                        &self.toks,
-                        &data[self.byte_start..self.byte_end],
-                        &mut self.lits,
-                        &self.dists,
-                        false,
-                    );
-                    self.toks.clear();
-                    self.toks.extend_from_slice(piece);
-                    self.byte_start = self.byte_end;
-                    self.byte_end += p_bytes;
-                    self.lits = p_lits;
-                    self.dists = p_dists;
-                    self.price = p_price;
-                } else {
-                    self.toks.extend_from_slice(piece);
-                    self.byte_end += p_bytes;
-                    self.lits = both_l;
-                    self.dists = both_d;
-                    self.price = comb;
-                }
+                let l = ((tok >> 16) & 0xff) as usize + 3;
+                let d = (tok & 0x7fff) as usize + 1;
+                lc[END + 1 + usize::from(LENGTH_SYM[l])] += 1;
+                dc[dist_sym(d)] += 1;
             }
-            pos = p_end;
         }
+        return emit_block_fast(bw, tokens, raw, &mut lc, &dc, final_chunk);
     }
 
-    /// Emits the final buffered block and returns the total Huffman block count.
-    /// O(t) for buffered tokens.
-    fn finish(mut self, bw: &mut BitWriter<'_>, data: &[u8]) -> u64 {
-        self.emitted
-            + emit_block_fast(
-                bw,
-                &self.toks,
-                &data[self.byte_start..self.byte_end],
-                &mut self.lits,
-                &self.dists,
-                true,
-            )
+    let mut blk_tok_start = 0usize;
+    let mut blk_byte_start = 0usize;
+    let mut blk_lits = [0u32; 286];
+    let mut blk_dists = [0u32; 30];
+    let mut blk_price = 0u64;
+    let mut has_blk = false;
+    let mut emitted = 0u64;
+
+    let mut cur_byte = 0usize;
+    let mut pos = 0usize;
+    while pos < tokens.len() {
+        let p_end = (pos + SPLIT_PIECE).min(tokens.len());
+        let p_byte_start = cur_byte;
+        let mut p_lits = [0u32; 286];
+        let mut p_dists = [0u32; 30];
+        for &tok in &tokens[pos..p_end] {
+            if tok & MATCH_BIT == 0 {
+                p_lits[tok as usize] += 1;
+                cur_byte += 1;
+            } else {
+                let l = ((tok >> 16) & 0xff) as usize + 3;
+                let d = (tok & 0x7fff) as usize + 1;
+                p_lits[END + 1 + usize::from(LENGTH_SYM[l])] += 1;
+                p_dists[dist_sym(d)] += 1;
+                cur_byte += l;
+            }
+        }
+        let p_price = price(&p_lits) + price(&p_dists);
+        if !has_blk {
+            blk_lits = p_lits;
+            blk_dists = p_dists;
+            blk_price = p_price;
+            has_blk = true;
+        } else {
+            let mut both_l = blk_lits;
+            let mut both_d = blk_dists;
+            add(&mut both_l, &p_lits);
+            add(&mut both_d, &p_dists);
+            let comb = price(&both_l) + price(&both_d);
+            if comb > blk_price + p_price {
+                emitted += emit_block_fast(
+                    bw,
+                    &tokens[blk_tok_start..pos],
+                    &raw[blk_byte_start..p_byte_start],
+                    &mut blk_lits,
+                    &blk_dists,
+                    false,
+                );
+                blk_tok_start = pos;
+                blk_byte_start = p_byte_start;
+                blk_lits = p_lits;
+                blk_dists = p_dists;
+                blk_price = p_price;
+            } else {
+                blk_lits = both_l;
+                blk_dists = both_d;
+                blk_price = comb;
+            }
+        }
+        pos = p_end;
     }
+    emitted
+        + emit_block_fast(
+            bw,
+            &tokens[blk_tok_start..],
+            &raw[blk_byte_start..],
+            &mut blk_lits,
+            &blk_dists,
+            final_chunk,
+        )
 }
 
 /// Zopfli-style RLE count smoother for DEFLATE literal/distance histograms,
@@ -1170,11 +1153,11 @@ fn emit_block_fast(
         (&dyn_lit_packed[..hlit], &dyn_dist_packed[..hdist], dyn_bits)
     };
 
+    // `bw.fast` adds another 64-byte guard margin; `payload_bits` already bounds
+    // every token plus the end-of-block symbol, so no per-token `ensure()` is needed.
     let mut fw = bw.fast((payload_bits as usize / 8) + 64);
-    fw.ensure();
     fw.flush();
     for &tok in tokens {
-        fw.ensure();
         if tok & MATCH_BIT == 0 {
             let p = lit_packed[tok as usize];
             fw.buf |= u64::from(p & 0xffff) << fw.bits;
@@ -1198,7 +1181,6 @@ fn emit_block_fast(
             fw.flush();
         }
     }
-    fw.ensure();
     let ep = lit_packed[END];
     fw.buf |= u64::from(ep & 0xffff) << fw.bits;
     fw.bits += ep >> 16;
@@ -1275,7 +1257,8 @@ mod tests {
         // 1.000 literals and 384 copies of the longest length: more than a
         // block has at least, and none of what is copied is matched itself.
         let data = random(4, 256, 1000).repeat(100);
-        assert!(to_zlib(&data).len() < 1_700);
+        let got = to_zlib(&data).len();
+        assert!(got < 1_700, "got {got}");
     }
 
     #[test]

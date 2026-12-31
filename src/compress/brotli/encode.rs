@@ -155,13 +155,15 @@ const FIXED_CL_CODES: [u16; 6] = {
 /// Compresses `data` into one Brotli stream. Data that nothing shortens grows
 /// by up to 70 bytes, and 16 for each MiB. O(n) for n bytes.
 pub fn to_brotli(data: &[u8]) -> Vec<u8> {
-    to_brotli_with_work(data).0
+    to_brotli_with_work(data, &[]).0
 }
 
-/// Compresses `data` into one Brotli stream and returns `(stream, work)`, where
-/// `work` is the exact [`Limits::work`](super::super::Limits::work) unit count
-/// that [`from_brotli`] will charge to decode `stream`. O(n) for n bytes.
-pub(crate) fn to_brotli_with_work(data: &[u8]) -> (Vec<u8>, u64) {
+/// Compresses `data` into one Brotli stream with optional segment boundary
+/// byte offsets `hints` (sorted ascending) for literal block splitting,
+/// returning `(stream, work)` where `work` is the exact
+/// [`Limits::work`](super::super::Limits::work) unit count that
+/// [`from_brotli`] will charge to decode `stream`. O(n) for n bytes.
+pub(crate) fn to_brotli_with_work(data: &[u8], hints: &[usize]) -> (Vec<u8>, u64) {
     assert!(
         data.len() <= u32::MAX as usize - 4,
         "Brotli input exceeds 4 GiB"
@@ -193,7 +195,7 @@ pub(crate) fn to_brotli_with_work(data: &[u8]) -> (Vec<u8>, u64) {
         let range = start..data.len().min(start + META_BLOCK);
         commands.clear();
         matcher.parse(data, range.clone(), win, recent, &mut commands);
-        let plan = Plan::new(data, range, &commands, recent);
+        let plan = Plan::new(data, range, &commands, recent, hints);
         recent = plan.recent;
         work += plan.write(&mut bw);
     }
@@ -438,7 +440,6 @@ fn hash6_and_tag(v: u64, h_shift: u32, pos_bits: u32) -> (usize, u32) {
 
 /// Resolves a packed bucket slot's distance from `at`, returning `None`
 /// when stale or out of reach. O(1).
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn resolve_dist(at: usize, entry: u32, pos_mask: u32, reach: usize) -> Option<usize> {
     let delta = (at as u32).wrapping_sub(entry & pos_mask) & pos_mask;
@@ -1032,6 +1033,35 @@ impl Matcher {
                                     });
                                     if recent[0] != 1 {
                                         push(&mut recent, 1);
+                                    }
+                                    ins = 0;
+                                    // SAFETY: `limit4` and `limit8` bound reads to `data`.
+                                    unsafe {
+                                        self.insert_skipped(ptr, at, at + rlen, limit4, limit8)
+                                    };
+                                    at += rlen;
+                                    continue;
+                                }
+                            }
+                        }
+                        let min_run2 = if recent[0] == 2 { 4 } else { 6 };
+                        if reach >= 2 && rem >= min_run2 {
+                            // SAFETY: `at >= 2` and `at + rem <= sb_end <= data.len()`.
+                            if unsafe {
+                                read_u16_unchecked(ptr, at - 2) == read_u16_unchecked(ptr, at)
+                            } {
+                                // SAFETY: `at >= 2` and `at + rem <= sb_end <= data.len()`.
+                                let rlen = 2 + unsafe {
+                                    common_unchecked(ptr.add(at), ptr.add(at + 2), rem - 2)
+                                };
+                                if rlen >= min_run2 {
+                                    out.push(Command {
+                                        insert: ins,
+                                        copy: rlen as u32,
+                                        distance: 2,
+                                    });
+                                    if recent[0] != 2 {
+                                        push(&mut recent, 2);
                                     }
                                     ins = 0;
                                     // SAFETY: `limit4` and `limit8` bound reads to `data`.
@@ -1700,14 +1730,16 @@ impl Matcher {
                 while mask != 0 {
                     let k = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let delta = (at as u32).wrapping_sub(bucket.entries[k] & pm) & pm;
-                    if delta == 0 || delta as usize > reach {
-                        if !wrap_pos && bucket.entries[k] != NONE && delta as usize > reach {
-                            break;
+                    let Some(dist) = resolve_dist(at, bucket.entries[k], pm, reach) else {
+                        if !wrap_pos && bucket.entries[k] != NONE {
+                            let d = (at as u32).wrapping_sub(bucket.entries[k] & pm) & pm;
+                            if d as usize > reach {
+                                break;
+                            }
                         }
                         continue;
-                    }
-                    let cand = at - delta as usize;
+                    };
+                    let cand = at - dist;
                     // SAFETY: `cand < at` and `cand + max_len <= data.len()`.
                     unsafe {
                         if best_len >= 4
@@ -1721,12 +1753,12 @@ impl Matcher {
                         let len =
                             4 + common_unchecked(ptr.add(cand + 4), ptr.add(at + 4), max_len - 4);
                         if len > best_len {
-                            if best_len > 0 && best_dist < delta {
+                            if best_len > 0 && best_dist < dist as u32 {
                                 alt_len = best_len;
                                 alt_dist = best_dist;
                             }
                             best_len = len;
-                            best_dist = delta;
+                            best_dist = dist as u32;
                             if best_len >= NICE_LEN || best_len == max_len {
                                 break;
                             }
@@ -1749,15 +1781,16 @@ impl Matcher {
                             while mask != 0 {
                                 let k = mask.trailing_zeros() as usize;
                                 mask &= mask - 1;
-                                let delta = (at as u32).wrapping_sub(b6.entries[k] & pm) & pm;
-                                if delta == 0 || delta as usize > reach {
-                                    if !wrap_pos && b6.entries[k] != NONE && delta as usize > reach
-                                    {
-                                        break;
+                                let Some(dist) = resolve_dist(at, b6.entries[k], pm, reach) else {
+                                    if !wrap_pos && b6.entries[k] != NONE {
+                                        let d = (at as u32).wrapping_sub(b6.entries[k] & pm) & pm;
+                                        if d as usize > reach {
+                                            break;
+                                        }
                                     }
                                     continue;
-                                }
-                                let cand = at - delta as usize;
+                                };
+                                let cand = at - dist;
                                 // SAFETY: `cand + max_len <= data.len()`.
                                 unsafe {
                                     if read_u32_unchecked(ptr, cand) == cur4
@@ -1769,12 +1802,12 @@ impl Matcher {
                                             max_len - 6,
                                         );
                                         if len > best_len {
-                                            if best_len > 0 && best_dist < delta {
+                                            if best_len > 0 && best_dist < dist as u32 {
                                                 alt_len = best_len;
                                                 alt_dist = best_dist;
                                             }
                                             best_len = len;
-                                            best_dist = delta;
+                                            best_dist = dist as u32;
                                             if best_len >= NICE_LEN || best_len == max_len {
                                                 break;
                                             }
@@ -1793,14 +1826,16 @@ impl Matcher {
                             while mask != 0 {
                                 let k = mask.trailing_zeros() as usize;
                                 mask &= mask - 1;
-                                let delta = (at as u32).wrapping_sub(prev6[k] & pm) & pm;
-                                if delta == 0 || delta as usize > reach {
-                                    if !wrap_pos && prev6[k] != NONE && delta as usize > reach {
-                                        break;
+                                let Some(dist) = resolve_dist(at, prev6[k], pm, reach) else {
+                                    if !wrap_pos && prev6[k] != NONE {
+                                        let d = (at as u32).wrapping_sub(prev6[k] & pm) & pm;
+                                        if d as usize > reach {
+                                            break;
+                                        }
                                     }
                                     continue;
-                                }
-                                let cand = at - delta as usize;
+                                };
+                                let cand = at - dist;
                                 // SAFETY: `cand + max_len <= data.len()`.
                                 unsafe {
                                     if read_u32_unchecked(ptr, cand) == cur4
@@ -1812,12 +1847,12 @@ impl Matcher {
                                             max_len - 6,
                                         );
                                         if len > best_len {
-                                            if best_len > 0 && best_dist < delta {
+                                            if best_len > 0 && best_dist < dist as u32 {
                                                 alt_len = best_len;
                                                 alt_dist = best_dist;
                                             }
                                             best_len = len;
-                                            best_dist = delta;
+                                            best_dist = dist as u32;
                                             if best_len >= NICE_LEN || best_len == max_len {
                                                 break;
                                             }
@@ -2445,7 +2480,7 @@ fn split_literals_fast(
         for &b in &used[..nu] {
             own_tally.add(0, own[usize::from(b)]);
         }
-        let own_price = own_tally.price();
+        let own_price = own_tally.price_with_header(split_hdr, 5);
         let n_st = stretch_lens.len();
         let merged = if n_st > 0 {
             let base = (n_st - 1) * 256;
@@ -2455,7 +2490,7 @@ fn split_literals_fast(
                 let idx = usize::from(b);
                 both_tally.add(before[idx], own[idx]);
             }
-            let both_price = both_tally.price();
+            let both_price = both_tally.price_with_header(split_hdr, 5);
             if both_price <= stretch_prices[n_st - 1] + own_price {
                 for &b in &used[..nu] {
                     let idx = usize::from(b);
@@ -2976,7 +3011,7 @@ fn split_symbols(symbols: &[u16], alphabet: usize, split_hdr: u32) -> Vec<u8> {
         for &sym in &used {
             own_tally.add(0, own[usize::from(sym)]);
         }
-        let own_price = own_tally.price();
+        let own_price = own_tally.price_with_header(split_hdr, 5);
         let merged = if let (Some(before), Some(&before_tally), Some(&before_price)) = (
             stretches.last_mut(),
             stretch_tallies.last(),
@@ -2987,7 +3022,7 @@ fn split_symbols(symbols: &[u16], alphabet: usize, split_hdr: u32) -> Vec<u8> {
                 let idx = usize::from(sym);
                 both_tally.add(before[idx], own[idx]);
             }
-            let both_price = both_tally.price();
+            let both_price = both_tally.price_with_header(split_hdr, 5);
             if both_price <= before_price + own_price {
                 for &sym in &used {
                     let idx = usize::from(sym);
@@ -3158,13 +3193,15 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    /// Builds the coding plan for `range` of `data` from `commands`.
+    /// Builds the coding plan for `range` of `data` from `commands`, using
+    /// optional raw-stream boundary offsets `hints` for literal splitting.
     /// O(n) for n bytes, beside block splitting and context clustering.
     fn new(
         data: &'a [u8],
         range: Range<usize>,
         commands: &'a [Command],
         mut recent: [u32; 4],
+        hints: &[usize],
     ) -> Plan<'a> {
         let mut lit_positions: Vec<u32> = Vec::with_capacity(range.len() / 2);
         let mut cmd_symbols: Vec<u16> = Vec::with_capacity(commands.len());
@@ -3256,8 +3293,17 @@ impl<'a> Plan<'a> {
         }
 
         let lit_bytes: Vec<u8> = lit_positions.iter().map(|&p| data[p as usize]).collect();
+        let mut lit_segments = Vec::new();
+        for &h in hints {
+            if h > range.start && h < range.end {
+                let idx = lit_positions.partition_point(|&p| (p as usize) < h);
+                if idx > 0 && idx < lit_bytes.len() && lit_segments.last() != Some(&idx) {
+                    lit_segments.push(idx);
+                }
+            }
+        }
         let max_lit_types = if range.len() > 262_144 { 64 } else { 32 };
-        let lit_kinds = split_literals_fast(&lit_bytes, &[], max_lit_types, 80);
+        let lit_kinds = split_literals_fast(&lit_bytes, &lit_segments, max_lit_types, 80);
         let lit_types = lit_kinds.iter().max().map_or(1, |&m| usize::from(m) + 1);
         let lit_modes = choose_literal_modes_fast(data, &lit_positions, &lit_kinds, lit_types);
         let max_lit_trees = (lit_positions.len() / 256).clamp(1, MAX_LIT_TREES);
@@ -3364,11 +3410,12 @@ impl<'a> Plan<'a> {
         }
 
         let payload_start_bits = bw.bytes.len() * 8 + bw.count as usize;
-        let est_bytes = self.range.len() * 2 + self.commands.len() * 8 + 256;
+        let est_bytes = (self.range.len() / 2).max(1024) + 256;
         let mut fw = bw.fast(est_bytes);
 
         let mut cmds_done = 0usize;
         let mut lits_done = 0usize;
+        let mut next_lit_check = 4096usize;
         let mut peak_free_work = 0u64;
         let mut check_peak = |fw: &FastBitWriter<'_>, cmds: usize, lits: usize| {
             let bits = fw.bit_len() - payload_start_bits;
@@ -3516,8 +3563,9 @@ impl<'a> Plan<'a> {
                 lit_at += step;
                 lit_rem -= step;
                 lits_done += step;
-                if lits_done & 4095 == 0 {
+                if lits_done >= next_lit_check {
                     check_peak(&fw, cmds_done, lits_done);
+                    next_lit_check = (lits_done + 4096) & !4095;
                 }
             }
             at = p_end + command.copy as usize;
@@ -4139,6 +4187,69 @@ mod tests {
         let many = (10_000..).find(|&n| falls(n)).unwrap();
         let (map, groups) = group(&[vec![many, 1], vec![1, 0]]);
         assert_eq!((map, groups), (vec![0, 0], vec![vec![many + 1, 1]]));
+    }
+
+    #[test]
+    fn peak_free_work_samples_long_single_symbol_runs() {
+        // Long constant run whose `step` jumps past 4096, followed by random
+        // bytes so end-of-block `bits` catches up before the final check.
+        let mut data = vec![0u8; 4_203];
+        data.extend(random(19, 256, 2_000));
+        let commands = [Command {
+            insert: data.len() as u32,
+            copy: 0,
+            distance: 0,
+        }];
+        let plan = Plan::new(&data, 0..data.len(), &commands, [4, 11, 15, 16], &[]);
+        let mut out = Vec::new();
+        let mut bw = BitWriter::new(&mut out);
+        bw.bits(0, 1); // 16-bit window
+        let work = plan.write(&mut bw);
+        bw.align();
+
+        let mut dec = vec![0u8; data.len()];
+        assert_eq!(from_brotli(&out, &mut dec, work), Ok(Some(data.len())));
+        assert_eq!(dec, data);
+
+        // Two literal blocks: 10.000 identical 0-bytes (0 bits/sym) then 4.000
+        // random bytes (8 bits/sym). At lits_done = 10.000, free peaks mid-run,
+        // whereas by end-of-block (bits >= 32.000), free drops back to 0.
+        let mut data2 = vec![0u8; 10_000];
+        data2.extend(random(23, 256, 4_000));
+        let commands2 = [Command {
+            insert: data2.len() as u32,
+            copy: 0,
+            distance: 0,
+        }];
+        let plan2 = Plan::new(&data2, 0..data2.len(), &commands2, [4, 11, 15, 16], &[]);
+        let mut out2 = Vec::new();
+        let mut bw2 = BitWriter::new(&mut out2);
+        bw2.bits(0, 1);
+        let work2 = plan2.write(&mut bw2);
+        bw2.align();
+        let mut dec2 = vec![0u8; data2.len()];
+        assert_eq!(from_brotli(&out2, &mut dec2, work2), Ok(Some(data2.len())));
+        assert_eq!(dec2, data2);
+        // If mid-run sampling skipped 4096 and 8192 (step = 10_000 >= 4096),
+        // peak_free_work would stay 0 and `from_brotli` would fail with Limit!
+        assert!(
+            work2 > CODE_WORK as u64 + 256,
+            "work2={work2} did not record mid-run peak_free_work"
+        );
+        // Also confirm alternating period-2 binary data compresses tightly via d=2.
+        let alt: Vec<u8> = [0x00u8, 0xffu8].into_iter().cycle().take(65_536).collect();
+        let alt_br = to_brotli(&alt);
+        assert!(
+            alt_br.len() < 256,
+            "alternating binary bloated to {}",
+            alt_br.len()
+        );
+        let mut alt_dec = vec![0u8; alt.len()];
+        assert_eq!(
+            from_brotli(&alt_br, &mut alt_dec, Limits::font(alt_br.len()).work),
+            Ok(Some(alt.len()))
+        );
+        assert_eq!(alt_dec, alt);
     }
 
     #[test]
