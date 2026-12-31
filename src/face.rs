@@ -1676,10 +1676,26 @@ impl FaceInstance {
     pub fn math(&self, size: f32) -> Option<MathTable<'_>> {
         let face = &self.0.face;
         let data = face.math()?;
-        let scalars = self.layout_scalars();
-        let store = match scalars {
-            [] => None,
-            _ => face.gdef_store(),
+        let (store, scalars) = match &self.0.varied {
+            None => (None, &[][..]),
+            Some(varied) => {
+                let mut store = None;
+                let scalars = varied
+                    .gdef
+                    .get_or_init(|| {
+                        store = face.gdef_store();
+                        store
+                            .as_ref()
+                            .map(|s| s.scalars(&varied.outlines.coords))
+                            .unwrap_or_default()
+                    })
+                    .as_slice();
+                let store = match scalars {
+                    [] => None,
+                    _ => store.or_else(|| face.gdef_store()),
+                };
+                (store, scalars)
+            }
         };
         Some(MathTable::new(
             data,
