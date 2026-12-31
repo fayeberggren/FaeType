@@ -633,7 +633,6 @@ impl Outlines {
             })
     }
 
-
     /// The CFF font index of `glyph`, restricted to `CFF ` (not `CFF2`) when
     /// `cff1` is set. O(log r) for r FDSelect ranges.
     pub(crate) fn font(&self, data: &[u8], glyph: u16, cff1: bool) -> Option<usize> {
