@@ -42,10 +42,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use color::ColorSpace;
-use entropy::{
-    Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, EMPTY, LOOKAHEAD_LARGE, LOOKAHEAD_SMALL, Table,
-    ZIGZAG,
-};
+use entropy::{Band, BitReader, Block, DEFAULT_AC, DEFAULT_DC, EMPTY, Table, ZIGZAG};
 use idct::{Grid, average_edges, idct};
 use upsample::{AFTER, Line, Plane, STEP};
 
@@ -406,11 +403,6 @@ fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
         jfif: false,
         adobe_transform: None,
     };
-    let lookahead = if data.len() >= 4096 {
-        LOOKAHEAD_LARGE
-    } else {
-        LOOKAHEAD_SMALL
-    };
     let mut frame: Option<Frame> = None;
     let mut scans: Vec<Scan> = Vec::new();
     let mut coded = 0;
@@ -428,7 +420,7 @@ fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
         let body = segment(data, at)?;
         let next = at + 2 + body.len();
         match marker {
-            0xc4 => define_huffman_tables(&mut tables, body, lookahead)?,
+            0xc4 => define_huffman_tables(&mut tables, body)?,
             0xdb => define_quantization_tables(&mut tables, body)?,
             0xdd => {
                 if body.len() != 2 {
@@ -458,7 +450,7 @@ fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
                     }
                 }
                 let coded_data = BitReader::new(data, next);
-                let scan = parse_scan(frame, &mut tables, body, coded_data, lookahead)?;
+                let scan = parse_scan(frame, &mut tables, body, coded_data)?;
                 coded += scan.blocks(frame);
                 scans.push(scan);
                 let most = frame.padded() * MAX_BLOCKS_PER_64_PIXELS;
@@ -485,11 +477,7 @@ fn read(data: &[u8]) -> Result<(Frame, ColorSpace, Vec<Scan<'_>>), Error> {
 }
 
 /// Reads a DHT segment's tables. O(segment).
-fn define_huffman_tables(
-    tables: &mut Tables,
-    mut body: &[u8],
-    lookahead: u32,
-) -> Result<(), Error> {
+fn define_huffman_tables(tables: &mut Tables, mut body: &[u8]) -> Result<(), Error> {
     while !body.is_empty() {
         if body.len() < 17 {
             return Err(Error::Corrupt("truncated DHT"));
@@ -503,7 +491,7 @@ fn define_huffman_tables(
         let symbols = body
             .get(17..17 + total)
             .ok_or(Error::Corrupt("truncated DHT"))?;
-        let table = Table::new(&counts, symbols, class == 0, lookahead)?;
+        let table = Table::new(&counts, symbols, class == 0)?;
         if class == 0 {
             tables.dc[slot] = Some(Rc::new(table));
         } else {
@@ -568,7 +556,6 @@ fn parse_scan<'a>(
     tables: &mut Tables,
     body: &[u8],
     reader: BitReader<'a>,
-    lookahead: u32,
 ) -> Result<Scan<'a>, Error> {
     let count = usize::from(
         *body
@@ -627,11 +614,11 @@ fn parse_scan<'a>(
         for slot in 0..2 {
             if tables.dc[slot].is_none() {
                 let (counts, symbols) = DEFAULT_DC[slot];
-                tables.dc[slot] = Some(Rc::new(Table::new(&counts, symbols, true, lookahead)?));
+                tables.dc[slot] = Some(Rc::new(Table::new(&counts, symbols, true)?));
             }
             if tables.ac[slot].is_none() {
                 let (counts, symbols) = DEFAULT_AC[slot];
-                tables.ac[slot] = Some(Rc::new(Table::new(&counts, symbols, false, lookahead)?));
+                tables.ac[slot] = Some(Rc::new(Table::new(&counts, symbols, false)?));
             }
         }
     }
@@ -697,7 +684,9 @@ impl Scan<'_> {
 
     /// Decodes what it codes of the frame's row `row` of MCUs, having decoded
     /// the rows above: into the components' samples, or their blocks when the
-    /// frame is progressive. `held` is [`EMPTY`] before and after.
+    /// frame is progressive. Expects `held` to have `coefficients[1..64]` zero
+    /// before and preserves that invariant via sparse zeroing afterwards (blocks
+    /// with `last() == 0` never wrote AC coefficients).
     /// O(blocks × band).
     fn decode_row(
         &mut self,
@@ -729,7 +718,19 @@ impl Scan<'_> {
         for (y, x) in (0..high).flat_map(|y| (0..wide).step_by(mcus).map(move |x| (y, x))) {
             let mcus = mcus.min(wide - x);
             let blocks = &mut held[..mcus * per_mcu];
-            self.read(blocks, per_mcu)?;
+            let mut dc_only = [false; 4];
+            for (i, member) in self.members.iter().enumerate() {
+                let [across, down] = member.blocks;
+                let component = &frame.components[member.index];
+                if component.size == [1, 1] {
+                    let from_x = x * across;
+                    let from_y = row * component.vertical + y * down;
+                    let w = component.extent[0].saturating_sub(8 * from_x);
+                    let h = component.extent[1].saturating_sub(8 * from_y);
+                    dc_only[i] = w >= 8 * mcus * across && h >= 8 * down;
+                }
+            }
+            self.read(blocks, per_mcu, &dc_only)?;
             let mut first = 0;
             for member in &self.members {
                 let [across, down] = member.blocks;
@@ -756,9 +757,15 @@ impl Scan<'_> {
     }
 
     /// Decodes whole MCUs of a sequential scan, each of `per_mcu` blocks, into
-    /// `blocks`, [`EMPTY`] before. O(blocks).
+    /// `blocks` whose `coefficients[1..64]` are zero before. Members with
+    /// `dc_only[i]` set decode DC only and discard AC symbols. O(blocks).
     #[inline(never)]
-    fn read(&mut self, mut blocks: &mut [Block], per_mcu: usize) -> Result<(), Error> {
+    fn read(
+        &mut self,
+        mut blocks: &mut [Block],
+        per_mcu: usize,
+        dc_only: &[bool; 4],
+    ) -> Result<(), Error> {
         while !blocks.is_empty() {
             let mcus = self.start(blocks.len() / per_mcu)?;
             let (now, rest) = blocks.split_at_mut(mcus * per_mcu);
@@ -766,12 +773,30 @@ impl Scan<'_> {
             let mut reader = self.reader;
             for blocks in now.chunks_exact_mut(per_mcu) {
                 let mut blocks = blocks.iter_mut();
-                for member in &mut self.members {
+                for (member, &skip_ac) in self.members.iter_mut().zip(dc_only) {
                     let (Some(dc), Some(ac)) = (&member.dc, &member.ac) else {
                         continue;
                     };
-                    for block in blocks.by_ref().take(member.blocks_per_mcu()) {
-                        entropy::decode_block(&mut reader, dc, ac, &mut member.prediction, block)?;
+                    if skip_ac {
+                        for block in blocks.by_ref().take(member.blocks_per_mcu()) {
+                            entropy::decode_block_dc_only(
+                                &mut reader,
+                                dc,
+                                ac,
+                                &mut member.prediction,
+                                block,
+                            )?;
+                        }
+                    } else {
+                        for block in blocks.by_ref().take(member.blocks_per_mcu()) {
+                            entropy::decode_block(
+                                &mut reader,
+                                dc,
+                                ac,
+                                &mut member.prediction,
+                                block,
+                            )?;
+                        }
                     }
                 }
             }

@@ -101,6 +101,22 @@ fn convert_420_row_avx2(
 ) {
     use std::arch::x86_64::*;
 
+    let px_count = pixels.len() / 4;
+    if px_count == 0 {
+        return;
+    }
+    let blocks32 = px_count.div_ceil(32);
+    let y_need = blocks32 * 32;
+    let c_need = blocks32 * 16 + 2;
+    assert!(
+        y_row.len() >= y_need
+            && cb_near.len() >= c_need
+            && cb_far.len() >= c_need
+            && cr_near.len() >= c_need
+            && cr_far.len() >= c_need,
+        "fused 4:2:0 row buffers too short for {px_count} px"
+    );
+
     let zero = _mm256_setzero_si256();
     let c_neg128 = _mm256_set1_epi16(-128);
     let c_add0 = _mm256_set1_epi16(add[0] as i16);
@@ -314,6 +330,12 @@ impl Convert<'_> {
     }
 }
 
+/// Bitwise complement of 32 packed bytes. O(1).
+#[inline(always)]
+fn not<W: Wide>(wide: W, samples: W) -> W {
+    wide.of([Lanes::of([!0; 4]); 2]).less_words(samples)
+}
+
 /// Converts 32 samples of `SPACE` to `[r, g, b]`. O(1).
 #[inline(always)]
 fn convert_32<W: Wide, const SPACE: u8>(
@@ -323,7 +345,6 @@ fn convert_32<W: Wide, const SPACE: u8>(
     s2: &[u8; 32],
     s3: &[u8; 32],
 ) -> [W; 3] {
-    let not = |samples: W| wide.of([Lanes::of([!0; 4]); 2]).less_words(samples);
     let c0 = wide.load_bytes(s0);
     match SPACE {
         SPACE_GRAY => [c0, c0, c0],
@@ -334,9 +355,9 @@ fn convert_32<W: Wide, const SPACE: u8>(
             let [r, g, b] = from_ycc(wide, c0, wide.load_bytes(s1), wide.load_bytes(s2));
             let k = wide.load_bytes(s3);
             [
-                scaled(wide, not(r), k),
-                scaled(wide, not(g), k),
-                scaled(wide, not(b), k),
+                scaled(wide, not(wide, r), k),
+                scaled(wide, not(wide, g), k),
+                scaled(wide, not(wide, b), k),
             ]
         }
         SPACE_CMYK_INVERTED => {
@@ -352,11 +373,11 @@ fn convert_32<W: Wide, const SPACE: u8>(
         _ => {
             let c1 = wide.load_bytes(s1);
             let c2 = wide.load_bytes(s2);
-            let nk = not(wide.load_bytes(s3));
+            let nk = not(wide, wide.load_bytes(s3));
             [
-                scaled(wide, not(c0), nk),
-                scaled(wide, not(c1), nk),
-                scaled(wide, not(c2), nk),
+                scaled(wide, not(wide, c0), nk),
+                scaled(wide, not(wide, c1), nk),
+                scaled(wide, not(wide, c2), nk),
             ]
         }
     }

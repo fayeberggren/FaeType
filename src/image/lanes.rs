@@ -615,8 +615,8 @@ macro_rules! wide {
             fn down<const BITS: i32>(self) -> Self;
             fn shr_halves<const BITS: i32>(self) -> Self;
             /// Runs a 2-block exact `djpeg -dct int` IDCT (`vpmaddwd`,
-            /// `COSINES`, `COLUMN_BITS = 11`, `ROW_BITS = 18`) when supported
-            /// (`quant` values `<= 32767`). Returns `false` if unavailable.
+            /// `COSINES`, `COLUMN_BITS = 11`, `ROW_BITS = 18`) when supported.
+            /// Returns `false` if unavailable.
             #[allow(clippy::too_many_arguments)]
             fn idct_2blk_djpeg(
                 self,
@@ -818,6 +818,7 @@ wide! {
 /// O(1).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn avx2_idct_2blk_djpeg(
     b0: &[i16; 64],
@@ -870,6 +871,9 @@ unsafe fn avx2_idct_2blk_djpeg(
             let p57_lo = _mm256_unpacklo_epi16($src[5], $src[7]);
             let p57_hi = _mm256_unpackhi_epi16($src[5], $src[7]);
 
+            // Compute each `d_k` pair right before packing `(out[k], out[7 - k])`
+            // and split even rows `(0, 3, 4, 7)` from `(1, 2, 5, 6)` so `s`/`o`/
+            // `e`/`d` die immediately and stay within 16 YMM registers.
             let s0_lo = _mm256_add_epi32(
                 _mm256_madd_epi16(p04_lo, pair_const!(C0[0], C4[0])),
                 rounding,
@@ -878,28 +882,12 @@ unsafe fn avx2_idct_2blk_djpeg(
                 _mm256_madd_epi16(p04_hi, pair_const!(C0[0], C4[0])),
                 rounding,
             );
-            let s1_lo = _mm256_add_epi32(
-                _mm256_madd_epi16(p04_lo, pair_const!(C0[1], C4[1])),
-                rounding,
-            );
-            let s1_hi = _mm256_add_epi32(
-                _mm256_madd_epi16(p04_hi, pair_const!(C0[1], C4[1])),
-                rounding,
-            );
-
             let o0_lo = _mm256_madd_epi16(p26_lo, pair_const!(C2[0], C6[0]));
             let o0_hi = _mm256_madd_epi16(p26_hi, pair_const!(C2[0], C6[0]));
-            let o1_lo = _mm256_madd_epi16(p26_lo, pair_const!(C2[1], C6[1]));
-            let o1_hi = _mm256_madd_epi16(p26_hi, pair_const!(C2[1], C6[1]));
-
             let e0_lo = _mm256_add_epi32(s0_lo, o0_lo);
             let e0_hi = _mm256_add_epi32(s0_hi, o0_hi);
             let e3_lo = _mm256_sub_epi32(s0_lo, o0_lo);
             let e3_hi = _mm256_sub_epi32(s0_hi, o0_hi);
-            let e1_lo = _mm256_add_epi32(s1_lo, o1_lo);
-            let e1_hi = _mm256_add_epi32(s1_hi, o1_hi);
-            let e2_lo = _mm256_sub_epi32(s1_lo, o1_lo);
-            let e2_hi = _mm256_sub_epi32(s1_hi, o1_hi);
 
             let d0_lo = _mm256_add_epi32(
                 _mm256_madd_epi16(p13_lo, pair_const!(C1[0], C3[0])),
@@ -909,22 +897,15 @@ unsafe fn avx2_idct_2blk_djpeg(
                 _mm256_madd_epi16(p13_hi, pair_const!(C1[0], C3[0])),
                 _mm256_madd_epi16(p57_hi, pair_const!(C5[0], C7[0])),
             );
-            let d1_lo = _mm256_add_epi32(
-                _mm256_madd_epi16(p13_lo, pair_const!(C1[1], C3[1])),
-                _mm256_madd_epi16(p57_lo, pair_const!(C5[1], C7[1])),
+            let out0 = _mm256_packs_epi32(
+                _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e0_lo, d0_lo)),
+                _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e0_hi, d0_hi)),
             );
-            let d1_hi = _mm256_add_epi32(
-                _mm256_madd_epi16(p13_hi, pair_const!(C1[1], C3[1])),
-                _mm256_madd_epi16(p57_hi, pair_const!(C5[1], C7[1])),
+            let out7 = _mm256_packs_epi32(
+                _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e0_lo, d0_lo)),
+                _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e0_hi, d0_hi)),
             );
-            let d2_lo = _mm256_add_epi32(
-                _mm256_madd_epi16(p13_lo, pair_const!(C1[2], C3[2])),
-                _mm256_madd_epi16(p57_lo, pair_const!(C5[2], C7[2])),
-            );
-            let d2_hi = _mm256_add_epi32(
-                _mm256_madd_epi16(p13_hi, pair_const!(C1[2], C3[2])),
-                _mm256_madd_epi16(p57_hi, pair_const!(C5[2], C7[2])),
-            );
+
             let d3_lo = _mm256_add_epi32(
                 _mm256_madd_epi16(p13_lo, pair_const!(C1[3], C3[3])),
                 _mm256_madd_epi16(p57_lo, pair_const!(C5[3], C7[3])),
@@ -933,41 +914,65 @@ unsafe fn avx2_idct_2blk_djpeg(
                 _mm256_madd_epi16(p13_hi, pair_const!(C1[3], C3[3])),
                 _mm256_madd_epi16(p57_hi, pair_const!(C5[3], C7[3])),
             );
+            let out3 = _mm256_packs_epi32(
+                _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e3_lo, d3_lo)),
+                _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e3_hi, d3_hi)),
+            );
+            let out4 = _mm256_packs_epi32(
+                _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e3_lo, d3_lo)),
+                _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e3_hi, d3_hi)),
+            );
 
-            [
-                _mm256_packs_epi32(
-                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e0_lo, d0_lo)),
-                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e0_hi, d0_hi)),
-                ),
-                _mm256_packs_epi32(
-                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e1_lo, d1_lo)),
-                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e1_hi, d1_hi)),
-                ),
-                _mm256_packs_epi32(
-                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e2_lo, d2_lo)),
-                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e2_hi, d2_hi)),
-                ),
-                _mm256_packs_epi32(
-                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e3_lo, d3_lo)),
-                    _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e3_hi, d3_hi)),
-                ),
-                _mm256_packs_epi32(
-                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e3_lo, d3_lo)),
-                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e3_hi, d3_hi)),
-                ),
-                _mm256_packs_epi32(
-                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e2_lo, d2_lo)),
-                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e2_hi, d2_hi)),
-                ),
-                _mm256_packs_epi32(
-                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e1_lo, d1_lo)),
-                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e1_hi, d1_hi)),
-                ),
-                _mm256_packs_epi32(
-                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e0_lo, d0_lo)),
-                    _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e0_hi, d0_hi)),
-                ),
-            ]
+            let s1_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p04_lo, pair_const!(C0[1], C4[1])),
+                rounding,
+            );
+            let s1_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p04_hi, pair_const!(C0[1], C4[1])),
+                rounding,
+            );
+            let o1_lo = _mm256_madd_epi16(p26_lo, pair_const!(C2[1], C6[1]));
+            let o1_hi = _mm256_madd_epi16(p26_hi, pair_const!(C2[1], C6[1]));
+            let e1_lo = _mm256_add_epi32(s1_lo, o1_lo);
+            let e1_hi = _mm256_add_epi32(s1_hi, o1_hi);
+            let e2_lo = _mm256_sub_epi32(s1_lo, o1_lo);
+            let e2_hi = _mm256_sub_epi32(s1_hi, o1_hi);
+
+            let d1_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_lo, pair_const!(C1[1], C3[1])),
+                _mm256_madd_epi16(p57_lo, pair_const!(C5[1], C7[1])),
+            );
+            let d1_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_hi, pair_const!(C1[1], C3[1])),
+                _mm256_madd_epi16(p57_hi, pair_const!(C5[1], C7[1])),
+            );
+            let out1 = _mm256_packs_epi32(
+                _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e1_lo, d1_lo)),
+                _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e1_hi, d1_hi)),
+            );
+            let out6 = _mm256_packs_epi32(
+                _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e1_lo, d1_lo)),
+                _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e1_hi, d1_hi)),
+            );
+
+            let d2_lo = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_lo, pair_const!(C1[2], C3[2])),
+                _mm256_madd_epi16(p57_lo, pair_const!(C5[2], C7[2])),
+            );
+            let d2_hi = _mm256_add_epi32(
+                _mm256_madd_epi16(p13_hi, pair_const!(C1[2], C3[2])),
+                _mm256_madd_epi16(p57_hi, pair_const!(C5[2], C7[2])),
+            );
+            let out2 = _mm256_packs_epi32(
+                _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e2_lo, d2_lo)),
+                _mm256_srai_epi32::<$bits>(_mm256_add_epi32(e2_hi, d2_hi)),
+            );
+            let out5 = _mm256_packs_epi32(
+                _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e2_lo, d2_lo)),
+                _mm256_srai_epi32::<$bits>(_mm256_sub_epi32(e2_hi, d2_hi)),
+            );
+
+            [out0, out1, out2, out3, out4, out5, out6, out7]
         }};
     }
 

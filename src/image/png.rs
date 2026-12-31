@@ -364,8 +364,17 @@ pub(crate) fn decode_for_scale(
         return Err(Error::LimitExceeded);
     }
     if dst_w == header.width && dst_h == header.height {
+        let (metadata, data_chunks) = parse_metadata(data, &header)?;
         let mut out = vec![0; size.bytes()];
-        decode(data, &Part::whole(size), Form::Texture, work, &mut out)?;
+        decode_parsed(
+            &header,
+            &metadata,
+            data_chunks,
+            &Part::whole(size),
+            Form::Texture,
+            work,
+            &mut out,
+        )?;
         return Ok((
             dst_w as u32,
             dst_h as u32,
@@ -373,15 +382,13 @@ pub(crate) fn decode_for_scale(
         ));
     }
 
-    let (metadata, data_chunks) = parse_metadata(data, &header)?;
     let row_bytes = 1 + header.width;
     let bytes = header.height * row_bytes;
-    let can_fuse = !header.interlaced
+    let fuse_dims = if !header.interlaced
         && header.color_type == 3
         && header.depth == 8
-        && metadata.palette.is_some()
-        && bytes <= MAX_FUSED_PALETTE_BYTES;
-    if can_fuse {
+        && bytes <= MAX_FUSED_PALETTE_BYTES
+    {
         let mut kx = 0usize;
         let mut w = header.width;
         while w >= 2 * dst_w {
@@ -398,41 +405,57 @@ pub(crate) fn decode_for_scale(
         let by = 1usize << ky;
         // Exact power-of-two halving requires divisible axes; odd axes fall
         // through to `ForScale::Straight` so `scale` handles 3-wide tail spans.
-        if header.width % bx == 0 && header.height % by == 0 {
-            let pixels = header.width * header.height;
-            work.charge(FILTERED_WORK * bytes as u64 + PIXEL_WORK * pixels as u64)?;
-            let colors = Colors::new(&header, &metadata, Form::Straight, false, work)?;
-            let mut inflate = Inflate::zlib(&[], 0).in_pieces(data_chunks, image_data);
-            let mut raw = vec![0u8; bytes + SPARE + PAST];
-            inflate.allow_work(work.left());
-            let room = bytes + SPARE;
-            let end = inflate.decompress(&mut raw[..room], 0);
-            work.charge(work.left() - inflate.work_left())?;
-            let end = end.map_err(|error| match error {
-                compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
-                compress::Error::LimitExceeded => Error::LimitExceeded,
-            })?;
-            if end < bytes {
-                return Err(Error::Corrupt("image data ends early"));
-            }
-            unfilter_palette_in_place(&mut raw[..bytes], header.width, header.height)?;
-            let (pal, trans_idx) = build_linear_palette(&colors.table);
-            let texels =
-                palette_downsample(&raw[..bytes], row_bytes, w, h, kx, ky, &pal, trans_idx);
-            return Ok((
-                dst_w as u32,
-                dst_h as u32,
-                ForScale::Linear {
-                    width: w,
-                    height: h,
-                    texels,
-                },
-            ));
+        if header.width.is_multiple_of(bx) && header.height.is_multiple_of(by) {
+            Some((kx, ky, w, h))
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    let (metadata, data_chunks) = parse_metadata(data, &header)?;
+    if let Some((kx, ky, w, h)) = fuse_dims {
+        let pixels = header.width * header.height;
+        work.charge(FILTERED_WORK * bytes as u64 + PIXEL_WORK * pixels as u64)?;
+        let colors = Colors::new(&header, &metadata, Form::Straight, false, work)?;
+        let mut inflate = Inflate::zlib(&[], 0).in_pieces(data_chunks, image_data);
+        let mut raw = vec![0u8; bytes + SPARE + PAST];
+        inflate.allow_work(work.left());
+        let room = bytes + SPARE;
+        let end = inflate.decompress(&mut raw[..room], 0);
+        work.charge(work.left() - inflate.work_left())?;
+        let end = end.map_err(|error| match error {
+            compress::Error::Corrupt(_) => Error::Corrupt("corrupt image data"),
+            compress::Error::LimitExceeded => Error::LimitExceeded,
+        })?;
+        if end < bytes {
+            return Err(Error::Corrupt("image data ends early"));
+        }
+        unfilter_palette_in_place(&mut raw[..bytes], header.width, header.height)?;
+        let (pal, trans_idx) = build_linear_palette(&colors.table);
+        let texels = palette_downsample(&raw[..bytes], row_bytes, w, h, kx, ky, &pal, trans_idx);
+        return Ok((
+            dst_w as u32,
+            dst_h as u32,
+            ForScale::Linear {
+                width: w,
+                height: h,
+                texels,
+            },
+        ));
     }
 
     let mut out = vec![0; size.bytes()];
-    decode(data, &Part::whole(size), Form::Straight, work, &mut out)?;
+    decode_parsed(
+        &header,
+        &metadata,
+        data_chunks,
+        &Part::whole(size),
+        Form::Straight,
+        work,
+        &mut out,
+    )?;
     Ok((
         dst_w as u32,
         dst_h as u32,
@@ -807,12 +830,26 @@ pub fn decode(
     output: &mut [u8],
 ) -> Result<Size, Error> {
     let header = header(data)?;
+    let (metadata, data_chunks) = parse_metadata(data, &header)?;
+    decode_parsed(&header, &metadata, data_chunks, part, form, work, output)
+}
+
+/// Decodes `part` of an already-parsed PNG (`header`, `metadata`, `data_chunks`)
+/// into `output` without re-scanning chunks or repeating IDAT CRC32 checks.
+/// O(compressed bytes + pixels).
+fn decode_parsed(
+    header: &Header,
+    metadata: &Metadata<'_>,
+    data_chunks: &[u8],
+    part: &Part,
+    form: Form,
+    work: &mut Work,
+    output: &mut [u8],
+) -> Result<Size, Error> {
     let size = Size {
         width: header.width as u32,
         height: header.height as u32,
     };
-
-    let (metadata, data_chunks) = parse_metadata(data, &header)?;
 
     let passes = header.passes();
     let filtered = |pass: &Pass| pass.height * header.layout(pass.width).row;
@@ -824,14 +861,14 @@ pub fn decode(
     let again: usize = passes[..twice].iter().map(filtered).sum();
     let pixels = header.width * header.height;
     work.charge(FILTERED_WORK * (bytes + again) as u64 + PIXEL_WORK * pixels as u64)?;
-    let colors = Colors::new(&header, &metadata, form, reduced, work)?;
+    let colors = Colors::new(header, metadata, form, reduced, work)?;
     let mut stream = Stream::new(data_chunks, bytes, header.layout(header.width));
     let output = output[..part.size.bytes()].as_chunks_mut::<4>().0;
     if !reduced {
         let [left, top] = part.from.map(|from| from as usize);
         let whole = *part == Part::whole(size);
         for pass in &passes {
-            let mut rows = PassRows::new(&header, pass, &mut stream);
+            let mut rows = PassRows::new(header, pass, &mut stream);
             if whole && pass.step[0] == 1 {
                 let stride = pass.step[1] * header.width;
                 rows.write(&colors, output, pass.from[1] * header.width, stride, work)?;
@@ -857,7 +894,7 @@ pub fn decode(
         }
         let readers = passes.iter().zip(&mut streams);
         let mut readers: Vec<PassRows> = readers
-            .map(|(pass, stream)| PassRows::new(&header, pass, stream))
+            .map(|(pass, stream)| PassRows::new(header, pass, stream))
             .collect();
         let mut rows = Rows::new(*part, size, output.as_flattened_mut());
         let mut line = vec![[0; 4]; header.width];

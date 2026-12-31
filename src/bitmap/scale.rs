@@ -103,9 +103,13 @@ fn to_linear_downsampled<const PREMUL: bool>(
     let (kx, ky, w, h) = halving(src_w, src_h, dst_w, dst_h);
     let bx = 1usize << kx;
     let by = 1usize << ky;
-    // Odd axes that do not divide evenly by `2^k` use recursive halving so
-    // trailing 3-wide spans match the exact reference weight.
-    if (kx > 0 && !src_w.is_multiple_of(bx)) || (ky > 0 && !src_h.is_multiple_of(by)) {
+    // Route `kx + ky > 16` (which would overflow `u32` accumulators on solid
+    // blocks, e.g. `512×512 → 1×1`) and odd axes that do not divide evenly by
+    // `2^k` to recursive halving so trailing 3-wide spans match the reference.
+    if kx + ky > 16
+        || (kx > 0 && !src_w.is_multiple_of(bx))
+        || (ky > 0 && !src_h.is_multiple_of(by))
+    {
         return to_linear_odd::<PREMUL>(pixels, src_w, src_h, dst_w, dst_h);
     }
     #[cfg(target_arch = "x86_64")]
@@ -368,14 +372,18 @@ fn to_linear_pow2_avx2<const PREMUL: bool>(
 }
 
 /// Bilinear placement for output coordinate `i` mapping `target` to `source`.
-/// Returns `(low, high, frac_q15)` where `frac_q15` is in `0..=32768`. O(1).
+/// Returns `(low, high, frac_q15)` where `frac_q15` is in `0..32768`. O(1).
 #[inline(always)]
 fn place(i: usize, target: usize, source: usize) -> (usize, usize, u16) {
     let at =
         ((i as f32 + 0.5) * source as f32 / target as f32 - 0.5).clamp(0.0, (source - 1) as f32);
     let low = at.floor() as usize;
     let frac = ((at - low as f32) * 32768.0 + 0.5) as u16;
-    (low, (low + 1).min(source - 1), frac)
+    let high = (low + 1).min(source - 1);
+    if frac == 32768 {
+        return (high, high, 0);
+    }
+    (low, high, frac)
 }
 
 /// Horizontally resamples `srow` into SoA planes `[r, g, b, a]` of length `pad_w`.
@@ -468,7 +476,6 @@ fn sample_linear_scalar(
         let w1 = u32::from(fy);
         let w0 = 32768 - w1;
         let fy_zero = fy == 0;
-        let fy_full = fy == 32768;
         let (r0, rest0) = n0.split_at(dst_w);
         let (g0, rest0) = rest0.split_at(dst_w);
         let (b0, a0) = rest0.split_at(dst_w);
@@ -485,8 +492,6 @@ fn sample_linear_scalar(
             }
             let ch = if fy_zero {
                 [r0[x], g0[x], b0[x], ta]
-            } else if fy_full {
-                [r1[x], g1[x], b1[x], ba]
             } else {
                 [
                     ((u32::from(r0[x]) * w0 + u32::from(r1[x]) * w1 + 16384) >> 15) as u16,
@@ -506,6 +511,50 @@ fn sample_linear_scalar(
         }
     }
     out
+}
+
+/// Horizontally resamples `srow` into SoA planes of length `pad_w` using
+/// 64-bit SSE2 lerp (4 channels at once). O(dst_w).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn fill_horiz_avx2(srow: &[[u16; 4]], cols: &[(usize, usize, u16)], dst: &mut [u16], pad_w: usize) {
+    use std::arch::x86_64::*;
+
+    let (dr, rest) = dst.split_at_mut(pad_w);
+    let (dg, rest) = rest.split_at_mut(pad_w);
+    let (db, da) = rest.split_at_mut(pad_w);
+    for (x, &(x0, x1, fx)) in cols.iter().enumerate() {
+        let a = srow[x0];
+        let b = srow[x1];
+        if fx == 0 || a == b {
+            dr[x] = a[0];
+            dg[x] = a[1];
+            db[x] = a[2];
+            da[x] = a[3];
+        } else {
+            let w1 = (fx << 1) as i16;
+            let w0 = ((65536u32 - (u32::from(fx) << 1)) & 0xffff) as i16;
+            // SAFETY: `a` and `b` are 8 readable bytes (`[u16; 4]`).
+            let (av, bv) = unsafe {
+                (
+                    _mm_loadl_epi64(a.as_ptr().cast()),
+                    _mm_loadl_epi64(b.as_ptr().cast()),
+                )
+            };
+            let lo = _mm_adds_epu16(
+                _mm_add_epi16(
+                    _mm_mulhi_epu16(av, _mm_set1_epi16(w0)),
+                    _mm_mulhi_epu16(bv, _mm_set1_epi16(w1)),
+                ),
+                _mm_set1_epi16(1),
+            );
+            dr[x] = _mm_extract_epi16::<0>(lo) as u16;
+            dg[x] = _mm_extract_epi16::<1>(lo) as u16;
+            db[x] = _mm_extract_epi16::<2>(lo) as u16;
+            da[x] = _mm_extract_epi16::<3>(lo) as u16;
+        }
+    }
 }
 
 /// Combined winning AVX2 SoA bilinear sampler: single dispatch, single SoA
@@ -542,8 +591,7 @@ fn sample_linear_avx2(
     let c_lin = _mm256_set1_ps(12.92);
     let c_thresh = _mm256_set1_ps(0.003_130_8);
     let c_255 = _mm256_set1_ps(255.0);
-    let c_u16_255 = _mm_set1_epi16(255);
-    let c_u16_128 = _mm_set1_epi16(128);
+    let c_32768 = _mm256_set1_epi32(32768);
     let c_u16_1_256 = _mm256_set1_epi16(1);
     let c_neg1_256 = _mm256_set1_epi16(-1);
 
@@ -568,51 +616,19 @@ fn sample_linear_avx2(
             let ri = enc_8f!(_mm_min_epu16($r, $a));
             let gi = enc_8f!(_mm_min_epu16($g, $a));
             let bi = enc_8f!(_mm_min_epu16($b, $a));
-            let a_u8_16 = _mm_mulhi_epu16(_mm_adds_epu16($a, c_u16_128), c_u16_255);
-            let ai = _mm256_cvtepu16_epi32(a_u8_16);
+            // Exact `((a * 255 + 32768) >> 16)` in 32-bit lanes (bit-exact with
+            // `encode_px` for all 65.536 `u16` values, avoiding `u16` saturation
+            // that truncated 255 → 254).
+            let a32 = _mm256_cvtepu16_epi32($a);
+            let ai = _mm256_srli_epi32::<16>(_mm256_add_epi32(
+                _mm256_sub_epi32(_mm256_slli_epi32::<8>(a32), a32),
+                c_32768,
+            ));
             let rg = _mm256_or_si256(ri, _mm256_slli_epi32::<8>(gi));
             let ba_p = _mm256_or_si256(_mm256_slli_epi32::<16>(bi), _mm256_slli_epi32::<24>(ai));
             _mm256_or_si256(rg, ba_p)
         }};
     }
-
-    // Horizontal resample directly in SoA using 64-bit SSE2 lerp (4 channels at once).
-    let fill_horiz = |srow: &[[u16; 4]], dst: &mut [u16]| {
-        let (dr, rest) = dst.split_at_mut(pad_w);
-        let (dg, rest) = rest.split_at_mut(pad_w);
-        let (db, da) = rest.split_at_mut(pad_w);
-        for (x, &(x0, x1, fx)) in cols.iter().enumerate() {
-            let a = srow[x0];
-            let b = srow[x1];
-            if fx == 0 || a == b {
-                dr[x] = a[0];
-                dg[x] = a[1];
-                db[x] = a[2];
-                da[x] = a[3];
-            } else {
-                let w1 = (fx << 1) as i16;
-                let w0 = ((65536u32 - (u32::from(fx) << 1)) & 0xffff) as i16;
-                // SAFETY: `a` and `b` are 8 readable bytes (`[u16; 4]`).
-                let (av, bv) = unsafe {
-                    (
-                        _mm_loadl_epi64(a.as_ptr().cast()),
-                        _mm_loadl_epi64(b.as_ptr().cast()),
-                    )
-                };
-                let lo = _mm_adds_epu16(
-                    _mm_add_epi16(
-                        _mm_mulhi_epu16(av, _mm_set1_epi16(w0)),
-                        _mm_mulhi_epu16(bv, _mm_set1_epi16(w1)),
-                    ),
-                    _mm_set1_epi16(1),
-                );
-                dr[x] = _mm_extract_epi16::<0>(lo) as u16;
-                dg[x] = _mm_extract_epi16::<1>(lo) as u16;
-                db[x] = _mm_extract_epi16::<2>(lo) as u16;
-                da[x] = _mm_extract_epi16::<3>(lo) as u16;
-            }
-        }
-    };
 
     for (y, out_row) in out.chunks_exact_mut(4 * dst_w).enumerate() {
         let (y0, y1, fy) = place(y, dst_h, src_h);
@@ -622,21 +638,20 @@ fn sample_linear_avx2(
         }
         if held0 != y0 {
             held0 = y0;
-            fill_horiz(&src[y0 * src_w..(y0 + 1) * src_w], n0);
+            fill_horiz_avx2(&src[y0 * src_w..(y0 + 1) * src_w], &cols, n0, pad_w);
         }
         if held1 != y1 {
             held1 = y1;
             if y1 == y0 {
                 n1.copy_from_slice(n0);
             } else {
-                fill_horiz(&src[y1 * src_w..(y1 + 1) * src_w], n1);
+                fill_horiz_avx2(&src[y1 * src_w..(y1 + 1) * src_w], &cols, n1, pad_w);
             }
         }
 
         let w1_v = _mm256_set1_epi16((fy << 1) as i16);
         let w0_v = _mm256_set1_epi16(((65536u32 - (u32::from(fy) << 1)) & 0xffff) as i16);
         let fy_zero = fy == 0;
-        let fy_full = fy == 32768;
 
         let mut prev_tr = c_neg1_256;
         let mut prev_tg = c_neg1_256;
@@ -715,8 +730,6 @@ fn sample_linear_avx2(
 
             let (r, g, b, a) = if fy_zero {
                 (tr, tg, tb, ta)
-            } else if fy_full {
-                (br, bg, bb, ba)
             } else {
                 (
                     _mm256_adds_epu16(
@@ -750,26 +763,27 @@ fn sample_linear_avx2(
                 )
             };
 
-            let lo_a = _mm256_castsi256_si128(a);
-            let out0 = if _mm_testz_si128(lo_a, lo_a) != 0 {
+            // Check pre-`+1` alpha (`any_a`) so transparent halves actually skip.
+            let lo_any_a = _mm256_castsi256_si128(any_a);
+            let out0 = if _mm_testz_si128(lo_any_a, lo_any_a) != 0 {
                 _mm256_setzero_si256()
             } else {
                 encode_half!(
                     _mm256_castsi256_si128(r),
                     _mm256_castsi256_si128(g),
                     _mm256_castsi256_si128(b),
-                    lo_a
+                    _mm256_castsi256_si128(a)
                 )
             };
-            let hi_a = _mm256_extracti128_si256::<1>(a);
-            let out1 = if _mm_testz_si128(hi_a, hi_a) != 0 {
+            let hi_any_a = _mm256_extracti128_si256::<1>(any_a);
+            let out1 = if _mm_testz_si128(hi_any_a, hi_any_a) != 0 {
                 _mm256_setzero_si256()
             } else {
                 encode_half!(
                     _mm256_extracti128_si256::<1>(r),
                     _mm256_extracti128_si256::<1>(g),
                     _mm256_extracti128_si256::<1>(b),
-                    hi_a
+                    _mm256_extracti128_si256::<1>(a)
                 )
             };
             prev_out0 = out0;
@@ -794,8 +808,6 @@ fn sample_linear_avx2(
             }
             let ch = if fy_zero {
                 [r0[x], g0[x], b0[x], ta]
-            } else if fy_full {
-                [r1[x], g1[x], b1[x], ba]
             } else {
                 [
                     ((u32::from(r0[x]) * w0 + u32::from(r1[x]) * w1 + 16384) >> 15) as u16,
@@ -1012,6 +1024,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn preserves_opaque_alpha_and_downscales_512_to_1() {
+        for (src, dst) in [(24, 20), (40, 32)] {
+            let pixels = [120u8, 180, 240, 255].repeat(src * src);
+            let out = resize(&pixels, src, src, dst, dst);
+            assert!(
+                out.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+                "expected opaque alpha 255 for {src}×{src} → {dst}×{dst}"
+            );
+        }
+        // Exhaustive check of AVX2 alpha rounding formula vs `encode_px`.
+        for a in 0..=u16::MAX {
+            let a32 = u32::from(a);
+            let got = (((a32 << 8) - a32 + 32768) >> 16) as u8;
+            let want = if a == 0 {
+                0
+            } else {
+                encode_px([0, 0, 0, a])[3]
+            };
+            assert_eq!(got, want, "alpha mismatch for {a}");
+        }
+        // `kx + ky == 18 > 16`: must not overflow or panic.
+        let white = [255u8, 255, 255, 255].repeat(512 * 512);
+        let one = resize(&white, 512, 512, 1, 1);
+        assert_eq!(one, [255, 255, 255, 255]);
     }
 
     #[test]

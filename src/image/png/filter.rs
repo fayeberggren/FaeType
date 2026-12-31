@@ -258,6 +258,15 @@ fn together_8_avx2(
         width,
         stride,
     } = layout;
+    assert!(width > 0);
+    assert!(
+        filtered.len() >= 7 * row + first + (width - 1) * step + 4,
+        "filtered buffer too short for 8-row AVX2 wavefront"
+    );
+    assert!(
+        out.len() >= 7 * stride + width,
+        "output buffer too short for 8-row AVX2 wavefront"
+    );
     let mut filters = [0u8; 8];
     let mut all_paeth = true;
     for (i, filter) in filters.iter_mut().enumerate() {
@@ -268,20 +277,24 @@ fn together_8_avx2(
         all_paeth &= *filter == PAETH;
     }
 
-    let mask_of = |a: u8, b: u8| -> __m256i {
-        let mut m = [0u32; 8];
-        for i in 0..8 {
-            if filters[i] == a || filters[i] == b {
-                m[i] = !0;
+    macro_rules! mask_of {
+        ($a:expr, $b:expr) => {{
+            let mut m = [0u32; 8];
+            let mut i = 0;
+            while i < 8 {
+                if filters[i] == $a || filters[i] == $b {
+                    m[i] = !0;
+                }
+                i += 1;
             }
-        }
-        // SAFETY: `m` is 32 readable bytes.
-        unsafe { _mm256_loadu_si256(m.as_ptr().cast()) }
-    };
-    let lefts = mask_of(1, PAETH);
-    let aboves = mask_of(2, PAETH);
-    let corners = mask_of(PAETH, PAETH);
-    let means = mask_of(AVERAGE, AVERAGE);
+            // SAFETY: `m` is 32 readable bytes.
+            unsafe { _mm256_loadu_si256(m.as_ptr().cast()) }
+        }};
+    }
+    let lefts = mask_of!(1, PAETH);
+    let aboves = mask_of!(2, PAETH);
+    let corners = mask_of!(PAETH, PAETH);
+    let means = mask_of!(AVERAGE, AVERAGE);
     let ones = _mm256_set1_epi8(1);
 
     macro_rules! push_word {
@@ -353,15 +366,35 @@ fn together_8_avx2(
     // Steady-state interior turns 7..width where all 8 rows are active.
     if width >= 8 {
         let len = width - 7;
-        // SAFETY: `filtered` has `PAST` bytes past the last row and each row
-        // has `width` pixels at `first + x * step`.
-        let fptrs: [*const u8; 8] = std::array::from_fn(|i| unsafe {
-            filtered.as_ptr().add(i * row + first + (7 - i) * step)
-        });
-        // SAFETY: `out` has room for 8 rows separated by `stride` pixels.
-        let optrs: [*mut u8; 8] = std::array::from_fn(|i| unsafe {
-            out.as_mut_ptr().add(i * stride + (7 - i)).cast::<u8>()
-        });
+        // SAFETY: `filtered` bounds were asserted above and each row has
+        // `width` pixels at `first + x * step`.
+        let fptrs: [*const u8; 8] = unsafe {
+            let base = filtered.as_ptr().add(first);
+            [
+                base.add(7 * step),
+                base.add(row + 6 * step),
+                base.add(2 * row + 5 * step),
+                base.add(3 * row + 4 * step),
+                base.add(4 * row + 3 * step),
+                base.add(5 * row + 2 * step),
+                base.add(6 * row + step),
+                base.add(7 * row),
+            ]
+        };
+        // SAFETY: `out` bounds were asserted above; 8 rows separated by `stride`.
+        let optrs: [*mut u8; 8] = unsafe {
+            let base = out.as_mut_ptr();
+            [
+                base.add(7).cast::<u8>(),
+                base.add(stride + 6).cast::<u8>(),
+                base.add(2 * stride + 5).cast::<u8>(),
+                base.add(3 * stride + 4).cast::<u8>(),
+                base.add(4 * stride + 3).cast::<u8>(),
+                base.add(5 * stride + 2).cast::<u8>(),
+                base.add(6 * stride + 1).cast::<u8>(),
+                base.add(7 * stride).cast::<u8>(),
+            ]
+        };
         for x in 0..len {
             let foff = x * step;
             let ooff = x * 4;

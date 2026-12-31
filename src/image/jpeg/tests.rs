@@ -135,7 +135,7 @@ fn builds_and_decodes_huffman_codes() {
     counts[1] = 2;
     counts[2] = 1;
     counts[11] = 1;
-    let table = Table::new(&counts, &[0x50, 0x62, 0x78, 0x81], false, LOOKAHEAD_SMALL).unwrap();
+    let table = Table::new(&counts, &[0x50, 0x62, 0x78, 0x81], false).unwrap();
     // 00, 01 10, 100 10000001, 101000000000 0, then 1s.
     let data = [
         0b0001_1010,
@@ -153,14 +153,14 @@ fn builds_and_decodes_huffman_codes() {
     // symbols past 15, are rejected.
     let mut overfull = [0u8; 16];
     overfull[0] = 3;
-    assert!(Table::new(&overfull, &[1, 2, 3], false, LOOKAHEAD_SMALL).is_err());
+    assert!(Table::new(&overfull, &[1, 2, 3], false).is_err());
     let mut all_ones = [0u8; 16];
     all_ones[0] = 2;
-    assert!(Table::new(&all_ones, &[1, 2], false, LOOKAHEAD_SMALL).is_err());
+    assert!(Table::new(&all_ones, &[1, 2], false).is_err());
     let mut one = [0u8; 16];
     one[0] = 1;
-    assert!(Table::new(&one, &[16], true, LOOKAHEAD_SMALL).is_err());
-    assert!(Table::new(&one, &[16], false, LOOKAHEAD_SMALL).is_ok());
+    assert!(Table::new(&one, &[16], true).is_err());
+    assert!(Table::new(&one, &[16], false).is_ok());
 }
 
 #[test]
@@ -192,10 +192,10 @@ fn decodes_a_sequential_block() {
     // DC: size 2 as code 0; AC: (0, 1) as 00, end of block as 01.
     let mut dc_counts = [0u8; 16];
     dc_counts[0] = 1;
-    let dc = Table::new(&dc_counts, &[2], true, LOOKAHEAD_SMALL).unwrap();
+    let dc = Table::new(&dc_counts, &[2], true).unwrap();
     let mut ac_counts = [0u8; 16];
     ac_counts[1] = 2;
-    let ac = Table::new(&ac_counts, &[0x01, 0x00], false, LOOKAHEAD_SMALL).unwrap();
+    let ac = Table::new(&ac_counts, &[0x01, 0x00], false).unwrap();
     // DC 0 then bits 10 (2), AC 00 then bit 0 (−1), EOB 01.
     let data = [0b0100_0001, 0b0000_0000, 0xff, 0xd9];
     let mut reader = BitReader::new(&data, 0);
@@ -427,7 +427,7 @@ fn decodes_a_large_progressive_image_in_the_memory_of_its_rows() {
 fn refines_malformed_bands_as_djpeg() {
     let mut counts = [0u8; 16];
     counts[0] = 1;
-    let ac = Table::new(&counts, &[0x51], false, LOOKAHEAD_SMALL).unwrap();
+    let ac = Table::new(&counts, &[0x51], false).unwrap();
     let band = Band {
         start: 1,
         end: 5,
