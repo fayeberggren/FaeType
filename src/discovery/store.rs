@@ -38,7 +38,7 @@ pub(super) const HEADER: usize = 4 + 4 + 8 + 8;
 const MAX_SIZE: u64 = 256 << 20;
 
 /// Linux's `PATH_MAX`, with its NUL.
-const MAX_PATH: usize = 4096;
+pub(super) const MAX_PATH: usize = 4096;
 
 /// How the name of every file starts, those being written included.
 const NAME: &str = "faetype-";
@@ -310,11 +310,16 @@ pub(super) fn open(path: &Path) -> io::Result<(File, Metadata)> {
     open_regular(path)
 }
 
-/// [`open`] for FæType's own cache files: skips the pre-`open` `stat` and
-/// relies on `O_NONBLOCK` + `fstat` so pipes and directories are still rejected
-/// without blocking, saving one syscall per cache read.
+/// [`open`] for FæType's own cache files: skips the pre-`open` `stat` when
+/// `O_NONBLOCK` is available and relies on `O_NONBLOCK` + `fstat` so pipes and
+/// directories are still rejected without blocking, saving one syscall per
+/// cache read. Falls back to [`open`] where `O_NONBLOCK` is unavailable.
 fn open_cache(path: &Path) -> io::Result<(File, Metadata)> {
-    open_regular(path)
+    if watch::O_NONBLOCK.is_some() {
+        open_regular(path)
+    } else {
+        open(path)
+    }
 }
 
 /// [`open`] for a path where a stat just told of a regular file. What was opened
@@ -392,6 +397,7 @@ impl Default for Hasher {
 
 impl Hasher {
     /// Feeds `bytes` into the hash state. O(bytes.len()).
+    #[inline]
     pub fn update(&mut self, mut bytes: &[u8]) {
         if self.tail_len > 0 {
             let need = 8 - self.tail_len;
@@ -423,6 +429,7 @@ impl Hasher {
     }
 
     /// Finalises and returns the checksum. O(1).
+    #[inline]
     pub fn finish(self) -> u64 {
         if self.tail_len == 0 {
             return self.state;
@@ -465,7 +472,7 @@ impl StreamWriter {
             .payload_len
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| io::Error::from(ErrorKind::FileTooLarge))?;
-        if total + HEADER as u64 > MAX_SIZE {
+        if total > MAX_SIZE - HEADER as u64 {
             return Err(io::Error::from(ErrorKind::FileTooLarge));
         }
         self.payload_len = total;

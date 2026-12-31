@@ -384,7 +384,6 @@ mod linux_io {
     const SYS_GETDENTS64: c_long = 61;
 
     pub(super) const ENOENT: i32 = 2;
-    pub(super) const EACCES: i32 = 13;
     pub(super) const ELOOP: i32 = 40;
     const EINTR: i32 = 4;
 
@@ -522,17 +521,26 @@ mod linux_io {
         }
     }
 
-    /// Invokes `f` with a NUL-terminated path pointer using a 512 B stack
-    /// buffer to avoid per-entry heap allocations. Rejects embedded NULs.
+    /// Invokes `f` with a NUL-terminated path pointer using an uninitialised
+    /// 256 B stack buffer (writing only `bytes` and its NUL) to avoid per-entry
+    /// heap allocations and stack zeroing. Rejects embedded NULs. O(bytes.len()).
     #[inline]
     fn with_cstr<T>(bytes: &[u8], f: impl FnOnce(*const c_char) -> io::Result<T>) -> io::Result<T> {
         if bytes.contains(&0) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        if bytes.len() < 512 {
-            let mut stack = [0u8; 512];
-            stack[..bytes.len()].copy_from_slice(bytes);
-            stack[bytes.len()] = 0;
+        if bytes.len() < 256 {
+            let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+            // SAFETY: `bytes.len() < 256`, `bytes` does not overlap `stack`,
+            // and we write the trailing NUL before reading as a C string.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    stack.as_mut_ptr().cast::<u8>(),
+                    bytes.len(),
+                );
+                stack[bytes.len()].write(0);
+            }
             f(stack.as_ptr().cast::<c_char>())
         } else {
             let cstr =
@@ -549,13 +557,17 @@ mod linux_io {
         pub fn open_at(parent: Option<&DirFd>, name: &OsStr) -> io::Result<DirFd> {
             let dfd = parent.map_or(AT_FDCWD, |p| p.0.as_raw_fd());
             let fd = with_cstr(name.as_bytes(), |ptr| {
-                // SAFETY: `dfd` is `AT_FDCWD` or an open dirfd; `ptr` is valid,
-                // NUL-terminated for the call; `openat` returns a new fd or -1.
-                let fd = unsafe { openat(dfd, ptr, O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
-                if fd < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(fd)
+                loop {
+                    // SAFETY: `dfd` is `AT_FDCWD` or an open dirfd; `ptr` is valid,
+                    // NUL-terminated for the call; `openat` returns a new fd or -1.
+                    let fd = unsafe { openat(dfd, ptr, O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+                    if fd >= 0 {
+                        return Ok(fd);
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(EINTR) {
+                        return Err(err);
+                    }
                 }
             })?;
             // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
@@ -567,21 +579,26 @@ mod linux_io {
             // SAFETY: `Statx` is a plain-old-data C struct valid when zeroed.
             let mut sx: Statx = unsafe { std::mem::zeroed() };
             let empty = b"\0";
-            // SAFETY: `self.0` is open; `empty` is NUL-terminated; `sx` points
-            // to a writable 256-byte `Statx` struct.
-            let rc = unsafe {
-                statx(
-                    self.0.as_raw_fd(),
-                    empty.as_ptr().cast::<c_char>(),
-                    AT_EMPTY_PATH,
-                    STATX_BASIC_STATS,
-                    &mut sx,
-                )
-            };
-            if rc < 0 {
-                return Err(io::Error::last_os_error());
+            loop {
+                // SAFETY: `self.0` is open; `empty` is NUL-terminated; `sx` points
+                // to a writable 256-byte `Statx` struct.
+                let rc = unsafe {
+                    statx(
+                        self.0.as_raw_fd(),
+                        empty.as_ptr().cast::<c_char>(),
+                        AT_EMPTY_PATH,
+                        STATX_BASIC_STATS,
+                        &mut sx,
+                    )
+                };
+                if rc >= 0 {
+                    return Ok(from_statx(&sx));
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(EINTR) {
+                    return Err(err);
+                }
             }
-            Ok(from_statx(&sx))
         }
 
         /// Opens regular file `name` inside this directory with `O_NONBLOCK` so
@@ -593,13 +610,17 @@ mod linux_io {
             }
             let dfd = self.0.as_raw_fd();
             let fd = with_cstr(name.as_bytes(), |ptr| {
-                // SAFETY: `dfd` is an open dirfd; `ptr` is valid, NUL-terminated
-                // for the call; `openat` returns a new fd or -1.
-                let fd = unsafe { openat(dfd, ptr, flags) };
-                if fd < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(fd)
+                loop {
+                    // SAFETY: `dfd` is an open dirfd; `ptr` is valid, NUL-terminated
+                    // for the call; `openat` returns a new fd or -1.
+                    let fd = unsafe { openat(dfd, ptr, flags) };
+                    if fd >= 0 {
+                        return Ok(fd);
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(EINTR) {
+                        return Err(err);
+                    }
                 }
             })?;
             // SAFETY: `fd` was just returned by `openat` and is uniquely owned here.
@@ -706,13 +727,17 @@ mod linux_io {
         // SAFETY: `Statx` is a plain-old-data C struct valid when zeroed.
         let mut sx: Statx = unsafe { std::mem::zeroed() };
         let rc = with_cstr(name.as_bytes(), |ptr| {
-            // SAFETY: `dfd` is `AT_FDCWD` or an open dirfd; `ptr` is valid,
-            // NUL-terminated for the call; `sx` is a writable 256-byte `Statx`.
-            let rc = unsafe { statx(dfd, ptr, flags, mask, &mut sx) };
-            if rc < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(rc)
+            loop {
+                // SAFETY: `dfd` is `AT_FDCWD` or an open dirfd; `ptr` is valid,
+                // NUL-terminated for the call; `sx` is a writable 256-byte `Statx`.
+                let rc = unsafe { statx(dfd, ptr, flags, mask, &mut sx) };
+                if rc >= 0 {
+                    return Ok(rc);
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(EINTR) {
+                    return Err(err);
+                }
             }
         })?;
         let _ = rc;
@@ -1129,8 +1154,10 @@ impl Walk<'_> {
         }
         let (mtime, ctime) = (stat.mtime, stat.ctime);
         let old = at.map(|at| &self.old.directories[at]);
-        let same =
-            old.filter(|old| (mtime, ctime) == (old.mtime, old.ctime) && mtime <= self.trusted);
+        let same = old.filter(|old| {
+            (stat.size, mtime, ctime, is_link) == (old.size, old.mtime, old.ctime, old.is_link)
+                && mtime <= self.trusted
+        });
         let dir_fd = Arc::new(dir_fd);
         if same.is_some() && !is_constant(ctime) {
             return Some((id, None, Some(dir_fd)));
@@ -1186,8 +1213,10 @@ impl Walk<'_> {
         }
         let (mtime, ctime) = (mtime(&meta), ctime(&meta));
         let old = at.map(|at| &self.old.directories[at]);
-        let same =
-            old.filter(|old| (mtime, ctime) == (old.mtime, old.ctime) && mtime <= self.trusted);
+        let same = old.filter(|old| {
+            (meta.len(), mtime, ctime, is_link) == (old.size, old.mtime, old.ctime, old.is_link)
+                && mtime <= self.trusted
+        });
         if same.is_some() && !is_constant(ctime) {
             return Some((id, None));
         }
@@ -1244,6 +1273,11 @@ impl Walk<'_> {
                 &joined
             }
         };
+        // Never emit paths reaching Linux's PATH_MAX (cache decode rejects them).
+        if path.as_os_str().as_bytes().len() >= super::store::MAX_PATH {
+            self.stats.retry();
+            return None;
+        }
         if self.accept.is_some_and(|accept| !accept(path)) {
             self.stats.rejected += 1;
             return None;
@@ -1301,7 +1335,7 @@ impl Walk<'_> {
                         self.stats.dangling += 1;
                         return None;
                     }
-                    if raw == Some(linux_io::EACCES) {
+                    if error.kind() == ErrorKind::PermissionDenied {
                         #[cfg(test)]
                         super::watch::tests::looked(path);
                         match linux_io::statx_at(
@@ -1415,6 +1449,11 @@ impl Walk<'_> {
                 &joined
             }
         };
+        // Never emit paths reaching Linux's PATH_MAX (cache decode rejects them).
+        if path.as_os_str().as_bytes().len() >= super::store::MAX_PATH {
+            self.stats.retry();
+            return None;
+        }
         if self.accept.is_some_and(|accept| !accept(path)) {
             self.stats.rejected += 1;
             return None;

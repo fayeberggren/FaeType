@@ -93,6 +93,8 @@ struct TextPool {
     len: usize,
 }
 
+/// 64-bit word-at-a-time multiply hash for string interning in [`TextPool`].
+/// O(s.len()).
 #[inline]
 fn hash_str(s: &str) -> u64 {
     let bytes = s.as_bytes();
@@ -115,11 +117,24 @@ fn hash_str(s: &str) -> u64 {
 }
 
 impl TextPool {
+    /// Creates a pool pre-sized for `face_count` faces (avoiding repeated
+    /// rehashes during encoding). O(cap).
+    fn with_faces(face_count: usize) -> TextPool {
+        let cap = (face_count.saturating_mul(4))
+            .next_power_of_two()
+            .clamp(32, 1 << 16);
+        TextPool {
+            text: String::with_capacity(face_count.saturating_mul(16).min(1 << 18)),
+            slots: vec![(0u64, Str::NONE); cap],
+            len: 0,
+        }
+    }
+
     /// Interns `s`, returning its canonical [`Str`] inside `self.text`.
     /// O(s.len()) expected amortised.
     fn intern(&mut self, s: &str) -> Str {
         if self.len * 2 >= self.slots.len() {
-            let cap = (self.slots.len() * 2).max(256);
+            let cap = (self.slots.len() * 2).max(32);
             let mut next = vec![(0u64, Str::NONE); cap];
             let mask = cap - 1;
             for &(h, at) in &self.slots {
@@ -164,7 +179,7 @@ impl TextPool {
 /// [`encode_to`]), and computes exact `data` and total payload byte lengths.
 /// O(n) for n bytes.
 fn build_pool_and_sizes(index: &Index) -> (TextPool, Vec<Str>, usize, usize) {
-    let mut pool = TextPool::default();
+    let mut pool = TextPool::with_faces(index.faces.len());
     let mut interned = Vec::with_capacity(index.faces.len() * 8);
     let mut dir_bytes = 4usize;
     for dir in &index.directories {
@@ -186,14 +201,14 @@ fn build_pool_and_sizes(index: &Index) -> (TextPool, Vec<Str>, usize, usize) {
         ] {
             interned.push(name.map_or(Str::NONE, |s| pool.intern(s)));
         }
-        let fam_names = face.family_names();
-        data_bytes += fam_names.len() * NAME_ENTRY;
-        for name in fam_names {
+        let fam_count = face.parts.family_names_len() as usize / NAME_ENTRY;
+        data_bytes += fam_count * NAME_ENTRY;
+        for name in face.family_names() {
             interned.push(pool.intern(name));
         }
-        let instances = face.named_instances();
-        data_bytes += instances.len() * INSTANCE_ENTRY;
-        for instance in instances {
+        let inst_count = face.parts.instances_len() as usize / INSTANCE_ENTRY;
+        data_bytes += inst_count * INSTANCE_ENTRY;
+        for instance in face.named_instances() {
             interned.push(instance.name.map_or(Str::NONE, |s| pool.intern(s)));
         }
         data_bytes +=
@@ -254,7 +269,7 @@ fn encode_to<S: Sink>(
     for face in &index.faces {
         // Skip the 6 fixed name slots (written in section 4).
         cursor += 6;
-        let fam_len = face.family_names().len();
+        let fam_len = face.parts.family_names_len() as usize / NAME_ENTRY;
         for &at in &interned[cursor..cursor + fam_len] {
             let mut e = [0u8; NAME_ENTRY];
             e[0..4].copy_from_slice(&at.start.to_le_bytes());
@@ -298,8 +313,9 @@ fn encode_to<S: Sink>(
             e[4 + 6 * i..8 + 6 * i].copy_from_slice(&at.start.to_le_bytes());
             e[8 + 6 * i..10 + 6 * i].copy_from_slice(&at.len.to_le_bytes());
         }
-        let fam_len = face.family_names().len();
-        let inst_len = face.named_instances().len();
+        let fam_len = face.parts.family_names_len() as usize / NAME_ENTRY;
+        let inst_len = face.parts.instances_len() as usize / INSTANCE_ENTRY;
+        let script_len = face.parts.scripts_len() as usize / TAG_ENTRY;
         cursor += 6 + fam_len + inst_len;
         e[40..42].copy_from_slice(&(fam_len as u16).to_le_bytes());
         let mut off = 42usize;
@@ -322,7 +338,7 @@ fn encode_to<S: Sink>(
         e[75] = face.axes.0;
         e[76] = face.color.0;
         e[77..79].copy_from_slice(&(inst_len as u16).to_le_bytes());
-        e[79..81].copy_from_slice(&(face.scripts().len() as u16).to_le_bytes());
+        e[79..81].copy_from_slice(&(script_len as u16).to_le_bytes());
         e[81..85].copy_from_slice(&(face.coverage().block().len() as u32).to_le_bytes());
         sink.write_all(&e)?;
     }
@@ -371,10 +387,15 @@ pub(crate) fn decode_stored(stored: Stored) -> Result<(Index, u64), Corrupt> {
     decode_owned(raw, body_start).map(|index| (index, sum))
 }
 
-/// Decodes `raw[body_start..]` in place by copying only the smaller `tail`
-/// (~470 KB on 4.000 faces) and compacting `raw` down to `data` with
-/// `shrink_to_fit`, avoiding a simultaneous duplicate `data` buffer on peak.
-/// O(n) for n bytes.
+/// Slack threshold below which [`decode_owned`] reuses `raw` zero-copy
+/// instead of compacting it down to `data` (keeps small-cache starts
+/// zero-copy while trimming multi-MB caches).
+const COMPACT_SLACK: usize = 512 << 10;
+
+/// Decodes `raw[body_start..]`, reusing `raw` zero-copy when reclaimable slack
+/// is below [`COMPACT_SLACK`], and otherwise compacting `raw` in place via
+/// `copy_within` + `truncate` + `shrink_to_fit` (copying only the smaller
+/// `tail`) so peak memory never holds two copies of `data`. O(n) for n bytes.
 fn decode_owned(mut raw: Vec<u8>, body_start: usize) -> Result<Index, Corrupt> {
     let (mut index, text, data_start, data_len, rest_start) = {
         let body = &raw[body_start..];
@@ -393,10 +414,14 @@ fn decode_owned(mut raw: Vec<u8>, body_start: usize) -> Result<Index, Corrupt> {
         )
     };
     let tail = raw[rest_start..].to_vec();
-    raw.copy_within(data_start..data_start + data_len, 0);
-    raw.truncate(data_len);
-    raw.shrink_to_fit();
-    let records = Arc::new(Records::from_backed(text, raw, 0, data_len));
+    let records = if raw.capacity().saturating_sub(data_len) >= COMPACT_SLACK {
+        raw.copy_within(data_start..data_start + data_len, 0);
+        raw.truncate(data_len);
+        raw.shrink_to_fit();
+        Arc::new(Records::from_backed(text, raw, 0, data_len))
+    } else {
+        Arc::new(Records::from_backed(text, raw, data_start, data_len))
+    };
     decode_tables(&tail, records, &mut index)?;
     Ok(index)
 }
@@ -855,10 +880,14 @@ mod tests {
 
         let (decoded, _) = decode_stored(stored_stream).unwrap();
         assert_eq!(decoded, index);
-        assert_eq!(
-            decoded.files[0].records.data.len(),
-            decoded.files[0].records.data.capacity()
-        );
+        // Below COMPACT_SLACK, `decode_owned` keeps the backing buffer zero-copy.
+        assert!(decoded.files[0].records.data.capacity() >= decoded.files[0].records.data.len());
+        // Above COMPACT_SLACK, `decode_owned` compacts the buffer down to `data`.
+        let mut padded = Vec::with_capacity(COMPACT_SLACK + into_bytes.len() + 4096);
+        padded.extend_from_slice(&into_bytes);
+        let compacted = decode_owned(padded, 0).unwrap();
+        assert_eq!(compacted, index);
+        assert!(compacted.files[0].records.data.capacity() < COMPACT_SLACK);
 
         // Corrupt `is_link` flag is rejected.
         let mut bad = into_bytes;

@@ -282,9 +282,9 @@ impl Records {
 /// The four per-face byte runs (`family_names`, `instances`, `scripts`, and
 /// `coverage`) sit contiguously in `Records::data` starting at `data_start` in
 /// that exact order, so one `u32` offset plus packed lengths replaces four
-/// `Span`s (saving 20 B per face). Name starts sit in `[u32; 6]` and the six
-/// 10-bit lengths (`0..=1022`, `0x3ff` for none) pack into `[u32; 2]`. Total
-/// size: 52 B (down from 88 B), keeping `FaceRecord` at 128 B (down from 168 B).
+/// `Span`s. Name starts sit in `[u32; 6]` and the six 10-bit lengths
+/// (`0..=1022`, `0x3ff` for none) pack into `[u32; 2]`. Total size: 52 B,
+/// keeping `FaceRecord` at 128 B.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Parts {
     /// Start offsets in `Records::text` for name IDs 1, 2, 16, 17, 21, and 22.
@@ -778,18 +778,23 @@ impl<'a> Coverage<'a> {
         usize::from(self.block.first().copied().unwrap_or(0))
     }
 
-    /// Total number of sparse pages and dense pages in a valid block. O(1).
+    /// Total number of sparse partial pages in a valid block. O(1).
     #[inline]
-    fn totals(&self, words: usize) -> (usize, usize) {
+    fn sparse_total(&self, words: usize) -> usize {
+        let last = words - 1;
+        let sparse = self.u64(3 + 16 * words + 8 * last);
+        usize::from(self.u16(3 + 26 * words + 2 * last)) + sparse.count_ones() as usize
+    }
+
+    /// Total number of dense partial pages in a valid block. O(1).
+    #[inline]
+    fn dense_total(&self, words: usize) -> usize {
         let last = words - 1;
         let present = self.u64(3 + 8 * last);
         let full = self.u64(3 + 8 * words + 8 * last);
         let sparse = self.u64(3 + 16 * words + 8 * last);
-        let dense_total = usize::from(self.u16(3 + 24 * words + 2 * last))
-            + (present & !full & !sparse).count_ones() as usize;
-        let sparse_total =
-            usize::from(self.u16(3 + 26 * words + 2 * last)) + sparse.count_ones() as usize;
-        (sparse_total, dense_total)
+        usize::from(self.u16(3 + 24 * words + 2 * last))
+            + (present & !full & !sparse).count_ones() as usize
     }
 
     /// Whether `c` is covered. O(1).
@@ -811,7 +816,6 @@ impl<'a> Coverage<'a> {
         }
         let below = (1u64 << bit) - 1;
         let sparse = self.u64(3 + 16 * words + 8 * word);
-        let (sparse_total, dense_total) = self.totals(words);
         let masks_base = 3 + 30 * words;
         if sparse >> bit & 1 != 0 {
             let local_rank = (sparse & below).count_ones() as usize;
@@ -830,12 +834,12 @@ impl<'a> Coverage<'a> {
             let u32_index = usize::from(self.u16(3 + 28 * words + 2 * word))
                 + popcnt_bytes(prev_masks)
                 + (my_mask & ((1u8 << sub) - 1)).count_ones() as usize;
-            let words_base = masks_base + sparse_total;
+            let words_base = masks_base + self.sparse_total(words);
             return (self.u32(words_base + 4 * u32_index) >> (c & 31)) & 1 != 0;
         }
         let dense_rank = usize::from(self.u16(3 + 24 * words + 2 * word))
             + (present & !full & !sparse & below).count_ones() as usize;
-        let Some(dense_base) = self.block.len().checked_sub(32 * dense_total) else {
+        let Some(dense_base) = self.block.len().checked_sub(32 * self.dense_total(words)) else {
             return false;
         };
         let at = dense_base + 32 * dense_rank + 8 * ((c & 0xff) >> 6);
@@ -852,10 +856,9 @@ impl<'a> Coverage<'a> {
         let full: usize = (0..words)
             .map(|word| self.u64(3 + 8 * words + 8 * word).count_ones() as usize)
             .sum();
-        let (sparse_total, _) = self.totals(words);
         let payload = self
             .block
-            .get(3 + 30 * words + sparse_total..)
+            .get(3 + 30 * words + self.sparse_total(words)..)
             .unwrap_or_default();
         256 * full + popcnt_bytes(payload)
     }
@@ -912,47 +915,64 @@ impl<'a> Coverage<'a> {
         let u64_at = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
         let u32_at_le = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().expect("4 bytes"));
         let u16_at_le = |bytes: &[u8]| u16::from_le_bytes(bytes.try_into().expect("2 bytes"));
-        let (mut total, mut dense_total, mut sparse_total, mut last) =
-            (0usize, 0usize, 0usize, 0u64);
-        for w in 0..words {
-            let present = u64_at(&presence[8 * w..8 * w + 8]);
-            let full = u64_at(&fulls[8 * w..8 * w + 8]);
-            let sparse = u64_at(&sparses[8 * w..8 * w + 8]);
-            let dr = usize::from(u16_at_le(&dense_ranks[2 * w..2 * w + 2]));
-            let sr = usize::from(u16_at_le(&sparse_ranks[2 * w..2 * w + 2]));
+        let last_off = words - 1;
+        let sparse_total_est = usize::from(u16_at_le(&sparse_ranks[2 * last_off..]))
+            + u64_at(&sparses[8 * last_off..]).count_ones() as usize;
+        if rest.len() < sparse_total_est {
+            return false;
+        }
+        let (masks, payload) = rest.split_at(sparse_total_est);
+        let mut total = 0usize;
+        let mut dense_total = 0usize;
+        let mut sparse_total = 0usize;
+        let mut running_u32s = 0usize;
+        let mut last = 0u64;
+        let mut bad_mask = false;
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        let iter = presence
+            .chunks_exact(8)
+            .zip(fulls.chunks_exact(8))
+            .zip(sparses.chunks_exact(8))
+            .zip(dense_ranks.chunks_exact(2))
+            .zip(sparse_ranks.chunks_exact(2))
+            .zip(sparse_u32_ranks.chunks_exact(2));
+        for (((((present, full), sparse), dr), sr), sur) in iter {
+            let (present, full, sparse) = (u64_at(present), u64_at(full), u64_at(sparse));
+            let dr = usize::from(u16_at_le(dr));
+            let sr = usize::from(u16_at_le(sr));
+            let sur = usize::from(u16_at_le(sur));
             if (full | sparse) & !present != 0
                 || full & sparse != 0
                 || dr != dense_total
                 || sr != sparse_total
+                || sur != running_u32s
             {
                 return false;
             }
-            let dense = present & !full & !sparse;
-            total += present.count_ones() as usize;
-            dense_total += dense.count_ones() as usize;
-            sparse_total += sparse.count_ones() as usize;
-            last = present;
-        }
-        if last == 0 || total != pages || rest.len() < sparse_total {
-            return false;
-        }
-        let (masks, payload) = rest.split_at(sparse_total);
-        let mut running_u32s = 0usize;
-        let mut mask_pos = 0usize;
-        for w in 0..words {
-            let expected = usize::from(u16_at_le(&sparse_u32_ranks[2 * w..2 * w + 2]));
-            if expected != running_u32s {
+            let sparse_cnt = sparse.count_ones() as usize;
+            let end = sparse_total + sparse_cnt;
+            let Some(slice) = masks.get(sparse_total..end) else {
                 return false;
+            };
+            let mut mchunks = slice.chunks_exact(8);
+            for chunk in &mut mchunks {
+                let v = u64_at(chunk);
+                let nv = !v;
+                bad_mask |= ((v.wrapping_sub(LO) & nv) | (nv.wrapping_sub(LO) & v)) & HI != 0;
+                running_u32s += v.count_ones() as usize;
             }
-            let sparse_in_word = u64_at(&sparses[8 * w..8 * w + 8]).count_ones() as usize;
-            let end = mask_pos + sparse_in_word;
-            for &m in &masks[mask_pos..end] {
-                if m == 0 || m == 0xff {
-                    return false;
-                }
+            for &m in mchunks.remainder() {
+                bad_mask |= m == 0 || m == 0xff;
                 running_u32s += m.count_ones() as usize;
             }
-            mask_pos = end;
+            total += present.count_ones() as usize;
+            dense_total += (present & !full & !sparse).count_ones() as usize;
+            sparse_total = end;
+            last = present;
+        }
+        if bad_mask || last == 0 || total != pages || sparse_total != sparse_total_est {
+            return false;
         }
         let Some(sparse_bytes) = running_u32s.checked_mul(4) else {
             return false;
@@ -967,20 +987,32 @@ impl<'a> Coverage<'a> {
             return false;
         }
         let (sparse_words, dense_bits) = payload.split_at(sparse_bytes);
-        if !sparse_words
-            .chunks_exact(4)
-            .all(|chunk| u32_at_le(chunk) != 0)
-        {
+        let has_zero_u32 =
+            |w: u64| (w.wrapping_sub(0x0000_0001_0000_0001) & !w & 0x8000_0000_8000_0000) != 0;
+        let mut bad_word = false;
+        let mut sw = sparse_words.chunks_exact(8);
+        for chunk in &mut sw {
+            bad_word |= has_zero_u32(u64_at(chunk));
+        }
+        if let Some(rem) = sw.remainder().get(..4) {
+            bad_word |= u32_at_le(rem) == 0;
+        }
+        if bad_word {
             return false;
         }
-        dense_bits.chunks_exact(32).all(|page| {
+        let mut bad_dense = false;
+        for page in dense_bits.chunks_exact(32) {
             let a = u64_at(&page[..8]);
             let b = u64_at(&page[8..16]);
             let c = u64_at(&page[16..24]);
             let d = u64_at(&page[24..]);
-            let zero_u32 = |w: u64| (w as u32 == 0) | ((w >> 32) as u32 == 0);
-            a & b & c & d != u64::MAX && !(zero_u32(a) | zero_u32(b) | zero_u32(c) | zero_u32(d))
-        })
+            bad_dense |= (a & b & c & d == u64::MAX)
+                | has_zero_u32(a)
+                | has_zero_u32(b)
+                | has_zero_u32(c)
+                | has_zero_u32(d);
+        }
+        !bad_dense
     }
 }
 
@@ -991,6 +1023,11 @@ struct CoverageBuilder {
     pages: Vec<(u16, [u64; 4])>,
     /// Cached per-page 32-cp sub-block masks during [`Self::finish`].
     masks: Vec<u8>,
+    /// Reusable per-word header scratch (only `..words` cleared per face).
+    present: [u64; WORDS],
+    full: [u64; WORDS],
+    sparse: [u64; WORDS],
+    sparse_u32_per_word: [u16; WORDS],
 }
 
 impl Default for CoverageBuilder {
@@ -1002,6 +1039,10 @@ impl Default for CoverageBuilder {
                 .expect("PAGES"),
             pages: Vec::with_capacity(64),
             masks: Vec::with_capacity(64),
+            present: [0u64; WORDS],
+            full: [0u64; WORDS],
+            sparse: [0u64; WORDS],
+            sparse_u32_per_word: [0u16; WORDS],
         }
     }
 }
@@ -1097,8 +1138,10 @@ impl CoverageBuilder {
             self.pages.sort_unstable_by_key(|&(page, _)| page);
             let last = self.pages.last().expect("non-empty").0;
             let words = usize::from(last) / 64 + 1;
-            let (mut present, mut full, mut sparse) = ([0u64; WORDS], [0u64; WORDS], [0u64; WORDS]);
-            let mut sparse_u32_per_word = [0u16; WORDS];
+            self.present[..words].fill(0);
+            self.full[..words].fill(0);
+            self.sparse[..words].fill(0);
+            self.sparse_u32_per_word[..words].fill(0);
             let mut sparse_total = 0usize;
             let mut sparse_u32_total = 0usize;
             let mut dense_total = 0usize;
@@ -1106,9 +1149,9 @@ impl CoverageBuilder {
             self.masks.reserve(self.pages.len());
             for &(page, bits) in &self.pages {
                 let (word, bit) = (usize::from(page) / 64, page % 64);
-                present[word] |= 1 << bit;
+                self.present[word] |= 1 << bit;
                 if bits == [u64::MAX; 4] {
-                    full[word] |= 1 << bit;
+                    self.full[word] |= 1 << bit;
                     self.masks.push(0);
                 } else {
                     let mask = Self::sub_mask(bits);
@@ -1116,10 +1159,10 @@ impl CoverageBuilder {
                     if mask == 0xff {
                         dense_total += 1;
                     } else {
-                        sparse[word] |= 1 << bit;
+                        self.sparse[word] |= 1 << bit;
                         sparse_total += 1;
                         let count = mask.count_ones() as u16;
-                        sparse_u32_per_word[word] += count;
+                        self.sparse_u32_per_word[word] += count;
                         sparse_u32_total += usize::from(count);
                     }
                 }
@@ -1127,25 +1170,25 @@ impl CoverageBuilder {
             data.reserve(3 + 30 * words + sparse_total + 4 * sparse_u32_total + 32 * dense_total);
             data.push(words as u8);
             data.extend_from_slice(&(self.pages.len() as u16).to_le_bytes());
-            for word in present[..words]
+            for word in self.present[..words]
                 .iter()
-                .chain(&full[..words])
-                .chain(&sparse[..words])
+                .chain(&self.full[..words])
+                .chain(&self.sparse[..words])
             {
                 data.extend_from_slice(&word.to_le_bytes());
             }
             let mut dr = 0u16;
             for w in 0..words {
                 data.extend_from_slice(&dr.to_le_bytes());
-                dr += (present[w] & !full[w] & !sparse[w]).count_ones() as u16;
+                dr += (self.present[w] & !self.full[w] & !self.sparse[w]).count_ones() as u16;
             }
             let mut sr = 0u16;
-            for &word in &sparse[..words] {
+            for &word in &self.sparse[..words] {
                 data.extend_from_slice(&sr.to_le_bytes());
                 sr += word.count_ones() as u16;
             }
             let mut su = 0u16;
-            for &count in &sparse_u32_per_word[..words] {
+            for &count in &self.sparse_u32_per_word[..words] {
                 data.extend_from_slice(&su.to_le_bytes());
                 su += count;
             }
@@ -1193,7 +1236,7 @@ impl CoverageBuilder {
 /// [`Coverage`] block.
 pub(crate) struct Builder {
     cov: CoverageBuilder,
-    /// Reusable 16 KiB initial `pread` buffer (avoids per-file stack zeroing).
+    /// Reusable 512 B initial `pread` buffer (avoids per-file stack zeroing).
     head: Vec<u8>,
     /// Reusable coalesced read window for sfnt/TTC metadata tables.
     window: Vec<u8>,
@@ -1238,14 +1281,14 @@ impl Default for Builder {
     }
 }
 
-/// Initial `pread` size per font file: 4 KiB covers header, directory, fixed
-/// metric tables, and small metadata tables without wasting reads on large fonts.
-const HEAD_SIZE: usize = 4 << 10;
+/// Initial `pread` size per font file: 512 B covers the sfnt header and typical
+/// table directory without reading unneeded bytes on large fonts.
+const HEAD_SIZE: usize = 512;
 /// Maximum number of coalesced read windows per face.
-const MAX_WINDOWS: usize = 8;
+const MAX_WINDOWS: usize = 4;
 /// Coalescing gap and chunk ceiling for metadata table prefetching.
 const COALESCE_GAP: u64 = 4 << 10;
-const COALESCE_MAX: u64 = 128 << 10;
+const COALESCE_MAX: u64 = 64 << 10;
 
 /// Why a file yields no records.
 #[derive(Debug)]
@@ -1715,7 +1758,7 @@ pub(crate) fn read_opened(
     };
     match format {
         Format::Sfnt => {
-            let list = directory(&mut source, 0, builder);
+            let list = directory(&mut source, 0, builder, true);
             record(&mut source, 0, list, &mut out, builder, None)?;
         }
         Format::Collection => {
@@ -1730,7 +1773,7 @@ pub(crate) fn read_opened(
             };
             for index in 0..count {
                 let offset = u32_at(&offsets, 4 * index as usize).expect("read with the count");
-                let list = directory(&mut source, u64::from(offset), builder);
+                let list = directory(&mut source, u64::from(offset), builder, false);
                 record(&mut source, index, list, &mut out, builder, Some(&mut ttc))?;
             }
         }
@@ -1989,6 +2032,7 @@ fn directory(
     source: &mut Source,
     offset: u64,
     builder: &mut Builder,
+    prefetch: bool,
 ) -> Result<Option<List<'static>>, FileError> {
     let mut header = [0u8; 12];
     if !source.read_into(offset, &mut header, &builder.head, &[])? {
@@ -2041,28 +2085,32 @@ fn directory(
             }
         }
     }
-    let mut spans = [(0u64, 0u32); 11];
-    let mut sc = 0usize;
-    let wanted = [
-        (T_HHEA, 36u32),
-        (T_HEAD, 54),
-        (T_MAXP, 6),
-        (T_OS2, 96),
-        (T_POST, 16),
-        (T_COLR, 2),
-        (T_GSUB, 128),
-        (T_GPOS, 128),
-        (T_NAME, u32::MAX),
-        (T_CMAP, u32::MAX),
-        (T_FVAR, u32::MAX),
-    ];
-    for (slot, cap) in wanted {
-        if let Some((at, len)) = known.get(slot) {
-            spans[sc] = (at, len.min(cap));
-            sc += 1;
+    if prefetch {
+        let mut spans = [(0u64, 0u32); 11];
+        let mut sc = 0usize;
+        let wanted = [
+            (T_HHEA, 36u32),
+            (T_HEAD, 54),
+            (T_MAXP, 6),
+            (T_OS2, 96),
+            (T_POST, 16),
+            (T_COLR, 2),
+            (T_GSUB, 128),
+            (T_GPOS, 128),
+            (T_NAME, u32::MAX),
+            (T_CMAP, u32::MAX),
+            (T_FVAR, u32::MAX),
+        ];
+        for (slot, cap) in wanted {
+            if let Some((at, len)) = known.get(slot) {
+                spans[sc] = (at, len.min(cap));
+                sc += 1;
+            }
         }
+        source.prefetch(&mut spans, sc, &mut builder.window);
+    } else {
+        source.window_count = 0;
     }
-    source.prefetch(&mut spans, sc, &mut builder.window);
     Ok(Some(List::File(known)))
 }
 
