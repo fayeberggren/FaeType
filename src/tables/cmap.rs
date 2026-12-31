@@ -153,6 +153,7 @@ pub fn choose(data: &[u8], font_page: u16) -> Result<Choice> {
 
 /// The glyph of `c` in the chosen subtable, `None` for glyph 0 or none.
 /// O(log s) for s segments or groups.
+#[inline]
 pub fn glyph(data: &[u8], choice: &Choice, c: u32) -> Option<u16> {
     let (offset, format, how) = choice.subtable?;
     let at = |code| {
@@ -333,6 +334,7 @@ fn array(data: &[u8], offset: usize, format: u16) -> Result<(u32, u32, usize)> {
 
 /// The glyph of code `c` in the subtable at `offset` of `format`, checked
 /// already, or 0. O(log s) for s segments or groups.
+#[inline]
 fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
     match format {
         0 if c <= 0xff => Ok(data[offset + 6 + c as usize].into()),
@@ -357,17 +359,20 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
         }
         12 | 13 => {
             let groups = u32_at(data, offset + 12)? as usize;
-            let group_at = |index| offset + 16 + 12 * index;
-            let ends_before = |index| u32_at(data, group_at(index) + 4).is_ok_and(|end| end < c);
-            let index = partition_point(groups, ends_before);
-            if index == groups {
+            let table = slice(data, offset + 16, 12 * groups)?;
+            let chunks = table.as_chunks::<12>().0;
+            let index = partition_point(chunks.len(), |i| {
+                let g = chunks[i];
+                u32::from_be_bytes([g[4], g[5], g[6], g[7]]) < c
+            });
+            let Some(&g) = chunks.get(index) else {
                 return Ok(0);
-            }
-            let start = u32_at(data, group_at(index))?;
+            };
+            let start = u32::from_be_bytes([g[0], g[1], g[2], g[3]]);
             if start > c {
                 return Ok(0);
             }
-            let first = u32_at(data, group_at(index) + 8)?;
+            let first = u32::from_be_bytes([g[8], g[9], g[10], g[11]]);
             let past = if format == 12 { c - start } else { 0 };
             Ok(u16::try_from(first.saturating_add(past)).unwrap_or(0))
         }
@@ -389,11 +394,25 @@ fn lookup(data: &[u8], offset: usize, format: u16, c: u32) -> Result<u16> {
 /// points of formats 0, 2, 6, and 10 and of format 4 segments with glyph
 /// arrays; format 4 segments without one, and format 12 and 13 groups, take
 /// O(1) each, and each of a font page's at most 253 characters O(log s).
-pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl FnMut(u32, u32)) {
+pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, cover: impl FnMut(u32, u32)) {
+    write_coverage(data, choice, glyph_count, cover);
+}
+
+/// Monomorphic coverage writer (no `&mut dyn FnMut` dispatch) for
+/// `cmap::coverage` and discovery's coverage index builder.
+/// O(s + n) for s segments or groups and n code points in formats 0, 2, 6, 10,
+/// and format 4 segments with glyph arrays; format 4 delta segments and format
+/// 12/13 groups take O(1) each.
+pub(crate) fn write_coverage(
+    data: &[u8],
+    choice: &Choice,
+    glyph_count: u16,
+    mut cover: impl FnMut(u32, u32),
+) {
     let Some((offset, format, how)) = choice.subtable else {
         return;
     };
-    let mut codes = |first: u32, last: u32| match how {
+    let codes = |first: u32, last: u32| match how {
         Encoding::Unicode | Encoding::SimplifiedArabic | Encoding::TraditionalArabic => {
             cover(first, last);
         }
@@ -424,7 +443,7 @@ pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl 
         }
     };
     let mut runs = Runs {
-        cover: &mut codes,
+        cover: codes,
         run: None,
         glyph_count,
     };
@@ -434,22 +453,222 @@ pub fn coverage(data: &[u8], choice: &Choice, glyph_count: u16, mut cover: impl 
     for &(c, _) in private_codes(how) {
         let c = u32::from(c);
         if glyph(data, choice, c).is_some_and(|glyph| glyph < glyph_count) {
-            cover(c, c);
+            (runs.cover)(c, c);
         }
     }
+}
+
+/// Single-pass enumeration of every `(code_point, glyph_id)` pair that
+/// [`glyph`] maps to a non-zero glyph below `glyph_count`, avoiding per-code-point
+/// binary searches. Ranges are visited monotonically without repeating
+/// overlapping malformed segments/groups. O(s + n) for s segments/groups and
+/// n covered code points.
+#[inline]
+pub(crate) fn characters(
+    data: &[u8],
+    choice: &Choice,
+    glyph_count: u16,
+    mut visit: impl FnMut(u32, u16),
+) {
+    let Some((offset, format, how)) = choice.subtable else {
+        return;
+    };
+    let offset = offset as usize;
+    match how {
+        Encoding::Unicode => {
+            let _ = each_in(data, offset, format, glyph_count, &mut visit);
+        }
+        Encoding::Symbol => {
+            let mut emit = |code: u32, gid: u16| {
+                visit(code, gid);
+                if (0xf000..=0xf0ff).contains(&code) {
+                    let mapped = code - 0xf000;
+                    if lookup(data, offset, format, mapped).unwrap_or(0) == 0 {
+                        visit(mapped, gid);
+                    }
+                }
+            };
+            let _ = each_in(data, offset, format, glyph_count, &mut emit);
+        }
+        Encoding::SimplifiedArabic | Encoding::TraditionalArabic => {
+            let _ = each_in(data, offset, format, glyph_count, &mut visit);
+            for &(c, _) in private_codes(how) {
+                let c = u32::from(c);
+                if let Some(gid) = glyph(data, choice, c).filter(|&g| g < glyph_count) {
+                    visit(c, gid);
+                }
+            }
+        }
+        Encoding::MacRoman => {
+            let mut emit = |code: u32, gid: u16| {
+                if code <= 0xff {
+                    visit(u32::from(from_mac_roman(code as u8)), gid);
+                }
+            };
+            let _ = each_in(data, offset, format, glyph_count, &mut emit);
+        }
+        Encoding::MacTurkish => {
+            let mut emit = |code: u32, gid: u16| {
+                if code <= 0xff
+                    && let Some(c) = from_mac_turkish(code as u8)
+                {
+                    visit(c.into(), gid);
+                }
+            };
+            let _ = each_in(data, offset, format, glyph_count, &mut emit);
+        }
+        Encoding::MacAscii => {
+            let mut emit = |code: u32, gid: u16| {
+                if code < 0x80 {
+                    visit(code, gid);
+                }
+            };
+            let _ = each_in(data, offset, format, glyph_count, &mut emit);
+        }
+    }
+}
+
+/// Walks the subtable at `offset` of `format`, calling `visit(code, glyph)` for
+/// every code mapped to `1..glyph_count`. O(s + n) for s segments/groups and n
+/// mapped code points.
+#[inline]
+fn each_in(
+    data: &[u8],
+    offset: usize,
+    format: u16,
+    glyph_count: u16,
+    visit: &mut impl FnMut(u32, u16),
+) -> Result<()> {
+    match format {
+        0 => {
+            for (code, &gid) in (0u32..).zip(slice(data, offset + 6, 256)?) {
+                let gid = u16::from(gid);
+                if gid != 0 && gid < glyph_count {
+                    visit(code, gid);
+                }
+            }
+        }
+        2 => {
+            for high in 0..=0xff {
+                let index = if high == 0 {
+                    0
+                } else {
+                    subheader(data, offset, high)?
+                };
+                if index == 0 && high != 0 {
+                    continue;
+                }
+                let (row, count) = low_bytes(data, offset, index)?;
+                for low in row.start..row.start.saturating_add(count).min(0x100) {
+                    let code = (high as u16) << 8 | low;
+                    let gid = mixed(data, offset, code)?;
+                    if gid != 0 && gid < glyph_count {
+                        visit(code.into(), gid);
+                    }
+                }
+            }
+        }
+        4 => {
+            let segments = usize::from(u16_at(data, offset + 6)? / 2);
+            let mut next = 0u32;
+            for index in 0..segments {
+                let segment = Segment::read(data, offset, segments, index)?;
+                let end = u32::from(segment_end(data, offset, index)?);
+                let start = u32::from(segment.start).max(next);
+                if start <= end {
+                    match segment.glyphs {
+                        None => {
+                            let delta = segment.delta;
+                            for code in start..=end {
+                                let gid = (code as u16).wrapping_add(delta);
+                                if gid != 0 && gid < glyph_count {
+                                    visit(code, gid);
+                                }
+                            }
+                        }
+                        Some(glyphs_at) => {
+                            let count = (end - start + 1) as usize;
+                            let base = glyphs_at + 2 * usize::from(start as u16 - segment.start);
+                            let raw = slice(data, base, 2 * count)?;
+                            let delta = segment.delta;
+                            for (i, &pair) in raw.as_chunks::<2>().0.iter().enumerate() {
+                                let entry = u16::from_be_bytes(pair);
+                                if entry != 0 {
+                                    let gid = entry.wrapping_add(delta);
+                                    if gid != 0 && gid < glyph_count {
+                                        visit(start + i as u32, gid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                next = next.max(end + 1);
+            }
+        }
+        6 | 10 => {
+            let (first, count, glyphs_at) = array(data, offset, format)?;
+            let raw = slice(data, glyphs_at, 2 * count as usize)?;
+            for (i, &pair) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let Some(code) = first.checked_add(i as u32).filter(|&c| c <= 0x10_ffff) else {
+                    break;
+                };
+                let gid = u16::from_be_bytes(pair);
+                if gid != 0 && gid < glyph_count {
+                    visit(code, gid);
+                }
+            }
+        }
+        12 | 13 => {
+            let groups = u32_at(data, offset + 12)? as usize;
+            let groups = slice(data, offset + 16, 12 * groups)?;
+            let count = u64::from(glyph_count);
+            let mut next = 0u64;
+            for group in groups.as_chunks::<12>().0 {
+                let words = group.as_chunks::<4>().0;
+                let [start, end, first] =
+                    [0, 1, 2].map(|at| u64::from(u32::from_be_bytes(words[at])));
+                let end = end.min(0x10_ffff);
+                let low = start.max(next);
+                next = next.max(end + 1);
+                if format == 12 {
+                    let from = start + 1u64.saturating_sub(first);
+                    let Some(to) = count.checked_sub(1 + first).map(|room| start + room) else {
+                        continue;
+                    };
+                    let (low, high) = (low.max(from), end.min(to));
+                    if low <= high {
+                        let mut gid = (first + (low - start)) as u16;
+                        for code in (low as u32)..=(high as u32) {
+                            visit(code, gid);
+                            gid = gid.wrapping_add(1);
+                        }
+                    }
+                } else if first != 0 && first < count && low <= end {
+                    let gid = first as u16;
+                    for code in (low as u32)..=(end as u32) {
+                        visit(code, gid);
+                    }
+                }
+            }
+        }
+        _ => return Err(TRUNCATED),
+    }
+    Ok(())
 }
 
 /// Ranges of codes being reported, those that map to a glyph below
 /// `glyph_count`, each joined to the one before when they are adjacent, and
 /// passed on when the next is not.
-struct Runs<'a> {
-    cover: &'a mut dyn FnMut(u32, u32),
+struct Runs<F> {
+    cover: F,
     run: Option<(u32, u32)>,
     glyph_count: u16,
 }
 
-impl Runs<'_> {
+impl<F: FnMut(u32, u32)> Runs<F> {
     /// Covers `first` to `last` inclusive. O(1).
+    #[inline]
     fn range(&mut self, first: u32, last: u32) {
         match &mut self.run {
             Some((_, end)) if end.checked_add(1) == Some(first) => *end = last,
@@ -462,6 +681,7 @@ impl Runs<'_> {
     }
 
     /// Covers `code` when `glyph` is below the glyph count and not 0. O(1).
+    #[inline]
     fn code(&mut self, code: u32, glyph: u16) {
         if glyph != 0 && glyph < self.glyph_count {
             self.range(code, code);
@@ -469,6 +689,7 @@ impl Runs<'_> {
     }
 
     /// Passes on the last range. O(1).
+    #[inline]
     fn finish(&mut self) {
         if let Some((from, to)) = self.run.take() {
             (self.cover)(from, to);
@@ -477,7 +698,12 @@ impl Runs<'_> {
 }
 
 /// [`coverage`] in the subtable's own codes. O(as for [`coverage`]).
-fn codes_in(data: &[u8], offset: usize, format: u16, runs: &mut Runs) -> Result<()> {
+fn codes_in<F: FnMut(u32, u32)>(
+    data: &[u8],
+    offset: usize,
+    format: u16,
+    runs: &mut Runs<F>,
+) -> Result<()> {
     match format {
         0 => {
             for (code, &glyph) in (0..).zip(slice(data, offset + 6, 256)?) {
@@ -568,7 +794,7 @@ fn codes_in(data: &[u8], offset: usize, format: u16, runs: &mut Runs) -> Result<
 /// glyph array, whose glyph is the code plus `delta` modulo 65.536, that
 /// map below `glyph_count` and not to 0: at most two ranges, the codes
 /// before the glyph wraps past 65.535 and those after. O(1).
-fn delta_codes(first: u32, last: u32, delta: u16, runs: &mut Runs) {
+fn delta_codes<F: FnMut(u32, u32)>(first: u32, last: u32, delta: u16, runs: &mut Runs<F>) {
     let (first, last) = (i64::from(first), i64::from(last));
     let (delta, count) = (i64::from(delta), i64::from(runs.glyph_count));
     // Code c maps to c + shift, from c = low to c = high.
