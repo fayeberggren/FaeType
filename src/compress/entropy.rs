@@ -96,6 +96,19 @@ impl Tally {
         self.sum += nlog2n(before + more) - nlog2n(before);
     }
 
+    /// Like [`Self::add`], reusing precomputed `more_nlog = nlog2n(more)` to
+    /// skip table lookups whenever `before == 0`. O(1).
+    #[inline(always)]
+    pub(super) fn add_pre(&mut self, before: u32, more: u32, more_nlog: u64) {
+        self.total += more;
+        if before == 0 {
+            self.used += 1;
+            self.sum += more_nlog;
+        } else {
+            self.sum += nlog2n(before + more) - nlog2n(before);
+        }
+    }
+
     /// O(1).
     #[inline(always)]
     pub(super) fn price(&self) -> u64 {

@@ -10,8 +10,8 @@
 
 use std::ops::Range;
 
-use super::super::bits::BitWriter;
-use super::super::entropy::{BIT, FINE, Tally, add, price, symbol_costs};
+use super::super::bits::{BitWriter, FastBitWriter};
+use super::super::entropy::{BIT, FINE, Tally, nlog2n, price, symbol_costs_into};
 use super::super::huffman::{MAX_ALPHABET, MAX_LENGTH, canonical_codes, fast_code_lengths};
 use super::*;
 
@@ -22,9 +22,6 @@ const META_BLOCK: usize = 1 << 20;
 const LITERAL: usize = 0;
 const COMMAND: usize = 1;
 const DISTANCE: usize = 2;
-
-/// The context mode of the literals: signed numbers (section 7.1).
-const MODE: u8 = 3;
 
 /// Maximum hash-chain links inspected per position.
 const MAX_CHAIN: usize = 16;
@@ -49,7 +46,26 @@ const MAX_CHAIN_WIN: usize = 1 << 21;
 const NONE: u32 = u32::MAX;
 
 /// Maximum number of literal Huffman trees clustered per meta-block.
-const MAX_LIT_TREES: usize = 16;
+const MAX_LIT_TREES: usize = 160;
+
+/// Calibrated complex-tree header overhead (bits) used when splitting
+/// 704-symbol command streams (matching RFC 7932 header cost).
+const SPLIT_HDR_CMD: u32 = 280;
+
+/// Precomputed `(insert_code, copy_code)` decoded from each insert-and-copy
+/// command symbol `0..704`.
+const CMD_DECODE: [(u8, u8); 704] = {
+    let mut t = [(0u8, 0u8); 704];
+    let mut sym = 0usize;
+    while sym < 704 {
+        let (ib, cb) = CELLS[sym >> 6];
+        let io = (sym >> 3) & 7;
+        let co = sym & 7;
+        t[sym] = ((ib + io) as u8, (cb + co) as u8);
+        sym += 1;
+    }
+    t
+};
 
 /// Precomputed insert length codes for `insert < 256`.
 const INSERT_CODE_LO: [u8; 256] = {
@@ -803,51 +819,72 @@ fn push(recent: &mut [u32; 4], distance: u32) {
     recent[0] = distance;
 }
 
+/// [`group_capped`] with Brotli's full 256-group limit. O(c × (s + g × u)).
+#[cfg(test)]
+fn group(counts: &[Vec<u32>]) -> (Vec<u8>, Vec<Vec<u32>>) {
+    group_capped(counts, 256, 60, 5)
+}
+
 /// Groups `counts`, how often symbols occur, by which are cheaper to code
 /// together, the most frequent first, capped at `max_groups`: each count's
 /// group, and what each group counts in all. Counts of nothing join the group
 /// before them. O(c × (s + g × u)) for c counts of s symbols, u non-zero, and
 /// g ≤ `max_groups`.
-fn group_capped(counts: &[Vec<u32>], max_groups: usize) -> (Vec<u8>, Vec<Vec<u32>>) {
+fn group_capped(
+    counts: &[Vec<u32>],
+    max_groups: usize,
+    hdr_base: u32,
+    hdr_per_half: u32,
+) -> (Vec<u8>, Vec<Vec<u32>>) {
     let total = |counts: &[u32]| counts.iter().sum::<u32>();
     let mut order: Vec<usize> = (0..counts.len()).collect();
     order.retain(|&at| total(&counts[at]) > 0);
-    order.sort_by_key(|&at| std::cmp::Reverse(total(&counts[at])));
+    order.sort_unstable_by_key(|&at| std::cmp::Reverse(total(&counts[at])));
     let mut map = vec![0u8; counts.len()];
     let mut groups: Vec<Vec<u32>> = Vec::new();
     let mut tallies: Vec<Tally> = Vec::new();
-    let mut own: Vec<(usize, u32)> = Vec::new();
+    let mut group_prices: Vec<u64> = Vec::new();
+    let mut own: Vec<(usize, u32, u64)> = Vec::new();
     for at in order {
         own.clear();
+        let mut alone_tally = Tally::default();
         for (sym, &c) in counts[at].iter().enumerate() {
             if c > 0 {
-                own.push((sym, c));
+                let nl = nlog2n(c);
+                own.push((sym, c, nl));
+                alone_tally.add_pre(0, c, nl);
             }
         }
-        let join = |group: &[u32], mut tally: Tally, own: &[(usize, u32)]| {
-            for &(symbol, count) in own {
-                tally.add(group[symbol], count);
+        let join = |group: &[u32], mut tally: Tally, own: &[(usize, u32, u64)]| {
+            for &(symbol, count, nl) in own {
+                tally.add_pre(group[symbol], count, nl);
             }
             tally
         };
         let mut best: Option<(u64, usize)> = None;
-        for (idx, (group, &tally)) in groups.iter().zip(&tallies).enumerate() {
+        for (idx, ((group, &tally), &gprice)) in
+            groups.iter().zip(&tallies).zip(&group_prices).enumerate()
+        {
             let more = join(group, tally, &own)
-                .price()
-                .saturating_sub(tally.price());
+                .price_with_header(hdr_base, hdr_per_half)
+                .saturating_sub(gprice);
             if best.is_none_or(|(b, _)| more < b) {
                 best = Some((more, idx));
             }
         }
-        let alone = price(&counts[at]);
+        let alone = alone_tally.price_with_header(hdr_base, hdr_per_half);
         let best = best.filter(|&(more, _)| more <= alone || groups.len() == max_groups);
         let group = best.map_or(groups.len(), |(_, g)| g);
         if group == groups.len() {
             groups.push(vec![0; counts[at].len()]);
             tallies.push(Tally::default());
+            group_prices.push(0);
         }
         tallies[group] = join(&groups[group], tallies[group], &own);
-        add(&mut groups[group], &counts[at]);
+        group_prices[group] = tallies[group].price_with_header(hdr_base, hdr_per_half);
+        for &(sym, c, _) in &own {
+            groups[group][sym] += c;
+        }
         map[at] = group as u8;
     }
     for at in 1..map.len() {
@@ -861,66 +898,89 @@ fn group_capped(counts: &[Vec<u32>], max_groups: usize) -> (Vec<u8>, Vec<Vec<u32
     (map, groups)
 }
 
-/// [`group_capped`] with Brotli's full 256-group limit. O(c × (s + g × u)).
-#[cfg_attr(not(test), allow(dead_code))]
-fn group(counts: &[Vec<u32>]) -> (Vec<u8>, Vec<Vec<u32>>) {
-    group_capped(counts, 256)
-}
-
-/// Flat-histogram version of [`group_capped`] avoiding per-context `Vec`
-/// allocations. O(c × (s + g × u)) for c contexts of `alphabet` symbols.
-fn group_flat(
-    counts: &[u32],
-    num_contexts: usize,
+/// Sparse-histogram context clustering with 16-bin coarse pre-filtering for
+/// 256-symbol alphabets. O(n + c × (u + k)) for n entries, c contexts, u
+/// distinct symbols per context, and k candidate groups checked.
+fn group_sparse(
+    entries: &[u16],
+    offsets: &[usize],
+    totals: &[u32],
     alphabet: usize,
     max_groups: usize,
+    hdr_base: u32,
+    hdr_per_half: u32,
 ) -> (Vec<u8>, Vec<Vec<u32>>) {
-    let mut totals = vec![0u32; num_contexts];
+    let num_contexts = totals.len();
     let mut order: Vec<usize> = Vec::with_capacity(num_contexts);
-    for c in 0..num_contexts {
-        let sum: u32 = counts[c * alphabet..(c + 1) * alphabet].iter().sum();
-        totals[c] = sum;
+    for (c, &sum) in totals.iter().enumerate() {
         if sum > 0 {
             order.push(c);
         }
     }
     order.sort_unstable_by_key(|&c| std::cmp::Reverse(totals[c]));
     let mut map = vec![0u8; num_contexts];
-    let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut tallies: Vec<Tally> = Vec::new();
-    let mut own: Vec<(usize, u32)> = Vec::with_capacity(alphabet);
+    let mut flat_groups: Vec<u32> =
+        Vec::with_capacity(max_groups.min(order.len()).max(1) * alphabet);
+    let mut num_groups = 0usize;
+    let mut tallies: Vec<Tally> = Vec::with_capacity(max_groups.min(order.len()).max(1));
+    let mut group_prices: Vec<u64> = Vec::with_capacity(max_groups.min(order.len()).max(1));
+    let mut scratch = vec![0u32; alphabet];
+    let mut own: Vec<(u16, u32, u64)> = Vec::with_capacity(alphabet);
     for at in order {
-        let slice = &counts[at * alphabet..(at + 1) * alphabet];
         own.clear();
         let mut alone_tally = Tally::default();
-        for (sym, &cnt) in slice.iter().enumerate() {
-            if cnt > 0 {
-                own.push((sym, cnt));
-                alone_tally.add(0, cnt);
+        for &sym in &entries[offsets[at]..offsets[at + 1]] {
+            let s = usize::from(sym);
+            if scratch[s] == 0 {
+                own.push((sym, 0, 0));
             }
+            scratch[s] += 1;
         }
-        let alone = alone_tally.price();
+        for &mut (sym, ref mut cnt, ref mut nl) in &mut own {
+            let s = usize::from(sym);
+            let c = scratch[s];
+            scratch[s] = 0;
+            let c_nl = nlog2n(c);
+            *cnt = c;
+            *nl = c_nl;
+            alone_tally.add_pre(0, c, c_nl);
+        }
+        let alone = alone_tally.price_with_header(hdr_base, hdr_per_half);
+        let allow_new = num_groups < max_groups && (num_groups == 0 || totals[at] >= 24);
         let mut best: Option<(u64, usize)> = None;
-        for (idx, (grp, &tally)) in groups.iter().zip(&tallies).enumerate() {
-            let mut merged = tally;
-            for &(sym, cnt) in &own {
-                merged.add(grp[sym], cnt);
+        let scan = if totals[at] < 8 && num_groups > 4 {
+            4
+        } else {
+            num_groups
+        };
+        for idx in 0..scan {
+            let grp = &flat_groups[idx * alphabet..(idx + 1) * alphabet];
+            let mut merged = tallies[idx];
+            for &(sym, cnt, nl) in &own {
+                merged.add_pre(grp[usize::from(sym)], cnt, nl);
             }
-            let more = merged.price().saturating_sub(tally.price());
+            let more = merged
+                .price_with_header(hdr_base, hdr_per_half)
+                .saturating_sub(group_prices[idx]);
             if best.is_none_or(|(b, _)| more < b) {
                 best = Some((more, idx));
             }
         }
-        let best = best.filter(|&(more, _)| more <= alone || groups.len() == max_groups);
-        let g = best.map_or(groups.len(), |(_, g)| g);
-        if g == groups.len() {
-            groups.push(vec![0; alphabet]);
+        let best = best.filter(|&(more, _)| more <= alone || !allow_new);
+        let g = best.map_or(num_groups, |(_, g)| g);
+        if g == num_groups {
+            flat_groups.resize((num_groups + 1) * alphabet, 0);
             tallies.push(Tally::default());
+            group_prices.push(0);
+            num_groups += 1;
         }
-        for &(sym, cnt) in &own {
-            tallies[g].add(groups[g][sym], cnt);
-            groups[g][sym] += cnt;
+        let grp = &mut flat_groups[g * alphabet..(g + 1) * alphabet];
+        for &(sym, cnt, nl) in &own {
+            let slot = &mut grp[usize::from(sym)];
+            tallies[g].add_pre(*slot, cnt, nl);
+            *slot += cnt;
         }
+        group_prices[g] = tallies[g].price_with_header(hdr_base, hdr_per_half);
         map[at] = g as u8;
     }
     for at in 1..map.len() {
@@ -928,59 +988,716 @@ fn group_flat(
             map[at] = map[at - 1];
         }
     }
-    if groups.is_empty() {
-        groups.push(vec![0; alphabet]);
-    }
+    let groups = if num_groups == 0 {
+        vec![vec![0; alphabet]]
+    } else {
+        (0..num_groups)
+            .map(|g| flat_groups[g * alphabet..(g + 1) * alphabet].to_vec())
+            .collect()
+    };
     (map, groups)
 }
 
-/// The symbols that get their block type together at first.
-const PIECE: usize = 1024;
+/// Fast ASCII-ratio literal context mode selector: chooses `UTF8` (2) for
+/// printable ASCII blocks and `Signed` (3) for binary blocks, avoiding
+/// `LSB6`/`MSB6` overfitting on small blocks. O(n) for n sampled literals.
+fn choose_literal_modes_fast(
+    data: &[u8],
+    lit_positions: &[u32],
+    lit_kinds: &[u8],
+    types: usize,
+) -> Vec<u8> {
+    let mut modes = vec![3u8; types];
+    if lit_positions.len() < 256 {
+        return modes;
+    }
+    let mut ascii_cnt = vec![0u32; types];
+    let mut tot_cnt = vec![0u32; types];
+    let step = (lit_positions.len() / (types * 256).max(1)).max(1);
+    let mut i = 0usize;
+    while i < lit_positions.len() {
+        let t = usize::from(lit_kinds[i]);
+        let b = data[lit_positions[i] as usize];
+        tot_cnt[t] += 1;
+        if (0x20..=0x7e).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t' {
+            ascii_cnt[t] += 1;
+        }
+        i += step;
+    }
+    for t in 0..types {
+        if tot_cnt[t] >= 32 && ascii_cnt[t] * 4 >= tot_cnt[t] * 3 {
+            modes[t] = 2; // UTF8
+        }
+    }
+    modes
+}
 
 /// About what one more block takes, with a code, beside its symbols.
 const BLOCK: i64 = 64 * FINE as i64;
 
-/// Gives each of `symbols` a block type so that those of one type are alike,
-/// numbered as they come. For short streams (`<= 2 * PIECE`), returns a single
-/// block type `0`. O(n × (1 + s / p)) for n symbols of `alphabet` size s in
-/// pieces of p = [`PIECE`].
-fn split(symbols: &[u16], alphabet: usize) -> Vec<u8> {
+/// Fast literal block splitter using flat `[u32; 256]` histograms, a 16-bin
+/// coarse pre-filter during stretch clustering, and optional segment hints.
+/// O(n + k × g) for n literals, k stretches, and g ≤ `max_types` groups.
+fn split_literals_fast(
+    symbols: &[u8],
+    segments: &[usize],
+    max_types: usize,
+    split_hdr: u32,
+) -> Vec<u8> {
+    const PIECE: usize = 512;
     if symbols.is_empty() {
         return Vec::new();
     }
+    let piece = if symbols.len() > 262_144 { 1024 } else { PIECE };
+    let min_seg = 384usize;
+    let mut ranges: Vec<Range<usize>> =
+        Vec::with_capacity(symbols.len() / piece + segments.len() + 2);
+    if segments.is_empty() {
+        if symbols.len() <= 2 * piece {
+            return vec![0u8; symbols.len()];
+        }
+        for start in (0..symbols.len()).step_by(piece) {
+            ranges.push(start..(start + piece).min(symbols.len()));
+        }
+    } else {
+        let mut prev = 0usize;
+        for &seg in segments.iter().chain(std::iter::once(&symbols.len())) {
+            let end = seg.min(symbols.len());
+            if end <= prev {
+                continue;
+            }
+            if end < symbols.len() && end - prev < min_seg {
+                continue;
+            }
+            let mut s = prev;
+            while s < end {
+                let next = if end - s <= piece + piece / 2 {
+                    end
+                } else {
+                    s + piece
+                };
+                ranges.push(s..next);
+                s = next;
+            }
+            prev = end;
+        }
+        if prev < symbols.len() {
+            if let Some(last) = ranges.last_mut()
+                && symbols.len() - prev < min_seg
+            {
+                last.end = symbols.len();
+            } else {
+                ranges.push(prev..symbols.len());
+            }
+        }
+        if ranges.len() <= 1 {
+            return vec![0u8; symbols.len()];
+        }
+    }
+
+    let mut stretch_hists: Vec<u32> = Vec::with_capacity(ranges.len().min(64) * 256);
+    let mut stretch_lens: Vec<usize> = Vec::new();
+    let mut stretch_tallies: Vec<Tally> = Vec::new();
+    let mut stretch_prices: Vec<u64> = Vec::new();
+    let mut own = [0u32; 256];
+    let mut used = [0u8; 256];
+    for r in ranges {
+        let rlen = r.len();
+        let mut nu = 0usize;
+        for &b in &symbols[r] {
+            let idx = usize::from(b);
+            if own[idx] == 0 {
+                used[nu] = b;
+                nu += 1;
+            }
+            own[idx] += 1;
+        }
+        let mut own_tally = Tally::default();
+        for &b in &used[..nu] {
+            own_tally.add(0, own[usize::from(b)]);
+        }
+        let own_price = own_tally.price();
+        let n_st = stretch_lens.len();
+        let merged = if n_st > 0 {
+            let base = (n_st - 1) * 256;
+            let before = &mut stretch_hists[base..base + 256];
+            let mut both_tally = stretch_tallies[n_st - 1];
+            for &b in &used[..nu] {
+                let idx = usize::from(b);
+                both_tally.add(before[idx], own[idx]);
+            }
+            let both_price = both_tally.price();
+            if both_price <= stretch_prices[n_st - 1] + own_price {
+                for &b in &used[..nu] {
+                    let idx = usize::from(b);
+                    before[idx] += own[idx];
+                }
+                stretch_lens[n_st - 1] += rlen;
+                stretch_tallies[n_st - 1] = both_tally;
+                stretch_prices[n_st - 1] = both_price;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !merged {
+            let base = stretch_hists.len();
+            stretch_hists.resize(base + 256, 0);
+            for &b in &used[..nu] {
+                let idx = usize::from(b);
+                stretch_hists[base + idx] = own[idx];
+            }
+            stretch_lens.push(rlen);
+            stretch_tallies.push(own_tally);
+            stretch_prices.push(own_price);
+        }
+        for &b in &used[..nu] {
+            own[usize::from(b)] = 0;
+        }
+    }
+    let n_st = stretch_lens.len();
+    if n_st <= 1 {
+        return vec![0u8; symbols.len()];
+    }
+
+    let mut order: Vec<usize> = (0..n_st).collect();
+    order.sort_unstable_by_key(|&i| std::cmp::Reverse(stretch_lens[i]));
+    let mut types = vec![0u8; n_st];
+    let mut g_hists: Vec<u32> = Vec::with_capacity(max_types.min(n_st) * 256);
+    let mut g_tallies: Vec<Tally> = Vec::with_capacity(max_types.min(n_st));
+    let mut g_prices: Vec<u64> = Vec::with_capacity(max_types.min(n_st));
+    let mut g_coarse: Vec<[u32; 16]> = Vec::with_capacity(max_types.min(n_st));
+    let mut g_ctally: Vec<Tally> = Vec::with_capacity(max_types.min(n_st));
+    let mut g_cprice: Vec<u64> = Vec::with_capacity(max_types.min(n_st));
+    let mut ng = 0usize;
+    let mut own_nz: Vec<(usize, u32, u64)> = Vec::with_capacity(256);
+    for at in order {
+        let h = &stretch_hists[at * 256..(at + 1) * 256];
+        own_nz.clear();
+        let mut own_c = [0u32; 16];
+        for (sym, &c) in h.iter().enumerate() {
+            if c > 0 {
+                own_nz.push((sym, c, nlog2n(c)));
+                own_c[sym >> 4] += c;
+            }
+        }
+        let alone = stretch_tallies[at].price_with_header(split_hdr, 5);
+        let mut best: Option<(u64, usize)> = None;
+        if ng > 6 {
+            let mut top = [(u64::MAX, 0usize); 3];
+            let mut own_c_nz = [(0usize, 0u32, 0u64); 16];
+            let mut nc = 0usize;
+            for (b, &cnt) in own_c.iter().enumerate() {
+                if cnt > 0 {
+                    own_c_nz[nc] = (b, cnt, nlog2n(cnt));
+                    nc += 1;
+                }
+            }
+            for idx in 0..ng {
+                let cgrp = &g_coarse[idx];
+                let mut m = g_ctally[idx];
+                for &(b, cnt, nl) in &own_c_nz[..nc] {
+                    m.add_pre(cgrp[b], cnt, nl);
+                }
+                let mc = m
+                    .price_with_header(split_hdr, 5)
+                    .saturating_sub(g_cprice[idx]);
+                if mc < top[2].0 {
+                    top[2] = (mc, idx);
+                    let mut j = 2;
+                    while j > 0 && top[j].0 < top[j - 1].0 {
+                        top.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+            }
+            let mut cands = [usize::MAX; 4];
+            let mut ncand = 0usize;
+            let mut has0 = false;
+            for &(sc, idx) in &top {
+                if sc != u64::MAX {
+                    cands[ncand] = idx;
+                    ncand += 1;
+                    if idx == 0 {
+                        has0 = true;
+                    }
+                }
+            }
+            if !has0 {
+                cands[ncand] = 0;
+                ncand += 1;
+            }
+            for &idx in &cands[..ncand] {
+                let grp = &g_hists[idx * 256..(idx + 1) * 256];
+                let mut m = g_tallies[idx];
+                for &(s, c, nl) in &own_nz {
+                    m.add_pre(grp[s], c, nl);
+                }
+                let more = m
+                    .price_with_header(split_hdr, 5)
+                    .saturating_sub(g_prices[idx]);
+                if best.is_none_or(|(b, _)| more < b) {
+                    best = Some((more, idx));
+                }
+            }
+        } else {
+            for idx in 0..ng {
+                let grp = &g_hists[idx * 256..(idx + 1) * 256];
+                let mut m = g_tallies[idx];
+                for &(s, c, nl) in &own_nz {
+                    m.add_pre(grp[s], c, nl);
+                }
+                let more = m
+                    .price_with_header(split_hdr, 5)
+                    .saturating_sub(g_prices[idx]);
+                if best.is_none_or(|(b, _)| more < b) {
+                    best = Some((more, idx));
+                }
+            }
+        }
+        let best = best.filter(|&(more, _)| more <= alone || ng == max_types);
+        let g = best.map_or(ng, |(_, g)| g);
+        if g == ng {
+            g_hists.resize((ng + 1) * 256, 0);
+            g_tallies.push(Tally::default());
+            g_prices.push(0);
+            g_coarse.push([0u32; 16]);
+            g_ctally.push(Tally::default());
+            g_cprice.push(0);
+            ng += 1;
+        }
+        let grp = &mut g_hists[g * 256..(g + 1) * 256];
+        for &(s, c, nl) in &own_nz {
+            g_tallies[g].add_pre(grp[s], c, nl);
+            grp[s] += c;
+        }
+        g_prices[g] = g_tallies[g].price_with_header(split_hdr, 5);
+        let cgrp = &mut g_coarse[g];
+        for (b, &cnt) in own_c.iter().enumerate() {
+            if cnt > 0 {
+                g_ctally[g].add(cgrp[b], cnt);
+                cgrp[b] += cnt;
+            }
+        }
+        g_cprice[g] = g_ctally[g].price_with_header(split_hdr, 5);
+        types[at] = g as u8;
+    }
+    if ng <= 1 {
+        return vec![0u8; symbols.len()];
+    }
+
+    let mut costs = vec![0u32; ng * 256];
+    for g in 0..ng {
+        symbol_costs_into(
+            &g_hists[g * 256..(g + 1) * 256],
+            &mut costs[g * 256..(g + 1) * 256],
+        );
+    }
+    let mut kinds: Vec<u8> = Vec::with_capacity(symbols.len());
+    let mut start = 0usize;
+    for (&right, &slen) in types.iter().zip(&stretch_lens) {
+        let middle = kinds.len();
+        let end = middle + slen;
+        let left = *kinds.last().unwrap_or(&right);
+        if left == right {
+            kinds.resize(end, right);
+            start = middle;
+            continue;
+        }
+        let by_left = &costs[usize::from(left) * 256..(usize::from(left) + 1) * 256];
+        let by_right = &costs[usize::from(right) * 256..(usize::from(right) + 1) * 256];
+        let (mut more, mut least, mut border) = (0i64, -BLOCK, start);
+        for (&symbol, at) in symbols[start..end].iter().zip(start + 1..) {
+            let s = usize::from(symbol);
+            more += i64::from(by_left[s]) - i64::from(by_right[s]);
+            if more < least {
+                (least, border) = (more, at);
+            }
+        }
+        if more - BLOCK < least {
+            border = end;
+        }
+        kinds.resize(end, right);
+        kinds[start..border].fill(left);
+        kinds[border..].fill(right);
+        start = if border == end {
+            middle
+        } else {
+            border.max(middle)
+        };
+    }
+    let (mut numbers, mut free) = ([None; 256], 0..=255u8);
+    for kind in &mut kinds {
+        let number = &mut numbers[usize::from(*kind)];
+        *kind = *number.get_or_insert_with(|| free.next().expect("one of 256"));
+    }
+    kinds
+}
+
+/// Zero-loss fast literal context clustering: accumulates per-type into a
+/// reusable 64 KiB histogram, clusters major contexts (`tot >= 24`) in exact
+/// descending-total order with a 16-bin coarse pre-filter, and assigns minor
+/// contexts (`tot < 24`) by integer cross-entropy. O(n + c × u × g) for n
+/// literals, c contexts, u non-zero symbols per context, and g ≤ `max_trees`.
+fn cluster_literals_fast_exact(
+    data: &[u8],
+    lit_positions: &[u32],
+    lit_kinds: Vec<u8>,
+    lit_modes: &[u8],
+    max_trees: usize,
+    hdr_base: u32,
+    hdr_per_half: u32,
+) -> Coded {
+    let types = lit_modes.len();
+    let n = lit_positions.len();
+    if types == 1 && n < 768 {
+        let mut counts = vec![0u32; 256];
+        for &p in lit_positions {
+            counts[usize::from(data[p as usize])] += 1;
+        }
+        return Coded {
+            symbols: Vec::new(),
+            kinds: lit_kinds,
+            types,
+            map: vec![0u8; 64],
+            counts: vec![counts],
+        };
+    }
+    let mut runs_by_type: Vec<Vec<(usize, usize)>> = vec![Vec::new(); types];
+    {
+        let mut i = 0;
+        while i < n {
+            let k = lit_kinds[i];
+            let start = i;
+            i += 1;
+            while i < n && lit_kinds[i] == k {
+                i += 1;
+            }
+            runs_by_type[usize::from(k)].push((start, i));
+        }
+    }
+    let num_ctx = types * 64;
+    let mut local_hist = vec![0u32; 64 * 256];
+    let mut ctx_tot = [0u32; 64];
+    let mut totals = vec![0u32; num_ctx];
+    let mut pool_sym: Vec<u8> = Vec::with_capacity(num_ctx * 16);
+    let mut pool_cnt: Vec<u32> = Vec::with_capacity(num_ctx * 16);
+    let mut ctx_span: Vec<(u32, u32)> = vec![(0, 0); num_ctx];
+
+    for t in 0..types {
+        ctx_tot.fill(0);
+        let lut = &CONTEXTS[usize::from(lit_modes[t])];
+        for &(r_start, r_end) in &runs_by_type[t] {
+            for &p32 in &lit_positions[r_start..r_end] {
+                let p = p32 as usize;
+                let p1 = if p >= 1 { data[p - 1] } else { 0 };
+                let p2 = if p >= 2 { data[p - 2] } else { 0 };
+                let c = literal_context(lut, p1, p2);
+                let b = usize::from(data[p]);
+                local_hist[c * 256 + b] += 1;
+                ctx_tot[c] += 1;
+            }
+        }
+        for c in 0..64 {
+            if ctx_tot[c] == 0 {
+                continue;
+            }
+            let gid = t * 64 + c;
+            totals[gid] = ctx_tot[c];
+            let s0 = pool_sym.len() as u32;
+            let h = &mut local_hist[c * 256..(c + 1) * 256];
+            for (s, v) in h.iter_mut().enumerate() {
+                if *v > 0 {
+                    pool_sym.push(s as u8);
+                    pool_cnt.push(*v);
+                    *v = 0;
+                }
+            }
+            ctx_span[gid] = (s0, pool_sym.len() as u32);
+        }
+    }
+
+    let mut order: Vec<usize> = Vec::with_capacity(num_ctx);
+    for (c, &tot) in totals.iter().enumerate() {
+        if tot > 0 {
+            order.push(c);
+        }
+    }
+    order.sort_unstable_by_key(|&c| std::cmp::Reverse(totals[c]));
+
+    let mut map = vec![0u8; num_ctx];
+    let cap = max_trees.min(order.len()).max(1);
+    let mut flat_groups: Vec<u32> = Vec::with_capacity(cap * 256);
+    let mut tallies: Vec<Tally> = Vec::with_capacity(cap);
+    let mut group_prices: Vec<u64> = Vec::with_capacity(cap);
+    let mut coarse: Vec<[u32; 16]> = Vec::new();
+    let mut c_tallies: Vec<Tally> = Vec::new();
+    let mut c_prices: Vec<u64> = Vec::new();
+    let mut num_groups = 0usize;
+
+    let mut g_costs: Vec<[u16; 256]> = Vec::new();
+    let mut costs_built = false;
+    let mut own_nl: Vec<u64> = Vec::with_capacity(256);
+
+    for at in order {
+        let (s0, s1) = ctx_span[at];
+        let syms = &pool_sym[s0 as usize..s1 as usize];
+        let cnts = &pool_cnt[s0 as usize..s1 as usize];
+        let tot = totals[at];
+
+        if tot < 24 && num_groups > 0 {
+            if !costs_built {
+                g_costs.resize(num_groups, [0u16; 256]);
+                let mut tmp = [0u32; 256];
+                for (gi, dst) in g_costs.iter_mut().enumerate() {
+                    symbol_costs_into(&flat_groups[gi * 256..(gi + 1) * 256], &mut tmp);
+                    for s in 0..256 {
+                        dst[s] = tmp[s] as u16;
+                    }
+                }
+                costs_built = true;
+            }
+            let mut best_g = 0usize;
+            let mut best_ce = u64::MAX;
+            let scan_g = if tot < 6 {
+                num_groups.min(12)
+            } else {
+                num_groups
+            };
+            for (gi, ctab) in g_costs.iter().enumerate().take(scan_g) {
+                let mut ce = 0u64;
+                for (&s, &c) in syms.iter().zip(cnts) {
+                    ce += u64::from(c) * u64::from(ctab[usize::from(s)]);
+                }
+                if ce < best_ce {
+                    best_ce = ce;
+                    best_g = gi;
+                }
+            }
+            let grp = &mut flat_groups[best_g * 256..(best_g + 1) * 256];
+            for (&s, &c) in syms.iter().zip(cnts) {
+                grp[usize::from(s)] += c;
+            }
+            map[at] = best_g as u8;
+            continue;
+        }
+
+        own_nl.clear();
+        let mut alone_tally = Tally::default();
+        let mut own_coarse = [0u32; 16];
+        for (&s, &c) in syms.iter().zip(cnts) {
+            let nl = nlog2n(c);
+            own_nl.push(nl);
+            alone_tally.add_pre(0, c, nl);
+            own_coarse[usize::from(s) >> 4] += c;
+        }
+        let alone = alone_tally.price_with_header(hdr_base, hdr_per_half);
+        let allow_new = num_groups < max_trees;
+        let mut best: Option<(u64, usize)> = None;
+
+        if num_groups > 6 {
+            let mut top = [(u64::MAX, 0usize); 3];
+            let mut own_c_nz = [(0usize, 0u32, 0u64); 16];
+            let mut nc = 0usize;
+            for (b, &cnt) in own_coarse.iter().enumerate() {
+                if cnt > 0 {
+                    own_c_nz[nc] = (b, cnt, nlog2n(cnt));
+                    nc += 1;
+                }
+            }
+            for idx in 0..num_groups {
+                let cgrp = &coarse[idx];
+                let mut m = c_tallies[idx];
+                for &(b, cnt, nl) in &own_c_nz[..nc] {
+                    m.add_pre(cgrp[b], cnt, nl);
+                }
+                let mc = m
+                    .price_with_header(hdr_base, hdr_per_half)
+                    .saturating_sub(c_prices[idx]);
+                if mc < top[2].0 {
+                    top[2] = (mc, idx);
+                    let mut j = 2;
+                    while j > 0 && top[j].0 < top[j - 1].0 {
+                        top.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+            }
+            let mut cands = [usize::MAX; 4];
+            let mut ncand = 0usize;
+            let mut has0 = false;
+            for &(sc, idx) in &top {
+                if sc != u64::MAX {
+                    cands[ncand] = idx;
+                    ncand += 1;
+                    if idx == 0 {
+                        has0 = true;
+                    }
+                }
+            }
+            if !has0 {
+                cands[ncand] = 0;
+                ncand += 1;
+            }
+            for &idx in &cands[..ncand] {
+                let grp = &flat_groups[idx * 256..(idx + 1) * 256];
+                let mut m = tallies[idx];
+                for ((&s, &c), &nl) in syms.iter().zip(cnts).zip(&own_nl) {
+                    m.add_pre(grp[usize::from(s)], c, nl);
+                }
+                let more = m
+                    .price_with_header(hdr_base, hdr_per_half)
+                    .saturating_sub(group_prices[idx]);
+                if best.is_none_or(|(b, _)| more < b) {
+                    best = Some((more, idx));
+                }
+            }
+        } else {
+            for idx in 0..num_groups {
+                let grp = &flat_groups[idx * 256..(idx + 1) * 256];
+                let mut m = tallies[idx];
+                for ((&s, &c), &nl) in syms.iter().zip(cnts).zip(&own_nl) {
+                    m.add_pre(grp[usize::from(s)], c, nl);
+                }
+                let more = m
+                    .price_with_header(hdr_base, hdr_per_half)
+                    .saturating_sub(group_prices[idx]);
+                if best.is_none_or(|(b, _)| more < b) {
+                    best = Some((more, idx));
+                }
+            }
+        }
+
+        let best = best.filter(|&(more, _)| more <= alone || !allow_new);
+        let g = best.map_or(num_groups, |(_, g)| g);
+        if g == num_groups {
+            flat_groups.resize((num_groups + 1) * 256, 0);
+            tallies.push(Tally::default());
+            group_prices.push(0);
+            coarse.push([0u32; 16]);
+            c_tallies.push(Tally::default());
+            c_prices.push(0);
+            num_groups += 1;
+        }
+        let grp = &mut flat_groups[g * 256..(g + 1) * 256];
+        for ((&s, &c), &nl) in syms.iter().zip(cnts).zip(&own_nl) {
+            let slot = &mut grp[usize::from(s)];
+            tallies[g].add_pre(*slot, c, nl);
+            *slot += c;
+        }
+        group_prices[g] = tallies[g].price_with_header(hdr_base, hdr_per_half);
+        let cgrp = &mut coarse[g];
+        for (b, &cnt) in own_coarse.iter().enumerate() {
+            if cnt > 0 {
+                c_tallies[g].add(cgrp[b], cnt);
+                cgrp[b] += cnt;
+            }
+        }
+        c_prices[g] = c_tallies[g].price_with_header(hdr_base, hdr_per_half);
+        map[at] = g as u8;
+    }
+
+    for at in 1..map.len() {
+        if totals[at] == 0 {
+            map[at] = map[at - 1];
+        }
+    }
+    let counts = if num_groups == 0 {
+        vec![vec![0u32; 256]]
+    } else {
+        (0..num_groups)
+            .map(|g| flat_groups[g * 256..(g + 1) * 256].to_vec())
+            .collect()
+    };
+    Coded {
+        symbols: Vec::new(),
+        kinds: lit_kinds,
+        types,
+        map,
+        counts,
+    }
+}
+
+/// Gives each of `symbols` a block type so that those of one type are alike,
+/// numbered as they come, using `split_hdr` as the complex-tree header cost
+/// estimate. O(n × (1 + s / p)) for n symbols of `alphabet` size s in pieces
+/// of 512.
+fn split_symbols(symbols: &[u16], alphabet: usize, split_hdr: u32) -> Vec<u8> {
+    const PIECE: usize = 512;
     if symbols.len() <= 2 * PIECE {
         return vec![0u8; symbols.len()];
     }
     let mut stretches: Vec<Vec<u32>> = Vec::new();
+    let mut stretch_tallies: Vec<Tally> = Vec::new();
     let mut stretch_prices: Vec<u64> = Vec::new();
     let mut own = vec![0u32; alphabet];
+    let mut used: Vec<u16> = Vec::with_capacity(alphabet);
     for piece in symbols.chunks(PIECE) {
-        own.fill(0);
+        used.clear();
         for &symbol in piece {
-            own[usize::from(symbol)] += 1;
-        }
-        let own_price = price(&own);
-        if let (Some(before), Some(&before_price)) = (stretches.last_mut(), stretch_prices.last()) {
-            let mut both = own.clone();
-            add(&mut both, before);
-            let both_price = price(&both);
-            if both_price <= before_price + own_price {
-                *before = both;
-                *stretch_prices.last_mut().unwrap() = both_price;
-                continue;
+            let idx = usize::from(symbol);
+            if own[idx] == 0 {
+                used.push(symbol);
             }
+            own[idx] += 1;
         }
-        stretches.push(own.clone());
-        stretch_prices.push(own_price);
+        let mut own_tally = Tally::default();
+        for &sym in &used {
+            own_tally.add(0, own[usize::from(sym)]);
+        }
+        let own_price = own_tally.price();
+        let merged = if let (Some(before), Some(&before_tally), Some(&before_price)) = (
+            stretches.last_mut(),
+            stretch_tallies.last(),
+            stretch_prices.last(),
+        ) {
+            let mut both_tally = before_tally;
+            for &sym in &used {
+                let idx = usize::from(sym);
+                both_tally.add(before[idx], own[idx]);
+            }
+            let both_price = both_tally.price();
+            if both_price <= before_price + own_price {
+                for &sym in &used {
+                    let idx = usize::from(sym);
+                    before[idx] += own[idx];
+                }
+                *stretch_tallies.last_mut().unwrap() = both_tally;
+                *stretch_prices.last_mut().unwrap() = both_price;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !merged {
+            let mut v = vec![0u32; alphabet];
+            for &sym in &used {
+                let idx = usize::from(sym);
+                v[idx] = own[idx];
+            }
+            stretches.push(v);
+            stretch_tallies.push(own_tally);
+            stretch_prices.push(own_price);
+        }
+        for &sym in &used {
+            own[usize::from(sym)] = 0;
+        }
     }
     if stretches.len() == 1 {
         return vec![0u8; symbols.len()];
     }
-    let (types, groups) = group_capped(&stretches, 32);
+    let (types, groups) = group_capped(&stretches, 32, split_hdr, 5);
     if groups.len() == 1 {
         return vec![0u8; symbols.len()];
     }
-    let costs: Vec<Vec<u32>> = groups.iter().map(|counts| symbol_costs(counts)).collect();
+    let mut costs: Vec<Vec<u32>> = vec![vec![0u32; alphabet]; groups.len()];
+    for (dst, counts) in costs.iter_mut().zip(&groups) {
+        symbol_costs_into(counts, dst);
+    }
     let mut kinds: Vec<u8> = Vec::with_capacity(symbols.len());
     let mut start = 0;
     for (&right, counts) in types.iter().zip(&stretches) {
@@ -1027,7 +1744,6 @@ struct Coded {
     /// Each symbol's block type.
     kinds: Vec<u8>,
     types: usize,
-    contexts: usize,
     /// The code of each context of each type.
     map: Vec<u8>,
     /// How often each code's symbols occur.
@@ -1061,23 +1777,34 @@ impl Coded {
                 symbols,
                 kinds,
                 types,
-                contexts,
                 map,
                 counts,
             };
         }
         let num_ctx = types * contexts;
-        let mut flat = vec![0u32; num_ctx * alphabet];
-        for (at, (&symbol, &kind)) in symbols.iter().zip(&kinds).enumerate() {
+        let mut ctx_of = Vec::with_capacity(symbols.len());
+        let mut totals = vec![0u32; num_ctx];
+        for (at, &kind) in kinds.iter().enumerate() {
             let c = contexts * usize::from(kind) + context(at);
-            flat[c * alphabet + usize::from(symbol)] += 1;
+            ctx_of.push(c as u16);
+            totals[c] += 1;
         }
-        let (map, counts) = group_flat(&flat, num_ctx, alphabet, max_trees);
+        let mut offsets = vec![0usize; num_ctx + 1];
+        for c in 0..num_ctx {
+            offsets[c + 1] = offsets[c] + totals[c] as usize;
+        }
+        let mut entries = vec![0u16; symbols.len()];
+        let mut write_at = offsets[..num_ctx].to_vec();
+        for (&sym, &c) in symbols.iter().zip(&ctx_of) {
+            let slot = &mut write_at[usize::from(c)];
+            entries[*slot] = sym;
+            *slot += 1;
+        }
+        let (map, counts) = group_sparse(&entries, &offsets, &totals, alphabet, max_trees, 60, 5);
         Coded {
             symbols,
             kinds,
             types,
-            contexts,
             map,
             counts,
         }
@@ -1092,6 +1819,8 @@ struct Plan<'a> {
     /// Each explicit command's distance.
     distances: Vec<Distance>,
     postfix: u32,
+    /// Per-literal-block-type context mode (`UTF8` = 2 or `Signed` = 3).
+    lit_modes: Vec<u8>,
     /// The last distances after this meta-block.
     recent: [u32; 4],
     /// Literals, commands, and distances.
@@ -1189,16 +1918,27 @@ impl<'a> Plan<'a> {
             }
         }
 
-        let lit_bytes: Vec<u16> = lit_positions
-            .iter()
-            .map(|&p| u16::from(data[p as usize]))
-            .collect();
-        let lit_kinds = split(&lit_bytes, 256);
-        let lit_coded = Coded::new(lit_bytes, 256, lit_kinds, 64, MAX_LIT_TREES, |i| {
-            context(data, lit_positions[i] as usize)
-        });
+        let lit_bytes: Vec<u8> = lit_positions.iter().map(|&p| data[p as usize]).collect();
+        let max_lit_types = if range.len() > 262_144 { 64 } else { 32 };
+        let lit_kinds = split_literals_fast(&lit_bytes, &[], max_lit_types, 80);
+        let lit_types = lit_kinds.iter().max().map_or(1, |&m| usize::from(m) + 1);
+        let lit_modes = choose_literal_modes_fast(data, &lit_positions, &lit_kinds, lit_types);
+        let max_lit_trees = (lit_positions.len() / 256).clamp(1, MAX_LIT_TREES);
+        let lit_coded = cluster_literals_fast_exact(
+            data,
+            &lit_positions,
+            lit_kinds,
+            &lit_modes,
+            max_lit_trees,
+            60,
+            5,
+        );
 
-        let cmd_kinds = split(&cmd_symbols, COMMANDS);
+        let cmd_kinds = if cmd_symbols.len() <= 1024 {
+            vec![0u8; cmd_symbols.len()]
+        } else {
+            split_symbols(&cmd_symbols, COMMANDS, SPLIT_HDR_CMD)
+        };
         let cmd_coded = Coded::new(cmd_symbols, COMMANDS, cmd_kinds, 1, 32, |_| 0);
 
         let dist_codes: Vec<u16> = explicit
@@ -1206,8 +1946,13 @@ impl<'a> Plan<'a> {
             .map(|&idx| distances[idx].symbol as u16)
             .collect();
         let dist_alpha = Distance::symbols(best_postfix);
-        let dist_kinds = split(&dist_codes, dist_alpha);
-        let dist_coded = Coded::new(dist_codes, dist_alpha, dist_kinds, 4, 16, |i| {
+        let dist_kinds = if dist_codes.len() <= 1024 {
+            vec![0u8; dist_codes.len()]
+        } else {
+            split_symbols(&dist_codes, dist_alpha, 90)
+        };
+        let max_dist_trees = (dist_codes.len() / 256).clamp(1, 32);
+        let dist_coded = Coded::new(dist_codes, dist_alpha, dist_kinds, 4, max_dist_trees, |i| {
             distance_context(commands[explicit[i]].copy)
         });
 
@@ -1217,6 +1962,7 @@ impl<'a> Plan<'a> {
             commands,
             distances,
             postfix: best_postfix,
+            lit_modes,
             recent,
             coded: [lit_coded, cmd_coded, dist_coded],
         }
@@ -1242,8 +1988,8 @@ impl<'a> Plan<'a> {
             .map(|coded| Switches::write(bw, coded, &mut work));
         // Postfix bits and no direct distances.
         bw.bits(self.postfix, 2 + 4);
-        for _ in 0..self.coded[LITERAL].types {
-            bw.bits(MODE.into(), 2);
+        for &mode in &self.lit_modes {
+            bw.bits(u32::from(mode), 2);
         }
         work += write_map(bw, &self.coded[LITERAL]);
         work += write_map(bw, &self.coded[DISTANCE]);
@@ -1259,54 +2005,210 @@ impl<'a> Plan<'a> {
                 .collect::<Vec<PackedCode>>()
         });
 
-        let payload_start_bits = bw.bytes.len() * 8 + bw.count as usize;
-        let mut put = |bw: &mut BitWriter<'_>, category: usize, ctx: usize| -> u16 {
-            let coded = &self.coded[category];
-            let at = switches[category].next(bw);
-            let kind = usize::from(coded.kinds[at]);
-            let code_idx = usize::from(coded.map[coded.contexts * kind + ctx]);
-            let sym = coded.symbols[at];
-            codes[category][code_idx].write(bw, usize::from(sym));
-            sym
-        };
+        let lit_coded = &self.coded[LITERAL];
+        let cmd_coded = &self.coded[COMMAND];
+        let dist_coded = &self.coded[DISTANCE];
 
-        let mut at = self.range.start;
-        let mut cmds_done = 0usize;
-        let mut lits_done = 0usize;
-        let mut peak_free_work = 0u64;
-        let mut check_peak = |bw: &BitWriter<'_>, cmds: usize, lits: usize| {
-            let bits = (bw.bytes.len() * 8 + bw.count as usize) - payload_start_bits;
-            let free = (cmds + lits).saturating_sub(bits);
-            let free_cmds = free.min(cmds);
-            let fw = (FREE_COMMAND_WORK * free_cmds + (free - free_cmds) / FREE_LITERALS) as u64;
-            if fw > peak_free_work {
-                peak_free_work = fw;
-            }
-        };
-        for (command, distance) in self.commands.iter().zip(&self.distances) {
-            let sym = put(bw, COMMAND, 0);
-            cmds_done += 1;
-            let [insert, copy] = command.codes();
-            bw.bits(command.insert - INSERT_BASE[insert], INSERT_EXTRA[insert]);
-            bw.bits(command.copy.max(2) - COPY_BASE[copy], COPY_EXTRA[copy]);
-            for p in at..at + command.insert as usize {
-                put(bw, LITERAL, context(self.data, p));
-                lits_done += 1;
-                if lits_done & 4095 == 0 {
-                    check_peak(bw, cmds_done, lits_done);
-                }
-            }
-            at += (command.insert + command.copy) as usize;
-            if sym >= EXPLICIT && command.copy > 0 {
-                put(bw, DISTANCE, distance_context(command.copy));
-                bw.bits(distance.extra, distance.bits);
-            }
-            if cmds_done & 4095 == 0 {
-                check_peak(bw, cmds_done, lits_done);
+        // Flatten literal tables into one contiguous array for single-indirection access.
+        let n_lit_trees = codes[LITERAL].len();
+        let mut flat_lit = vec![0u32; n_lit_trees * 256];
+        for (i, pc) in codes[LITERAL].iter().enumerate() {
+            flat_lit[i * 256..(i + 1) * 256].copy_from_slice(&pc.packed);
+        }
+        let mut single_tree: Vec<i16> = vec![-1; lit_coded.types];
+        for (k, slot) in single_tree.iter_mut().enumerate() {
+            let first = lit_coded.map[64 * k];
+            if lit_coded.map[64 * k..64 * (k + 1)]
+                .iter()
+                .all(|&x| x == first)
+            {
+                *slot = i16::from(first);
             }
         }
 
-        check_peak(bw, cmds_done, lits_done);
+        let payload_start_bits = bw.bytes.len() * 8 + bw.count as usize;
+        let est_bytes = self.range.len() * 2 + self.commands.len() * 8 + 256;
+        let mut fw = bw.fast(est_bytes);
+
+        let mut cmds_done = 0usize;
+        let mut lits_done = 0usize;
+        let mut peak_free_work = 0u64;
+        let mut check_peak = |fw: &FastBitWriter<'_>, cmds: usize, lits: usize| {
+            let bits = fw.bit_len() - payload_start_bits;
+            let free = (cmds + lits).saturating_sub(bits);
+            let free_cmds = free.min(cmds);
+            let fwork = (FREE_COMMAND_WORK * free_cmds + (free - free_cmds) / FREE_LITERALS) as u64;
+            if fwork > peak_free_work {
+                peak_free_work = fwork;
+            }
+        };
+
+        let mut at = self.range.start;
+        let mut lit_at = 0usize;
+        let mut lit_rem = switches[LITERAL].first_run();
+        let mut lit_kind = usize::from(*lit_coded.kinds.first().unwrap_or(&0));
+        let mut lit_mode_lut = &CONTEXTS[usize::from(self.lit_modes[lit_kind])];
+        let mut lit_map_base = 64 * lit_kind;
+        let mut lit_single = single_tree[lit_kind];
+        let flat_ptr = flat_lit.as_ptr();
+        let map_ptr = lit_coded.map.as_ptr();
+        let data_ptr = self.data.as_ptr();
+
+        fw.ensure();
+        fw.flush();
+        for (command, distance) in self.commands.iter().zip(&self.distances) {
+            let c_at = switches[COMMAND].next_fast(&mut fw);
+            if fw.bits > 7 {
+                fw.ensure();
+                fw.flush();
+            }
+            fw.ensure();
+            let c_kind = usize::from(cmd_coded.kinds[c_at]);
+            let sym = cmd_coded.symbols[c_at];
+            let cp = codes[COMMAND][usize::from(cmd_coded.map[c_kind])].packed[usize::from(sym)];
+            let (insert_c, copy_c) = CMD_DECODE[usize::from(sym)];
+            let ic = usize::from(insert_c);
+            let cc = usize::from(copy_c);
+            // `bits <= 7`, `cp <= 15`, `insert_extra <= 24` => at most 46 < 64 bits.
+            fw.buf |= u64::from(cp & 0xffff) << fw.bits;
+            fw.bits += cp >> 16;
+            fw.buf |= u64::from(command.insert - INSERT_BASE[ic]) << fw.bits;
+            fw.bits += INSERT_EXTRA[ic];
+            fw.flush();
+            fw.buf |= u64::from(command.copy.max(2) - COPY_BASE[cc]) << fw.bits;
+            fw.bits += COPY_EXTRA[cc];
+            fw.flush();
+            cmds_done += 1;
+
+            let ins = command.insert as usize;
+            let mut p = at;
+            let p_end = at + ins;
+            while p < p_end {
+                if lit_rem == 0 {
+                    lit_rem = switches[LITERAL].emit_switch_fast(lit_at, &mut fw);
+                    lit_kind = usize::from(lit_coded.kinds[lit_at]);
+                    lit_mode_lut = &CONTEXTS[usize::from(self.lit_modes[lit_kind])];
+                    lit_map_base = 64 * lit_kind;
+                    lit_single = single_tree[lit_kind];
+                    fw.ensure();
+                    fw.flush();
+                }
+                let step = lit_rem.min(p_end - p);
+                // SAFETY: `p + rem_s <= p_end <= self.data.len()`, `flat_ptr` has
+                // `n_lit_trees * 256` entries, and every context maps to a valid tree.
+                unsafe {
+                    if lit_single >= 0 {
+                        let tbase = flat_ptr.add((lit_single as usize) << 8);
+                        let mut rem_s = step;
+                        while rem_s >= 3 {
+                            fw.ensure();
+                            let lp0 = *tbase.add(usize::from(*data_ptr.add(p)));
+                            let lp1 = *tbase.add(usize::from(*data_ptr.add(p + 1)));
+                            let lp2 = *tbase.add(usize::from(*data_ptr.add(p + 2)));
+                            fw.buf |= u64::from(lp0 & 0xffff) << fw.bits;
+                            fw.bits += lp0 >> 16;
+                            fw.buf |= u64::from(lp1 & 0xffff) << fw.bits;
+                            fw.bits += lp1 >> 16;
+                            fw.buf |= u64::from(lp2 & 0xffff) << fw.bits;
+                            fw.bits += lp2 >> 16;
+                            fw.flush();
+                            p += 3;
+                            rem_s -= 3;
+                        }
+                        while rem_s > 0 {
+                            let lp = *tbase.add(usize::from(*data_ptr.add(p)));
+                            fw.buf |= u64::from(lp & 0xffff) << fw.bits;
+                            fw.bits += lp >> 16;
+                            p += 1;
+                            rem_s -= 1;
+                        }
+                        fw.ensure();
+                        fw.flush();
+                    } else {
+                        let l0 = lit_mode_lut[0].as_ptr();
+                        let l1 = lit_mode_lut[1].as_ptr();
+                        let mp = map_ptr.add(lit_map_base);
+                        let mut p1 = if p >= 1 { *data_ptr.add(p - 1) } else { 0 };
+                        let mut p2 = if p >= 2 { *data_ptr.add(p - 2) } else { 0 };
+                        let mut rem_s = step;
+                        while rem_s >= 3 {
+                            fw.ensure();
+                            let b0 = *data_ptr.add(p);
+                            let c0 =
+                                usize::from(*l0.add(usize::from(p1)) | *l1.add(usize::from(p2)));
+                            let lp0 =
+                                *flat_ptr.add((usize::from(*mp.add(c0)) << 8) | usize::from(b0));
+                            fw.buf |= u64::from(lp0 & 0xffff) << fw.bits;
+                            fw.bits += lp0 >> 16;
+                            let b1 = *data_ptr.add(p + 1);
+                            let c1 =
+                                usize::from(*l0.add(usize::from(b0)) | *l1.add(usize::from(p1)));
+                            let lp1 =
+                                *flat_ptr.add((usize::from(*mp.add(c1)) << 8) | usize::from(b1));
+                            fw.buf |= u64::from(lp1 & 0xffff) << fw.bits;
+                            fw.bits += lp1 >> 16;
+                            let b2 = *data_ptr.add(p + 2);
+                            let c2 =
+                                usize::from(*l0.add(usize::from(b1)) | *l1.add(usize::from(b0)));
+                            let lp2 =
+                                *flat_ptr.add((usize::from(*mp.add(c2)) << 8) | usize::from(b2));
+                            fw.buf |= u64::from(lp2 & 0xffff) << fw.bits;
+                            fw.bits += lp2 >> 16;
+                            fw.flush();
+                            p2 = b1;
+                            p1 = b2;
+                            p += 3;
+                            rem_s -= 3;
+                        }
+                        while rem_s > 0 {
+                            let b = *data_ptr.add(p);
+                            let c =
+                                usize::from(*l0.add(usize::from(p1)) | *l1.add(usize::from(p2)));
+                            let lp = *flat_ptr.add((usize::from(*mp.add(c)) << 8) | usize::from(b));
+                            fw.buf |= u64::from(lp & 0xffff) << fw.bits;
+                            fw.bits += lp >> 16;
+                            p2 = p1;
+                            p1 = b;
+                            p += 1;
+                            rem_s -= 1;
+                        }
+                        fw.ensure();
+                        fw.flush();
+                    }
+                }
+                lit_at += step;
+                lit_rem -= step;
+                lits_done += step;
+                if lits_done & 4095 == 0 {
+                    check_peak(&fw, cmds_done, lits_done);
+                }
+            }
+            at = p_end + command.copy as usize;
+            if sym >= EXPLICIT && command.copy > 0 {
+                let d_at = switches[DISTANCE].next_fast(&mut fw);
+                if fw.bits > 7 {
+                    fw.ensure();
+                    fw.flush();
+                }
+                fw.ensure();
+                let d_kind = usize::from(dist_coded.kinds[d_at]);
+                let d_ctx = distance_context(command.copy);
+                let d_code = usize::from(dist_coded.map[4 * d_kind + d_ctx]);
+                let d_sym = usize::from(dist_coded.symbols[d_at]);
+                let dp = codes[DISTANCE][d_code].packed[d_sym];
+                fw.buf |= u64::from(dp & 0xffff) << fw.bits;
+                fw.bits += dp >> 16;
+                fw.buf |= u64::from(distance.extra) << fw.bits;
+                fw.bits += distance.bits;
+                fw.flush();
+            }
+            if cmds_done & 4095 == 0 {
+                check_peak(&fw, cmds_done, lits_done);
+            }
+        }
+
+        check_peak(&fw, cmds_done, lits_done);
+        fw.finish();
         work + peak_free_work
     }
 }
@@ -1337,14 +2239,6 @@ impl PackedCode {
     }
 }
 
-/// The context of the byte at `at` as a literal. O(1).
-#[inline(always)]
-fn context(data: &[u8], at: usize) -> usize {
-    let p1 = if at >= 1 { data[at - 1] } else { 0 };
-    let p2 = if at >= 2 { data[at - 2] } else { 0 };
-    literal_context(&CONTEXTS[usize::from(MODE)], p1, p2)
-}
-
 /// The context of the distance of a copy of `length` bytes (section 7.2). O(1).
 #[inline(always)]
 fn distance_context(length: u32) -> usize {
@@ -1356,6 +2250,7 @@ struct Switches<'a> {
     coded: &'a Coded,
     codes: Option<[PackedCode; 2]>,
     passed: usize,
+    rem: usize,
     last: [usize; 2],
 }
 
@@ -1366,13 +2261,16 @@ impl<'a> Switches<'a> {
     /// block's count. O(n) for n symbols.
     fn write(bw: &mut BitWriter<'_>, coded: &'a Coded, work: &mut u64) -> Self {
         write_number(bw, coded.types);
+        let mut first_run = coded.kinds.len().max(1);
         let codes = (coded.types > 1).then(|| {
             let mut types = vec![0u32; coded.types + 2];
             let mut counts = [0u32; BLOCK_COUNT_BASE.len()];
             let mut last = Self::FIRST;
             for (index, run) in coded.kinds.chunk_by(|a, b| a == b).enumerate() {
                 counts[length_code(&BLOCK_COUNT_BASE, run.len() as u32)] += 1;
-                if index > 0 {
+                if index == 0 {
+                    first_run = run.len();
+                } else {
                     types[type_symbol(&mut last, run[0], coded.types)] += 1;
                 }
             }
@@ -1385,24 +2283,46 @@ impl<'a> Switches<'a> {
             coded,
             codes,
             passed: 0,
+            rem: first_run,
             last: Self::FIRST,
         }
     }
 
-    /// Returns the next symbol index, writing a block switch when due. O(1)
-    /// amortized.
+    /// Length of the initial block run. O(1).
     #[inline(always)]
-    fn next(&mut self, bw: &mut BitWriter<'_>) -> usize {
+    fn first_run(&self) -> usize {
+        self.rem
+    }
+
+    /// Emits a block switch starting at `at` through `fw`, returning the new
+    /// run length. O(run).
+    #[inline]
+    fn emit_switch_fast(&mut self, at: usize, fw: &mut FastBitWriter<'_>) -> usize {
+        let rest = &self.coded.kinds[at..];
+        let run = rest.iter().take_while(|&&k| k == rest[0]).count();
+        if let Some([types, counts]) = &self.codes {
+            let ts = type_symbol(&mut self.last, rest[0], self.coded.types);
+            let tp = types.packed[ts];
+            fw.put(tp & 0xffff, tp >> 16);
+            let csym = length_code(&BLOCK_COUNT_BASE, run as u32);
+            let cp = counts.packed[csym];
+            fw.put(cp & 0xffff, cp >> 16);
+            let extra = run as u32 - BLOCK_COUNT_BASE[csym];
+            fw.put(extra, BLOCK_COUNT_EXTRA[csym]);
+        }
+        run
+    }
+
+    /// Returns the next symbol index, emitting a block switch through `fw` when
+    /// the current run expires. O(1) amortized.
+    #[inline(always)]
+    fn next_fast(&mut self, fw: &mut FastBitWriter<'_>) -> usize {
         let at = self.passed;
         self.passed += 1;
-        if let Some([types, counts]) = &self.codes
-            && at > 0
-            && self.coded.kinds[at - 1] != self.coded.kinds[at]
-        {
-            let rest = &self.coded.kinds[at..];
-            types.write(bw, type_symbol(&mut self.last, rest[0], self.coded.types));
-            write_count(bw, counts, rest);
+        if self.rem == 0 {
+            self.rem = self.emit_switch_fast(at, fw);
         }
+        self.rem -= 1;
         at
     }
 }
@@ -1860,9 +2780,12 @@ mod tests {
             bytes.into_iter().map(move |byte| u16::from(byte + first))
         };
         let stretches = [(0, 3000), (100, 5000), (0, 4000), (200, 10_000)];
-        let symbols = stretches.map(|(first, length)| stretch(first, length));
-        let symbols: Vec<u16> = symbols.into_iter().flatten().collect();
-        let kinds = split(&symbols, 256);
+        let symbols: Vec<u8> = stretches
+            .into_iter()
+            .flat_map(|(first, length)| stretch(first, length))
+            .map(|s| s as u8)
+            .collect();
+        let kinds = split_literals_fast(&symbols, &[], 32, 80);
         let blocks: Vec<&[u8]> = kinds.chunk_by(|a, b| a == b).collect();
         assert_eq!(blocks.len(), 4);
         for ((block, kind), (_, length)) in blocks.iter().zip([0, 1, 0, 2]).zip(stretches) {
