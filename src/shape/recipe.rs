@@ -11,8 +11,9 @@ use super::compare::numbers;
 use super::sieve::Sieve;
 use super::tags::{self, digits_without_letters, language_tags, tags_of};
 use super::{
-    Ask, Checked, Choice, Direction, Entry, Feature, Job, Joiners, Layout, Part, Place, Reach,
-    Recipe, Run, Setting, Shaper, hidden, native_direction,
+    Ask, Checked, Choice, Direction, ENTRY_BACKWARDS, ENTRY_CROSSES, ENTRY_PAIR, Entry, Feature,
+    Job, Joiners, Layout, Part, Place, Reach, Recipe, Run, Setting, Shaper, hidden,
+    native_direction,
 };
 use crate::face::FaceInstance;
 use crate::tables::layout::{self, LangSys, Table};
@@ -779,8 +780,6 @@ impl Recipe {
         let mut crosses = false;
         let mut min_glyph = u16::MAX;
         let mut max_glyph = 0_u16;
-        let mut disjoint = true;
-        let mut prev_last = None::<u16>;
         for offset in numbers(lookup.offsets) {
             let before = self.subtables[first..].last();
             if let Some(subtable) = lookup.subtable_into(offset, before, 64, &mut sieve) {
@@ -799,14 +798,16 @@ impl Recipe {
                 };
                 min_glyph = min_glyph.min(subtable.first);
                 max_glyph = max_glyph.max(subtable.last);
-                if disjoint {
-                    disjoint = prev_last.is_none_or(|prev| prev < subtable.first);
-                    prev_last = Some(subtable.last);
-                }
                 self.subtables.push(subtable);
             }
         }
         let first_sub = self.subtables.get(first)?;
+        let meta = if first_sub.kind == 8 && !layout.positions {
+            ENTRY_BACKWARDS
+        } else {
+            0
+        } | if pair { ENTRY_PAIR } else { 0 }
+            | if crosses { ENTRY_CROSSES } else { 0 };
         Some((
             Entry {
                 lookup: number,
@@ -814,11 +815,8 @@ impl Recipe {
                 mark_set: lookup.mark_set,
                 min_glyph,
                 max_glyph,
-                backwards: first_sub.kind == 8 && !layout.positions,
                 plain,
-                pair,
-                disjoint,
-                crosses,
+                meta,
                 subtables: first as u32..self.subtables.len() as u32,
                 sieve,
                 ..Entry::default()

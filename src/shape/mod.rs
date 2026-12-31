@@ -656,8 +656,7 @@ impl Recipe {
         &self.subtables[entry.subtables.start as usize..entry.subtables.end as usize]
     }
 
-    /// Those of them whose range and sieve have `glyph`, in the same order.
-    /// O(log subtables) when [`Entry::disjoint`] and there are at least 8, else
+    /// Those of them whose narrow sieve has `glyph`, in the same order.
     /// O(subtables).
     #[inline(always)]
     fn that_may_begin(
@@ -666,21 +665,12 @@ impl Recipe {
         glyph: u16,
         work: &Work,
     ) -> impl Iterator<Item = &Subtable> {
-        let mut subtables = self.subtables_of(entry);
+        let subtables = self.subtables_of(entry);
         if subtables.len() >= 8 {
             work.pass(subtables.len() as u64 / 8);
         }
-        if entry.disjoint && subtables.len() >= 8 {
-            let at = subtables.partition_point(|its| its.last < glyph);
-            subtables = match subtables.get(at) {
-                Some(its) if its.spans(glyph) => &subtables[at..at + 1],
-                _ => &[],
-            };
-        }
         let bit = 1_u64 << (glyph & 63);
-        subtables
-            .iter()
-            .filter(move |its| its.glyphs & bit != 0 && its.spans(glyph))
+        subtables.iter().filter(move |its| its.glyphs & bit != 0)
     }
 
     /// Whether any entry, step, or positioning fallback can observe another glyph
@@ -691,7 +681,7 @@ impl Recipe {
             || (!self.mark && self.shaper == Shaper::Hebrew)
             || self.part.last.is_some()
             || !self.steps.is_empty()
-            || self.entries.iter().any(|entry| entry.crosses)
+            || self.entries.iter().any(Entry::crosses)
     }
 
     /// The bytes that it holds.
@@ -716,6 +706,11 @@ struct Setting {
     entries: Range<u16>,
 }
 
+/// Bit flags packed in [`Entry::meta`] so [`Entry`] fits in one 64-byte cache line.
+const ENTRY_BACKWARDS: u8 = 1 << 0;
+const ENTRY_PAIR: u8 = 1 << 1;
+const ENTRY_CROSSES: u8 = 1 << 2;
+
 /// A lookup in a stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
@@ -730,16 +725,10 @@ struct Entry {
     subtables: Range<u32>,
     /// The glyphs that those begin at, and others.
     sieve: Sieve,
-    /// Whether it goes from the last glyph to the first (S1).
-    backwards: bool,
     /// Whether all it does is to adjust the first glyphs of pairs.
     plain: bool,
-    /// Whether all its subtables are GPOS pair positioning (type 2).
-    pair: bool,
-    /// Whether its subtables have strictly ascending, non-overlapping `[first, last]` ranges.
-    disjoint: bool,
-    /// Whether any subtable can read another glyph or cluster.
-    crosses: bool,
+    /// Packed [`ENTRY_BACKWARDS`], [`ENTRY_PAIR`], and [`ENTRY_CROSSES`] bits.
+    meta: u8,
     /// It is on where one of these is, or everywhere if this is 0.
     switches: u32,
     /// The bits of [`hidden`] that it steps over in its input.
@@ -752,6 +741,28 @@ struct Entry {
     choices: Range<u16>,
 }
 
+const _: () = assert!(size_of::<Entry>() <= 64);
+
+impl Entry {
+    /// Whether it goes from the last glyph to the first (S1).
+    #[inline(always)]
+    fn backwards(&self) -> bool {
+        self.meta & ENTRY_BACKWARDS != 0
+    }
+
+    /// Whether all its subtables are GPOS pair positioning (type 2).
+    #[inline(always)]
+    fn pair(&self) -> bool {
+        self.meta & ENTRY_PAIR != 0
+    }
+
+    /// Whether any subtable can read another glyph or cluster.
+    #[inline(always)]
+    fn crosses(&self) -> bool {
+        self.meta & ENTRY_CROSSES != 0
+    }
+}
+
 impl Default for Entry {
     fn default() -> Entry {
         Entry {
@@ -762,11 +773,8 @@ impl Default for Entry {
             max_glyph: u16::MAX,
             subtables: 0..0,
             sieve: Sieve::default(),
-            backwards: false,
             plain: false,
-            pair: false,
-            disjoint: false,
-            crosses: true,
+            meta: ENTRY_CROSSES,
             switches: 0,
             input: 0,
             around: 0,

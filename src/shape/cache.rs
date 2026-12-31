@@ -14,8 +14,59 @@ pub const BUDGET: usize = 4 << 20;
 /// Sentinel marking the end of the intrusive free list.
 const NO_FREE: u32 = u32::MAX;
 
-/// Language tags up to this length are stored inline inside [`Entry`].
-const INLINE_LANG: usize = 8;
+/// Language tags up to this length are stored inline inside [`Lang`].
+const INLINE_LANG: usize = 15;
+
+/// A BCP 47 tag stored inline up to 15 bytes, or on the heap beyond that.
+enum Lang {
+    Inline { len: u8, bytes: [u8; INLINE_LANG] },
+    Heap(Box<str>),
+}
+
+impl Lang {
+    fn new(language: &str) -> Lang {
+        let src = language.as_bytes();
+        if src.len() <= INLINE_LANG {
+            let mut bytes = [0_u8; INLINE_LANG];
+            bytes[..src.len()].copy_from_slice(src);
+            Lang::Inline {
+                len: src.len() as u8,
+                bytes,
+            }
+        } else {
+            Lang::Heap(language.into())
+        }
+    }
+
+    #[inline(always)]
+    fn matches(&self, lang: &[u8]) -> bool {
+        match self {
+            Lang::Inline { len, bytes } => {
+                let len = usize::from(*len);
+                lang.len() == len
+                    && match len {
+                        0 => true,
+                        1 => bytes[0] == lang[0],
+                        2 => bytes[0] == lang[0] && bytes[1] == lang[1],
+                        3 => bytes[0] == lang[0] && bytes[1] == lang[1] && bytes[2] == lang[2],
+                        4 => {
+                            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                                == u32::from_le_bytes([lang[0], lang[1], lang[2], lang[3]])
+                        }
+                        _ => bytes[..len] == *lang,
+                    }
+            }
+            Lang::Heap(stored) => same_bytes(stored.as_bytes(), lang),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Lang::Inline { .. } => 0,
+            Lang::Heap(stored) => size_of_val(&**stored),
+        }
+    }
+}
 
 /// The last runs of one user, evicted by CLOCK (second-chance).
 pub struct ShapeCache {
@@ -50,32 +101,7 @@ impl Slot {
         let text = run.text.as_bytes();
         let [before, behind] = &entry.context;
         let same = || entry.face == instance.face().id() && *entry.coords == *instance.coords();
-        let lang = run.language.as_bytes();
-        let lang_len = usize::from(entry.language_len);
-        let same_lang = if lang_len <= INLINE_LANG {
-            lang.len() == lang_len
-                && match lang_len {
-                    0 => true,
-                    1 => entry.language[0] == lang[0],
-                    2 => entry.language[0] == lang[0] && entry.language[1] == lang[1],
-                    3 => {
-                        entry.language[0] == lang[0]
-                            && entry.language[1] == lang[1]
-                            && entry.language[2] == lang[2]
-                    }
-                    4 => {
-                        u32::from_le_bytes([
-                            entry.language[0],
-                            entry.language[1],
-                            entry.language[2],
-                            entry.language[3],
-                        ]) == u32::from_le_bytes([lang[0], lang[1], lang[2], lang[3]])
-                    }
-                    _ => entry.language[..lang_len] == *lang,
-                }
-        } else {
-            same_bytes(entry.long_language.as_bytes(), lang)
-        };
+        let same_lang = entry.language.matches(run.language.as_bytes());
         entry.kind == kind
             && before.fits(run.range.start)
             && behind.fits(text.len() - run.range.end)
@@ -99,10 +125,7 @@ struct Entry {
     coords: Box<[i32]>,
     /// Its [`kind`].
     kind: u32,
-    /// Short language tags inline (zero heap alloc); `u8::MAX` selects `long_language`.
-    language_len: u8,
-    language: [u8; INLINE_LANG],
-    long_language: Box<str>,
+    language: Lang,
     features: Box<[Feature]>,
     /// The run with its context.
     text: Box<[u8]>,
@@ -169,7 +192,7 @@ impl Entry {
         // An `Arc` has two counts beside its content.
         let shaped = size_of::<ShapedRun>() + 2 * size_of::<usize>();
         size_of_val(&*self.coords)
-            + size_of_val(&*self.long_language)
+            + self.language.heap_bytes()
             + size_of_val(&*self.features)
             + size_of_val(&*self.text)
             + shaped
@@ -295,23 +318,13 @@ impl ShapeCache {
         let before = Context::new(run.text[..run.range.start].chars().rev());
         let behind = Context::new(run.text[run.range.end..].chars());
         let text = run.range.start - before.bytes..run.range.end + behind.bytes;
-        let lang_bytes = run.language.as_bytes();
-        let (language_len, language, long_language) = if lang_bytes.len() <= INLINE_LANG {
-            let mut buf = [0_u8; INLINE_LANG];
-            buf[..lang_bytes.len()].copy_from_slice(lang_bytes);
-            (lang_bytes.len() as u8, buf, Box::from(""))
-        } else {
-            (u8::MAX, [0_u8; INLINE_LANG], run.language.into())
-        };
         self.keep(Entry {
             hash,
             instance: instance.id(),
             face: instance.face().id(),
             coords: instance.coords().into(),
             kind,
-            language_len,
-            language,
-            long_language,
+            language: Lang::new(run.language),
             features: features.into(),
             text: run.text.as_bytes()[text].into(),
             context: [before, behind],
@@ -333,8 +346,9 @@ impl ShapeCache {
         if grows { 2 * room.max(8) } else { room }
     }
 
-    /// Keeps `entry`, evicting untouched entries by CLOCK until it fits. O(1)
-    /// amortised per evicted entry.
+    /// Keeps `entry`, evicting untouched entries by CLOCK until it fits.
+    /// O(slots) worst-case (O(1) amortised only at constant occupancy, since
+    /// `slots` never shrinks under mixed sizes).
     fn keep(&mut self, entry: Entry) {
         let (hash, bytes) = (entry.hash, entry.bytes());
         if self.frame(0) + bytes > BUDGET {
@@ -373,7 +387,8 @@ impl ShapeCache {
     }
 
     /// Advances the CLOCK hand until finding an occupied untouched slot, clearing
-    /// touched bits along the way. O(1) amortised.
+    /// touched bits along the way. O(slots) worst-case (O(1) amortised only at
+    /// constant occupancy, since `slots` never shrinks under mixed sizes).
     fn evict_next(&mut self) -> Option<u32> {
         let len = self.slots.len();
         if self.places.len() == 0 || len == 0 {
@@ -631,5 +646,47 @@ mod tests {
             assert_eq!(cache.bytes(), counted(&cache));
         }
         assert_eq!(cache.places.len(), PROBES);
+    }
+
+    #[test]
+    fn inline_and_heap_languages_match_exact_bytes_including_hash_collisions() {
+        let (font, mut cache) = (font(2), ShapeCache::new());
+        // Lengths 0..=15 live inline; > 15 live on the heap.
+        let sample = "abcdefghijklmnopqrs";
+        for len in [0, 1, 2, 3, 4, 5, 8, 15, 16, sample.len()] {
+            let language = &sample[..len];
+            let lang = Lang::new(language);
+            assert_eq!(lang.heap_bytes() == 0, len <= INLINE_LANG, "len={len}");
+            assert!(lang.matches(language.as_bytes()), "len={len}");
+            assert!(!lang.matches(&sample.as_bytes()[..len.saturating_sub(1)]) || len == 0);
+            if len < sample.len() {
+                assert!(!lang.matches(&sample.as_bytes()[..len + 1]));
+            }
+        }
+        // Trailing NUL bytes must distinguish tags.
+        let plain = Run {
+            language: "en",
+            ..run("two")
+        };
+        let with_nul = Run {
+            language: "en\0",
+            ..run("two")
+        };
+        let long = Run {
+            language: "zh-Hant-HK-x-longtag",
+            ..run("two")
+        };
+        let first = cache.shape(&font, &plain, &[]);
+        let second = cache.shape(&font, &with_nul, &[]);
+        let third = cache.shape(&font, &long, &[]);
+        // All three share the same hash (language is excluded from hash), so the
+        // second and third hits exercise `shape_miss` -> `find`.
+        assert!(Arc::ptr_eq(&first, &cache.shape(&font, &plain, &[])));
+        assert!(Arc::ptr_eq(&second, &cache.shape(&font, &with_nul, &[])));
+        assert!(Arc::ptr_eq(&third, &cache.shape(&font, &long, &[])));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&second, &third));
+        assert_eq!(cache.places.len(), 3);
+        assert_eq!(cache.bytes(), counted(&cache));
     }
 }

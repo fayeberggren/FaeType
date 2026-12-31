@@ -330,20 +330,12 @@ pub(super) fn stand(job: &mut Job, from: u16) {
     }
     let mut records = take(&mut notes.stood_records);
     let start = records.len();
-    if records.is_empty() {
-        // Most shaped runs take several snapshots; avoid repeated small doublings.
-        records.reserve(count.saturating_mul(4));
-    } else {
-        records.reserve(count);
-    }
-    for place in 0..count {
-        let cluster = row.cluster(place);
-        records.push(Record {
-            cluster,
-            advance: 0,
-            ..row[place]
-        });
-    }
+    records.reserve(count);
+    records.extend((0..count).map(|place| Record {
+        cluster: row.cluster(place),
+        advance: 0,
+        ..row[place]
+    }));
     let notes = row.notes.as_mut().expect("the notes");
     for [place, made, taken] in notes.takes.drain(..) {
         for (number, glyph) in records[start + place..].iter_mut().take(made).enumerate() {
@@ -436,5 +428,51 @@ mod tests {
         };
         assert_eq!(encode(&same_1), encode(&same_5));
         assert_ne!(encode(&same_5), encode(&diff));
+    }
+
+    #[test]
+    fn stand_skips_snapshots_when_recipe_has_no_cross_cluster_lookups() {
+        use crate::face::{FaceInstance, Scratch};
+        use crate::shape::work::Work;
+        use crate::shape::{Checked, Direction, Entry, Recipe, Run};
+        use crate::test_fonts::bundled;
+        use crate::unicode::props::Script;
+
+        let instance = FaceInstance::new(bundled()[2].clone(), &[]);
+        let run = Run {
+            text: "a",
+            range: 0..1,
+            script: Script::Latin,
+            language: "",
+            direction: Direction::LeftToRight,
+            size: 0,
+        };
+        let checked = Checked::default();
+        let entry = Entry {
+            meta: 0,
+            ..Entry::default()
+        };
+        let recipe = Recipe {
+            entries: vec![entry],
+            placing: 1,
+            ..crate::shape::tests::recipe()
+        };
+        assert!(!recipe.has_cross());
+        let work = Work::of_run(1);
+        let mut scratch = Scratch::default();
+        let mut job = Job::new(&instance, &run, &[], &checked, &recipe, &work, &mut scratch);
+        job.row.push(Record::default());
+        let mut notes = Notes::new(1);
+        notes.changed = true;
+        notes.takes.push([0, 1, 1]);
+        job.row.notes = Some(Box::new(notes));
+
+        stand(&mut job, 1);
+
+        let notes = job.row.notes.as_ref().expect("the notes");
+        assert_eq!(notes.rows(), 0);
+        assert!(notes.stood_records.is_empty());
+        assert!(notes.takes.is_empty());
+        assert_eq!(notes.has_cross, Some(false));
     }
 }

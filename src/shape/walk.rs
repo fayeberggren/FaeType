@@ -152,7 +152,7 @@ fn pass(job: &mut Job, number: u16, row_switches: Option<u32>) {
         stand(job, from);
     }
     let (bit, learns) = (1 << (number % 64), job.held.is_some());
-    if entry.backwards {
+    if entry.backwards() {
         for place in (0..job.row.len()).rev() {
             if !learns || job.row.mark_at(place) & bit != 0 {
                 go_on(job, entry, &open, place, learns);
@@ -205,7 +205,7 @@ fn go_on(job: &mut Job, entry: &Entry, open: &Open, place: Place, learns: bool) 
     let subtables = recipe.that_may_begin(entry, glyph, job.work);
     let tried = try_at(job, open, subtables, place, 0);
     if let Some(notes) = &mut job.row.unit_notes {
-        notes.end(tried.matched, entry.pair, entry.switches == 0);
+        notes.end(tried.matched, entry.pair(), entry.switches == 0);
     }
     let notes = job.row.notes.as_ref();
     if notes.is_some_and(|notes| tried.matched || notes.has_looked()) {
