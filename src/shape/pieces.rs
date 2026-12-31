@@ -32,7 +32,7 @@
 //! more glyphs than it took, or fewer, so a side takes in as many more.
 
 use std::collections::HashSet;
-use std::mem::replace;
+use std::mem::{MaybeUninit, replace};
 use std::ops::Range;
 use std::str::Chars;
 
@@ -62,6 +62,13 @@ const GAP: usize = 24;
 /// The work of a lesson beside what its text costs, in sixteenths of a unit.
 const ROUND: u64 = 400;
 
+/// Sentinel in [`Pieces::fast_links`] when neither a direct nor side link is cached.
+const FAST_UNKNOWN: u32 = u32::MAX;
+
+/// Bit set in [`Pieces::fast_links`] when an entry comes from piece sides rather than a
+/// direct link (so `open` is true during learning, while read-only assembly may use it).
+const FAST_SIDE: u32 = 1 << 29;
+
 /// Fast read-only assembly of `asked` from already-known `pieces`. Returns `None` if any piece
 /// is missing, full, or cannot use pieces. Caller must ensure the recipe is piece-eligible and
 /// `run.direction == recipe.shaped` and all features are unranged. O(characters + glyphs).
@@ -72,29 +79,218 @@ pub(super) fn put_together_read(
 ) -> Option<Vec<ShapedGlyph>> {
     let run = asked.run;
     let text = &run.text[run.range.clone()];
-    if !text.starts_with(begins_well)
+    if text.is_empty()
+        || !text.starts_with(begins_well)
         || (asked.recipe.part.shaper == Shaper::Indic && before(run).next().is_some_and(goes_on))
     {
         return None;
     }
-    let cap = if text.is_ascii() {
-        text.len()
-    } else {
-        (text.len() / 2 + 1).max(4)
-    };
+    let dir = asked.recipe.shaped;
+    let rtl = dir == Direction::RightToLeft;
+    let down = dir.is_vertical();
+    let ends = asked.recipe.kern && rtl;
+    if pieces.fast_shift != 0 && !down && !has_forms(asked.recipe, run) {
+        if rtl && text.len() <= 64 {
+            match put_read_rtl_stack(text, pieces, ends) {
+                FastRead::Done(glyphs) => return Some(glyphs),
+                FastRead::Miss => return None,
+                FastRead::Fallback => {}
+            }
+        } else if !rtl {
+            match put_read_ltr_fast(text, pieces) {
+                FastRead::Done(glyphs) => return Some(glyphs),
+                FastRead::Miss => return None,
+                FastRead::Fallback => {}
+            }
+        }
+    }
+    let first = text.as_bytes()[0];
+    let cap = estimate_glyphs(text.len(), first);
     let mut glyphs = Vec::with_capacity(cap);
     let mut walk = Walk::START;
     let mut doubt = None;
     let steps = Steps::new(asked, pieces, &walk, learning);
-    let down = asked.recipe.shaped.is_vertical();
     steps.put(down, &mut walk, &mut glyphs, &mut doubt).ok()?;
     if glyphs.first().is_some_and(|first| first.cluster != 0) {
         return None;
     }
-    if asked.recipe.shaped == Direction::RightToLeft {
+    if rtl {
         glyphs.reverse();
     }
     Some(glyphs)
+}
+
+enum FastRead {
+    Done(Vec<ShapedGlyph>),
+    Fallback,
+    Miss,
+}
+
+/// Estimates glyph count in O(1) from the first UTF-8 lead byte without scanning `text`.
+#[inline(always)]
+fn estimate_glyphs(len: usize, first: u8) -> usize {
+    if first < 0x80 {
+        len
+    } else if first < 0xE0 {
+        len / 2 + 1
+    } else {
+        (len / 3 + 1).max(4)
+    }
+}
+
+/// Stack-buffered reverse-emit fast path for short RTL settled runs (`text.len() <= 64`).
+/// Eliminates the dummy `EDGE` step, `text.is_ascii()` scan, `Ledger` hashes, `self.glyphs`
+/// indirection for inline pieces, and the post-loop `glyphs.reverse()`. O(characters).
+fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
+    const CAP: usize = 32;
+    let shift = pieces.fast_shift;
+    let dim = 1usize << shift;
+    let fast = &pieces.fast_links;
+    let list = &pieces.list;
+    let mut buf: [MaybeUninit<ShapedGlyph>; CAP] = [const { MaybeUninit::uninit() }; CAP];
+    let mut cursor = CAP;
+    let mut prev = usize::from(EDGE);
+    let mut first_glyph = true;
+
+    for (at, ch) in text.char_indices() {
+        let b_raw = pieces.letters.get(u32::from(ch));
+        let b = usize::from(b_raw & !SHUT);
+        if b == 0 {
+            return FastRead::Miss;
+        }
+        if (prev | b) >= dim {
+            return FastRead::Fallback;
+        }
+        let v = fast[(prev << shift) | b];
+        if v == FAST_UNKNOWN {
+            return FastRead::Miss;
+        }
+        if (v >> 30) == 1 {
+            return FastRead::Fallback;
+        }
+        let piece = list[b];
+        if !piece.is_known() {
+            return FastRead::Miss;
+        }
+        if !piece.is_inline() {
+            return FastRead::Fallback;
+        }
+        let lv = v & !FAST_SIDE;
+        let flag = (lv >> 16) & 1 != 0;
+        let sum = lv as i16;
+        if sum != 0 && !first_glyph {
+            // SAFETY: `!first_glyph` guarantees `cursor < CAP`, so `buf[cursor]` was initialized.
+            unsafe {
+                let last = buf[cursor].assume_init_mut();
+                last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
+            }
+        }
+        if cursor == 0 {
+            return FastRead::Fallback;
+        }
+        cursor -= 1;
+        buf[cursor].write(ShapedGlyph {
+            glyph: piece.inline_glyph(),
+            cluster: at as u32,
+            x_advance: i32::from(piece.inline_advance()),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+            unsafe_to_break: flag,
+        });
+        first_glyph = false;
+        prev = b;
+    }
+
+    if ends {
+        if prev >= dim {
+            return FastRead::Fallback;
+        }
+        let v = fast[(prev << shift) | usize::from(EDGE)];
+        if v == FAST_UNKNOWN {
+            return FastRead::Miss;
+        }
+        if (v >> 30) == 1 {
+            return FastRead::Fallback;
+        }
+        let sum = (v & !FAST_SIDE) as i16;
+        if sum != 0 && !first_glyph {
+            // SAFETY: `!first_glyph` guarantees `cursor < CAP`, so `buf[cursor]` was initialized.
+            unsafe {
+                let last = buf[cursor].assume_init_mut();
+                last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
+            }
+        }
+    }
+
+    if !first_glyph {
+        // SAFETY: `!first_glyph` guarantees `buf[CAP - 1]` (first logical glyph) was initialized.
+        let first_cluster = unsafe { buf[CAP - 1].assume_init_ref().cluster };
+        if first_cluster != 0 {
+            return FastRead::Miss;
+        }
+    }
+    let len = CAP - cursor;
+    let mut out = Vec::with_capacity(len);
+    // SAFETY: `buf[cursor..CAP]` holds exactly `len` initialized `ShapedGlyph` values.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            buf.as_ptr().add(cursor) as *const ShapedGlyph,
+            out.as_mut_ptr(),
+            len,
+        );
+        out.set_len(len);
+    }
+    FastRead::Done(out)
+}
+
+/// Fast path for LTR settled non-joining horizontal runs using the L1d 2D `fast_links` matrix
+/// and inline single-glyph pieces, without the dummy `EDGE` step. O(characters).
+fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> FastRead {
+    let shift = pieces.fast_shift;
+    let dim = 1usize << shift;
+    let fast = &pieces.fast_links;
+    let list = &pieces.list;
+    let first = text.as_bytes()[0];
+    let mut out: Vec<ShapedGlyph> = Vec::with_capacity(estimate_glyphs(text.len(), first));
+    let mut prev = usize::from(EDGE);
+
+    for (at, ch) in text.char_indices() {
+        let b_raw = pieces.letters.get(u32::from(ch));
+        let b = usize::from(b_raw & !SHUT);
+        if b == 0 {
+            return FastRead::Miss;
+        }
+        if (prev | b) >= dim {
+            return FastRead::Fallback;
+        }
+        let v = fast[(prev << shift) | b];
+        if v == FAST_UNKNOWN {
+            return FastRead::Miss;
+        }
+        if (v >> 30) == 1 {
+            return FastRead::Fallback;
+        }
+        let piece = list[b];
+        if !piece.is_known() {
+            return FastRead::Miss;
+        }
+        let lv = v & !FAST_SIDE;
+        let flag = (lv >> 16) & 1 != 0;
+        let sum = lv as i16;
+        if sum != 0
+            && let Some(last) = out.last_mut()
+        {
+            last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
+        }
+        emit_piece(pieces, piece, at as u32, flag, false, &mut out);
+        prev = b;
+    }
+
+    if out.first().is_some_and(|first| first.cluster != 0) {
+        return FastRead::Miss;
+    }
+    FastRead::Done(out)
 }
 
 /// Whether `recipe` itself permits piece assembly (independent of run text or features). O(choices).
@@ -195,6 +391,12 @@ pub(super) fn put_together(
         learnt.quiet = 0;
     } else {
         learnt.quiet = learnt.quiet.saturating_add(1);
+        if let Some(pieces) = learnt.pieces.as_deref_mut()
+            && (pieces.fast_dirty || pieces.fast_shift == 0)
+            && learnt.quiet >= 1
+        {
+            pieces.rebuild_fast_links();
+        }
         if learnt.quiet >= 4 {
             learnt.held = None;
         }
@@ -347,13 +549,17 @@ impl Link {
 const KNOWN: u8 = 1;
 const LEADS: u8 = 1 << 1;
 const JOINS: u8 = 1 << 2;
+/// Set when the piece has exactly one glyph with `cluster == 0` (no internal unsafe bit)
+/// and zero x/y offsets, packed directly into `start` as `glyph | ((advance as u16) << 16)`.
+const INLINE: u8 = 1 << 3;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Piece {
-    /// Where its glyphs stand in [`Pieces::glyphs`], in the order of the text.
+    /// Where its glyphs stand in [`Pieces::glyphs`], in the order of the text, or the
+    /// packed single glyph when [`INLINE`] is set.
     start: u32,
     count: u16,
-    /// Bits of [`KNOWN`], [`LEADS`] and [`JOINS`].
+    /// Bits of [`KNOWN`], [`LEADS`], [`JOINS`] and [`INLINE`].
     flags: u8,
     /// The numbers of its first and its last side, or 0.
     sides: [Number; 2],
@@ -361,13 +567,62 @@ struct Piece {
 
 impl Piece {
     /// Whether it has been seen as a piece, and not only as the start of one.
+    #[inline(always)]
     fn is_known(self) -> bool {
         self.flags & KNOWN != 0
     }
 
     /// Whether [`Pieces::links`] has it by its number with what stands behind it.
+    #[inline(always)]
     fn leads(self) -> bool {
         self.flags & LEADS != 0
+    }
+
+    /// Whether its single glyph is stored inline in `start`.
+    #[inline(always)]
+    fn is_inline(self) -> bool {
+        self.flags & INLINE != 0
+    }
+
+    #[inline(always)]
+    fn inline_glyph(self) -> u16 {
+        self.start as u16
+    }
+
+    #[inline(always)]
+    fn inline_advance(self) -> i16 {
+        (self.start >> 16) as i16
+    }
+}
+
+/// Emits the glyphs of `piece` starting at byte offset `at`. O(glyphs in piece).
+#[inline(always)]
+fn emit_piece(
+    pieces: &Pieces,
+    piece: Piece,
+    at: u32,
+    flag: bool,
+    down: bool,
+    out: &mut Vec<ShapedGlyph>,
+) {
+    if piece.is_inline() {
+        let advance = i32::from(piece.inline_advance());
+        let (x_advance, y_advance) = match down {
+            true => (0, advance),
+            false => (advance, 0),
+        };
+        out.push(ShapedGlyph {
+            glyph: piece.inline_glyph(),
+            cluster: at,
+            x_advance,
+            y_advance,
+            x_offset: 0,
+            y_offset: 0,
+            unsafe_to_break: flag,
+        });
+    } else {
+        let glyphs = &pieces.glyphs[piece.start as usize..][..piece.count.into()];
+        out.extend(glyphs.iter().map(|glyph| glyph.unpack(at, flag, down)));
     }
 }
 
@@ -443,6 +698,16 @@ pub(super) struct Pieces {
     letters: Numbers,
     /// The [`Link`] of two pieces, by their numbers or by those of their sides.
     links: Ledger,
+    /// L1d-resident 2D transition matrix for piece pairs below `1 << fast_shift`
+    /// (`16×16`, `32×32`, or `64×64`), storing direct [`Link`] values, `FAST_SIDE | link`
+    /// for side-derived links, or [`FAST_UNKNOWN`].
+    fast_links: Box<[u32]>,
+    /// Log2 dimension of `fast_links` (`4`, `5`, or `6`), or `0` when inactive.
+    fast_shift: u8,
+    /// True after any mutation to `links` or piece `sides` until rebuilt.
+    fast_dirty: bool,
+    /// True once any side-keyed (`SIDES`) entry has been inserted into `links`.
+    has_side_links: bool,
     /// What a lesson tells of each side, from the number behind [`EDGE`] on.
     sides: Sets,
     list: Vec<Piece>,
@@ -583,6 +848,10 @@ impl Pieces {
         Pieces {
             letters: Numbers::new(seed),
             links: Ledger::new(seed),
+            fast_links: Box::new([]),
+            fast_shift: 0,
+            fast_dirty: false,
+            has_side_links: false,
             sides: Sets::new(seed),
             list: vec![Piece::default(), edge],
             glyphs: Vec::new(),
@@ -593,9 +862,103 @@ impl Pieces {
     pub fn bytes(&self) -> usize {
         self.letters.bytes()
             + self.links.bytes()
+            + self.fast_links.len() * size_of::<u32>()
             + self.sides.bytes()
             + self.list.capacity() * size_of::<Piece>()
             + self.glyphs.capacity() * size_of::<Packed>()
+    }
+
+    /// Marks the 2D `fast_links` matrix inactive after any mutation to `links` or `sides`. O(1).
+    #[inline(always)]
+    fn invalidate_fast(&mut self) {
+        self.fast_shift = 0;
+        self.fast_dirty = true;
+    }
+
+    /// Populates the L1d-resident 2D `fast_links` matrix for pieces `< dim` (`dim` in {16, 32, 64}).
+    /// Direct links overwrite side/shut links so the matrix is exact for both read-only and
+    /// learning walks. Skips allocation if it would exceed `self.most`. O(n² + |links|).
+    pub(super) fn rebuild_fast_links(&mut self) {
+        let n = self.list.len().min(64);
+        if n <= 2 {
+            return;
+        }
+        let shift: u8 = if n <= 16 {
+            4
+        } else if n <= 32 {
+            5
+        } else {
+            6
+        };
+        let dim = 1usize << shift;
+        let slots = dim * dim;
+        if self.fast_links.len() != slots {
+            let needed =
+                (slots * size_of::<u32>()).saturating_sub(self.fast_links.len() * size_of::<u32>());
+            if self.bytes().saturating_add(needed) > self.most {
+                return;
+            }
+            self.fast_links = vec![FAST_UNKNOWN; slots].into_boxed_slice();
+        } else {
+            self.fast_links.fill(FAST_UNKNOWN);
+        }
+        // Pass 1: shut-pair and side-keyed links.
+        for a in 1..n {
+            let s0 = self.list[a].sides[1];
+            if s0 == 0 {
+                continue;
+            }
+            let a_shut_both = s0 & SHUT != 0 && self.list[a].sides[0] & SHUT != 0;
+            let row = a << shift;
+            if s0 & SHUT != 0 {
+                for b in 1..n {
+                    let b_s0 = self.list[b].sides[0];
+                    if b_s0 & SHUT != 0 {
+                        let both_shut = a_shut_both && self.list[b].sides[1] & SHUT != 0;
+                        self.fast_links[row | b] = if both_shut { 0 } else { FAST_SIDE };
+                    }
+                }
+            } else if self.has_side_links {
+                for b in 1..n {
+                    let b_s0 = self.list[b].sides[0];
+                    if b_s0 != 0
+                        && b_s0 & SHUT == 0
+                        && let Some(value) = self.links.get(SIDES | key(s0, b_s0))
+                    {
+                        self.fast_links[row | b] = FAST_SIDE | value;
+                    }
+                }
+            }
+        }
+        // Pass 2: scatter direct links so they always take precedence over side links.
+        for (k, value) in self.links.iter() {
+            if k & SIDES == 0 {
+                let a = (k >> 16) as usize;
+                let b = (k as u16) as usize;
+                if (a | b) < dim {
+                    self.fast_links[(a << shift) | b] = value;
+                }
+            }
+        }
+        self.fast_shift = shift;
+        self.fast_dirty = false;
+    }
+
+    /// Raw entry from `fast_links` when active and in range, else `None`. O(1).
+    #[inline(always)]
+    fn fast_get(&self, first: Number, second: Number) -> Option<u32> {
+        let shift = self.fast_shift;
+        if shift == 0 {
+            return None;
+        }
+        let dim = 1usize << shift;
+        let a = usize::from(first & !SHUT);
+        let b = usize::from(second & !SHUT);
+        if (a | b) < dim {
+            self.fast_links.get((a << shift) | b).copied()
+        } else {
+            None
+        }
     }
 
     /// What is known of these two pieces themselves. O(1).
@@ -603,6 +966,9 @@ impl Pieces {
     fn link(&self, first: Number, second: Number) -> Option<Link> {
         if first & second & SHUT != 0 {
             return Some(APART);
+        }
+        if let Some(v) = self.fast_get(first, second) {
+            return (v != FAST_UNKNOWN && v & FAST_SIDE == 0).then(|| Link::read(v));
         }
         self.links.get(key(first, second)).map(Link::read)
     }
@@ -677,13 +1043,21 @@ impl Pieces {
                 if !self.links.put(key(first, second), link) {
                     return None;
                 }
+                self.invalidate_fast();
                 number
             }
             known => known,
         };
-        let piece = &mut self.list[usize::from(first & !SHUT)];
-        piece.flags |= LEADS | JOINS;
-        piece.sides[1] &= !SHUT;
+        let cleared_shut = {
+            let piece = &mut self.list[usize::from(first & !SHUT)];
+            let had_shut = piece.sides[1] & SHUT != 0;
+            piece.flags |= LEADS | JOINS;
+            piece.sides[1] &= !SHUT;
+            had_shut
+        };
+        if cleared_shut {
+            self.invalidate_fast();
+        }
         if first & SHUT != 0
             && let Some(letter) = letter
         {
@@ -708,6 +1082,7 @@ impl Pieces {
         }
         if shut && (at == 0 || piece.flags & JOINS == 0) {
             piece.sides[at] = SHUT;
+            self.invalidate_fast();
         }
         let told = side.and_then(|side| side());
         if let Some(told) = told.filter(|_| !self.is_full())
@@ -715,6 +1090,7 @@ impl Pieces {
             && side < SHUT - EDGE - 1
         {
             self.list[usize::from(number & !SHUT)].sides[at] |= side + EDGE + 1;
+            self.invalidate_fast();
         }
     }
 
@@ -748,9 +1124,14 @@ impl Pieces {
         }
         let key = match own {
             true => key(pieces[0], pieces[1]),
-            false => SIDES | key(sides[0], sides[1]),
+            false => {
+                self.has_side_links = true;
+                SIDES | key(sides[0], sides[1])
+            }
         };
-        self.links.put(key, link.value());
+        if self.links.put(key, link.value()) {
+            self.invalidate_fast();
+        }
     }
 
     /// Closes the letter `number`, whose key is `key`, if both its sides are shut. O(1).
@@ -775,6 +1156,17 @@ impl Pieces {
             }
             if own.len() > MOST || self.is_full() {
                 return None;
+            }
+            if own.len() == 1 {
+                let packed = Packed::new(&own[0], part.start, down)?;
+                if packed.cluster == 0 && packed.offset == [0, 0] {
+                    let piece = &mut self.list[number];
+                    piece.start =
+                        u32::from(packed.glyph) | (u32::from(packed.advance as u16) << 16);
+                    piece.count = 1;
+                    piece.flags |= KNOWN | INLINE;
+                    continue;
+                }
             }
             let piece = &mut self.list[number];
             piece.start = self.glyphs.len() as u32;
@@ -879,16 +1271,24 @@ impl<'a> Steps<'a> {
             break (behind, number, ahead);
         };
         if grown && before != 0 {
-            link = pieces.link_of_sides(before, own);
-            link = link.or_else(|| pieces.link(before, own));
+            if let Some(v) = pieces.fast_get(before, own) {
+                link = (v != FAST_UNKNOWN).then(|| Link::read(v & !FAST_SIDE));
+            } else {
+                link = pieces.link_of_sides(before, own);
+                link = link.or_else(|| pieces.link(before, own));
+            }
         }
         (self.at, self.own, self.link, self.before) = (behind, number, ahead, own);
+        let resolved_link = link.or_else(|| match pieces.fast_get(before, own) {
+            Some(v) => (v != FAST_UNKNOWN).then(|| Link::read(v & !FAST_SIDE)),
+            None => pieces.link_of_sides(before, own),
+        });
         Step {
             at,
             end: behind,
             own,
             piece: pieces.list[usize::from(own & !SHUT)],
-            link: link.or_else(|| pieces.link_of_sides(before, own)),
+            link: resolved_link,
             open: ahead.is_none(),
         }
     }
@@ -924,13 +1324,7 @@ impl<'a> Steps<'a> {
                     false => last.x_advance = last.x_advance.wrapping_add(sum.into()),
                 }
             }
-            let Piece { start, count, .. } = step.piece;
-            let glyphs = &self.pieces.glyphs[start as usize..][..count.into()];
-            out.extend(
-                glyphs
-                    .iter()
-                    .map(|glyph| glyph.unpack(step.at as u32, flag, down)),
-            );
+            emit_piece(self.pieces, step.piece, step.at as u32, flag, down, out);
             *walk = Walk {
                 before: step.own,
                 before_at: step.at,

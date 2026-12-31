@@ -276,6 +276,54 @@ struct KeptInner {
     requests: Vec<Request>,
     /// Shared answers referenced by [`Request::entry`].
     entries: Vec<Entry>,
+    /// Flat cache of the most recently settled box so read-lock hits avoid chasing
+    /// `requests -> entries -> at_rest -> coords -> pieces`.
+    settled: Option<SettledSlot>,
+    /// Whether this face's `GSUB`/`GPOS` tables lack `FeatureVariations`, computed once.
+    no_feature_variations: Option<bool>,
+}
+
+/// Flat snapshot metadata for a settled request, pointing directly to its `entry` and
+/// `at_rest` slot inside [`KeptInner`] (kept synchronized across `take`, `put`, `fit`, `compact`).
+struct SettledSlot {
+    script: Script,
+    directions: [Direction; 2],
+    lang_len: u8,
+    lang_inline: [u8; 16],
+    lang_heap: Option<Box<str>>,
+    no_feature_variations: bool,
+    records: [Option<u32>; 2],
+    features_empty: bool,
+    features: Box<[Feature]>,
+    coords_empty: bool,
+    coords: Box<[i32]>,
+    size: Option<u16>,
+    entry: usize,
+    at_rest: usize,
+}
+
+impl SettledSlot {
+    #[inline(always)]
+    fn lang_matches(&self, language: &str) -> bool {
+        if let Some(heap) = &self.lang_heap {
+            &**heap == language
+        } else {
+            language.len() == usize::from(self.lang_len)
+                && language.as_bytes() == &self.lang_inline[..usize::from(self.lang_len)]
+        }
+    }
+}
+
+/// Whether either `GSUB` or `GPOS` contains a `FeatureVariations` table. O(1).
+fn has_feature_variations(checked: &Checked, font: &Font<'_>) -> bool {
+    let data = font.data();
+    [&checked.gsub, &checked.gpos].into_iter().any(|range| {
+        range
+            .as_ref()
+            .and_then(|r| data.get(r.clone()))
+            .and_then(|bytes| crate::tables::layout::Table::parse(bytes).ok())
+            .is_some_and(|table| table.feature_variations().is_some())
+    })
 }
 
 /// The requests that a face keeps at most, and the boxes at rest of each.
@@ -523,16 +571,24 @@ impl KeptInner {
         let mut left = BYTES;
         let mut seen = [false; REQUESTS + 1];
         let mut keep = 0;
+        let mut shrank = false;
         for req in &self.requests {
             if !seen[req.entry] {
                 seen[req.entry] = true;
+                let before = self.entries[req.entry].boxes.at_rest.len();
                 let bytes = self.entries[req.entry].fit(left);
+                if self.entries[req.entry].boxes.at_rest.len() != before {
+                    shrank = true;
+                }
                 if bytes > left {
                     break;
                 }
                 left -= bytes;
             }
             keep += 1;
+        }
+        if shrank {
+            self.settled = None;
         }
         if keep < self.requests.len() {
             self.requests.truncate(keep);
@@ -542,6 +598,7 @@ impl KeptInner {
 
     /// Drops entries no longer referenced by any request and updates request indices. O(requests + entries).
     fn compact(&mut self) {
+        self.settled = None;
         let mut map = [usize::MAX; REQUESTS + 1];
         let old = take(&mut self.entries);
         for (old_idx, entry) in old.into_iter().enumerate() {
@@ -573,30 +630,36 @@ impl Kept {
         run: &Run,
         features: &[Feature],
     ) -> Option<Vec<ShapedGlyph>> {
-        if !features.iter().all(|f| f.range.is_none()) {
-            return None;
-        }
-        let (directions, records) = ([run.direction, shaped(run)], records(instance));
         let inner = read_lock(&self.inner);
-        let req = inner.requests.first()?;
-        if (req.script, req.directions) != (run.script, directions)
-            || req.records != records
-            || req.language != run.language
-            || req.features != features
-        {
+        let slot = inner.settled.as_ref()?;
+        if slot.script != run.script || slot.directions[0] != run.direction {
             return None;
         }
-        let entry = &inner.entries[req.entry];
-        if !entry.pieceable || run.direction != entry.recipe.shaped {
+        if slot.features_empty {
+            if !features.is_empty() {
+                return None;
+            }
+        } else if !features.iter().all(|f| f.range.is_none()) || *slot.features != *features {
             return None;
         }
-        let its = entry.boxes.at_rest.last()?;
-        if *its.coords != *instance.coords()
-            || !its.learnt.size.is_none_or(|s| s == run.size)
-            || its.learnt.held.is_some()
-        {
+        if !slot.lang_matches(run.language) || !slot.size.is_none_or(|s| s == run.size) {
             return None;
         }
+        if slot.coords_empty {
+            if !instance.coords().is_empty() {
+                return None;
+            }
+        } else if *slot.coords != *instance.coords() {
+            return None;
+        }
+        if slot.directions[1] != shaped(run) {
+            return None;
+        }
+        if !slot.no_feature_variations && slot.records != records(instance) {
+            return None;
+        }
+        let entry = &inner.entries[slot.entry];
+        let its = &entry.boxes.at_rest[slot.at_rest];
         let pieces = its.learnt.pieces.as_deref()?;
         let asked = Asked {
             instance,
@@ -658,7 +721,11 @@ impl Kept {
             let long = run.range.len() >= LONG;
             let entry = &mut inner.entries[idx];
             let its = entry.take(instance.coords(), run.size, long, with_pieces);
-            (Arc::clone(&entry.recipe), its)
+            let recipe = Arc::clone(&entry.recipe);
+            if inner.settled.as_ref().is_some_and(|s| s.entry == idx) {
+                inner.settled = None;
+            }
+            (recipe, its)
         };
         let asked = Asked {
             instance,
@@ -669,20 +736,90 @@ impl Kept {
         let result = then(&asked, &mut its.learnt);
         let settled_now = its.learnt.quiet >= 4
             && its.learnt.held.is_none()
-            && its.learnt.pieces.as_deref().is_some_and(|p| !p.is_full());
+            && its.learnt.pieces.as_deref().is_some_and(|p| !p.is_full())
+            && features.iter().all(|f| f.range.is_none());
+        let mut stored_settled = false;
         {
             let mut inner = write_lock(&self.inner);
-            if let Some(entry) = inner
+            let no_fv = *inner.no_feature_variations.get_or_insert_with(|| {
+                !has_feature_variations(&self.checked, &instance.face().font())
+            });
+            if let Some(entry_idx) = inner
                 .entries
-                .iter_mut()
-                .find(|e| Arc::ptr_eq(&e.recipe, &recipe))
+                .iter()
+                .position(|e| Arc::ptr_eq(&e.recipe, &recipe))
             {
-                if entry.put(its) {
+                let pieceable = inner.entries[entry_idx].pieceable;
+                let shaped_dir = inner.entries[entry_idx].recipe.shaped;
+                let size = its.learnt.size;
+                let evicted_front = inner.entries[entry_idx].boxes.at_rest.len() == REQUESTS;
+                let grew = inner.entries[entry_idx].put(its);
+                if evicted_front && inner.settled.as_ref().is_some_and(|s| s.entry == entry_idx) {
+                    inner.settled = None;
+                }
+                if grew {
                     inner.let_go();
+                }
+                if settled_now
+                    && pieceable
+                    && run.direction == shaped_dir
+                    && let Some(entry_idx) = inner
+                        .entries
+                        .iter()
+                        .position(|e| Arc::ptr_eq(&e.recipe, &recipe))
+                    && let Some(at_rest) =
+                        inner.entries[entry_idx].boxes.at_rest.len().checked_sub(1)
+                    && inner.entries[entry_idx].boxes.at_rest[at_rest]
+                        .learnt
+                        .pieces
+                        .is_some()
+                    && inner.entries[entry_idx].boxes.at_rest[at_rest]
+                        .learnt
+                        .held
+                        .is_none()
+                {
+                    let (lang_len, lang_inline, lang_heap) = if run.language.len() <= 16 {
+                        let mut buf = [0u8; 16];
+                        buf[..run.language.len()].copy_from_slice(run.language.as_bytes());
+                        (run.language.len() as u8, buf, None)
+                    } else {
+                        (0, [0u8; 16], Some(run.language.into()))
+                    };
+                    let coords = instance.coords();
+                    let recs = if no_fv {
+                        [None, None]
+                    } else {
+                        records(instance)
+                    };
+                    inner.settled = Some(SettledSlot {
+                        script: run.script,
+                        directions: [run.direction, shaped_dir],
+                        lang_len,
+                        lang_inline,
+                        lang_heap,
+                        no_feature_variations: no_fv,
+                        records: recs,
+                        features_empty: features.is_empty(),
+                        features: if features.is_empty() {
+                            Box::new([])
+                        } else {
+                            features.into()
+                        },
+                        coords_empty: coords.is_empty(),
+                        coords: if coords.is_empty() {
+                            Box::new([])
+                        } else {
+                            coords.into()
+                        },
+                        size,
+                        entry: entry_idx,
+                        at_rest,
+                    });
+                    stored_settled = true;
                 }
             }
         }
-        if settled_now {
+        if stored_settled {
             self.settled.store(true, Ordering::Relaxed);
         }
         result

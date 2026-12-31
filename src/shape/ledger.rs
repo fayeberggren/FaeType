@@ -76,6 +76,14 @@ impl Ledger {
         }
     }
 
+    /// Iterates over all occupied `(key, value)` entries. O(places).
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.places
+            .iter()
+            .filter(|entry| entry[0] != 0)
+            .map(|&[key, value]| (key, value))
+    }
+
     /// Where `key` stands, or else the free place for it, if one is within
     /// reach. The second product parts keys that lie at even distances, such
     /// as neighbouring glyphs, which a single one crowds for some
