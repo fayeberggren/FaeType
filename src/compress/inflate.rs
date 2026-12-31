@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-use super::checksum::{adler32, crc32};
+use super::checksum::{adler32, adler32_and_be32_sum, crc32};
 use super::copy::{BLOCK, copy_match, copy_quickly};
 use super::huffman::{Entry, Fill, Lists, room};
 use super::input::{ENDS_EARLY, Input, Split};
@@ -53,7 +53,7 @@ const FCOMMENT: usize = 16;
 
 /// The bits that index the roots of the tables ([`Lists::build`]).
 const LITERAL_ROOT: usize = 11;
-const DISTANCE_ROOT: usize = 8;
+const DISTANCE_ROOT: usize = 9;
 
 const LITERAL_ENTRIES: usize = room(288, LITERAL_ROOT);
 const DISTANCE_ENTRIES: usize = room(32, DISTANCE_ROOT);
@@ -314,8 +314,67 @@ impl<'a> Inflate<'a> {
         end
     }
 
-    /// [`Inflate::decompress`], but for keeping an error.
-    fn run(&mut self, out: &mut [u8], from: usize) -> Result<usize, Error> {
+    /// Decodes a complete zlib stream into `out` in L2-resident `64 KiB`
+    /// chunks, fusing Adler-32 verification and the big-endian `u32` SFNT
+    /// table checksum into a single pass while decoded bytes are still hot in
+    /// cache. Returns `(bytes_written, be32_checksum)`. O(input + output).
+    pub(crate) fn decompress_zlib_with_be32_sum(
+        &mut self,
+        out: &mut [u8],
+    ) -> Result<(usize, u32), Error> {
+        const CHUNK: usize = 64 * 1024;
+        let mut at = 0usize;
+        let mut be_at = 0usize;
+        let mut be_sum = 0u32;
+        loop {
+            let limit = (at + CHUNK).min(out.len());
+            let from = at;
+            let res = self.decode_step(&mut out[..limit], from);
+            match res {
+                Ok(end) => {
+                    at = end;
+                    let finished = self.state == State::Trailer
+                        || self.state == State::Done
+                        || at == out.len();
+                    let made = &out[from..at];
+                    self.total = self.total.wrapping_add(made.len() as u32);
+                    if from == be_at && (finished || (at - from) & 3 == 0) {
+                        let (next_adler, chunk_be) = adler32_and_be32_sum(self.check, made);
+                        self.check = next_adler;
+                        be_sum = be_sum.wrapping_add(chunk_be);
+                        be_at = at;
+                    } else {
+                        self.check = adler32(self.check, made);
+                        let be_end = if finished { at } else { at & !3 };
+                        if be_end > be_at {
+                            let (_, chunk_be) = adler32_and_be32_sum(1, &out[be_at..be_end]);
+                            be_sum = be_sum.wrapping_add(chunk_be);
+                            be_at = be_end;
+                        }
+                    }
+                    if self.state == State::Trailer {
+                        if let Err(err) = self.trailer() {
+                            self.state = State::Failed(err);
+                            return Err(err);
+                        }
+                        self.state = State::Done;
+                        return Ok((at, be_sum));
+                    }
+                    if finished {
+                        return Ok((at, be_sum));
+                    }
+                }
+                Err(err) => {
+                    self.state = State::Failed(err);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// Runs the decode state machine up to `out.len()` without updating the
+    /// checksum or trailer. O(input + output).
+    fn decode_step(&mut self, out: &mut [u8], from: usize) -> Result<usize, Error> {
         let mut at = from;
         loop {
             match self.state {
@@ -359,6 +418,12 @@ impl<'a> Inflate<'a> {
                 return Err(ENDS_EARLY);
             }
         }
+        Ok(at)
+    }
+
+    /// [`Inflate::decompress`], but for keeping an error.
+    fn run(&mut self, out: &mut [u8], from: usize) -> Result<usize, Error> {
+        let at = self.decode_step(out, from)?;
         let made = &out[from..at];
         self.total = self.total.wrapping_add(made.len() as u32);
         self.check = match self.format {
@@ -635,78 +700,135 @@ fn quick(tables: &Tables, input: &mut Input, out: &mut [u8], mut at: usize) -> u
     else {
         return at;
     };
-    let mut place = from;
-    let last = 8 * (piece.len() - 8) + 7;
+    let in_base = piece.as_ptr();
+    // SAFETY: `input.piece()` guarantees `piece.len() >= 8` and `(from >> 3) <= piece.len() - 8`.
+    let in_end = unsafe { in_base.add(piece.len() - 8) };
+    // SAFETY: `(from >> 3) <= piece.len() - 8`.
+    let mut in_ptr = unsafe { in_base.add(from >> 3) };
+    let mut bit_off = (from & 7) as u32;
     let start = out.as_mut_ptr();
-    // A turn begins with `at + left + BLOCK` the length of `out`: what one adds
-    // to `at` it takes from `left`.
-    loop {
-        if place > last {
-            break;
-        }
-        // SAFETY: `last` leaves 8 bytes from its byte on.
-        let word = unsafe { piece.as_ptr().add(place / 8).cast::<u64>().read_unaligned() };
-        let mut bits = u64::from_le(word) >> (place % 8);
-        // The sign makes a length or distance of an entry with SPECIAL too
-        // large for the checks below.
-        let literal = |bits: u64| tables.literals[bits as usize % (1 << LITERAL_ROOT)] as i32;
-        let mut entry = i64::from(literal(bits));
-        if entry as u32 & LITERAL != 0 {
-            // SAFETY: `BLOCK` bytes of `out` at least follow `at`, and nothing
-            // else borrows them.
-            let to = unsafe { &mut *start.add(at).cast::<[u8; 5]>() };
-            to[0] = (entry >> 16) as u8;
-            bits >>= entry & 63;
-            let next = i64::from(literal(bits));
-            if next as u32 & LITERAL != 0 {
-                // Five literals take at most 55 bits.
-                let (mut used, mut entry, mut made) = (entry as u32, next as u32, 1);
-                loop {
-                    used += entry;
-                    bits >>= entry & 63;
-                    to[made] = (entry >> 16) as u8;
-                    made += 1;
-                    if made == to.len() {
+    let lit_tab = tables.literals.as_ptr();
+    let dist_tab = tables.distances.as_ptr();
+    const LIT_MASK: usize = (1 << LITERAL_ROOT) - 1;
+    const DIST_MASK: usize = (1 << DISTANCE_ROOT) - 1;
+
+    // SAFETY: every iteration checks `in_ptr <= in_end` before an 8-byte read,
+    // and `left` keeps `BLOCK` bytes of slack after `at` in `out`.
+    unsafe {
+        while in_ptr <= in_end {
+            let mut bits = u64::from_le(in_ptr.cast::<u64>().read_unaligned()) >> bit_off;
+            let mut used = bit_off;
+            let mut entry = i64::from(*lit_tab.add(bits as usize & LIT_MASK) as i32);
+
+            if entry as u32 & LITERAL != 0 {
+                // Up to 5 literals (<= 55 bits), then fall straight through if a
+                // match follows after 1 literal, or refill and handle the match
+                // without looking it up a second time.
+                let to = start.add(at);
+                *to = (entry >> 16) as u8;
+                let n0 = (entry & 63) as u32;
+                bits >>= n0;
+                used += n0;
+                entry = i64::from(*lit_tab.add(bits as usize & LIT_MASK) as i32);
+                if entry as u32 & LITERAL != 0 {
+                    *to.add(1) = (entry >> 16) as u8;
+                    let n1 = (entry & 63) as u32;
+                    bits >>= n1;
+                    used += n1;
+                    entry = i64::from(*lit_tab.add(bits as usize & LIT_MASK) as i32);
+                    if entry as u32 & LITERAL != 0 {
+                        *to.add(2) = (entry >> 16) as u8;
+                        let n2 = (entry & 63) as u32;
+                        bits >>= n2;
+                        used += n2;
+                        entry = i64::from(*lit_tab.add(bits as usize & LIT_MASK) as i32);
+                        if entry as u32 & LITERAL != 0 {
+                            *to.add(3) = (entry >> 16) as u8;
+                            let n3 = (entry & 63) as u32;
+                            bits >>= n3;
+                            used += n3;
+                            entry = i64::from(*lit_tab.add(bits as usize & LIT_MASK) as i32);
+                            if entry as u32 & LITERAL != 0 {
+                                *to.add(4) = (entry >> 16) as u8;
+                                used += (entry & 63) as u32;
+                                in_ptr = in_ptr.add((used >> 3) as usize);
+                                bit_off = used & 7;
+                                at += 5;
+                                if left < 5 {
+                                    break;
+                                }
+                                left -= 5;
+                                continue;
+                            }
+                            at += 4;
+                            if left < 4 {
+                                in_ptr = in_ptr.add((used >> 3) as usize);
+                                bit_off = used & 7;
+                                break;
+                            }
+                            left -= 4;
+                        } else {
+                            at += 3;
+                            if left < 3 {
+                                in_ptr = in_ptr.add((used >> 3) as usize);
+                                bit_off = used & 7;
+                                break;
+                            }
+                            left -= 3;
+                        }
+                    } else {
+                        at += 2;
+                        if left < 2 {
+                            in_ptr = in_ptr.add((used >> 3) as usize);
+                            bit_off = used & 7;
+                            break;
+                        }
+                        left -= 2;
+                    }
+                    // Refill before decoding the already-looked-up match `entry`
+                    // so a full 11+5+9+13 = 38 bits are available.
+                    in_ptr = in_ptr.add((used >> 3) as usize);
+                    bit_off = used & 7;
+                    if in_ptr > in_end {
                         break;
                     }
-                    entry = literal(bits) as u32;
-                    if entry & LITERAL == 0 {
+                    bits = u64::from_le(in_ptr.cast::<u64>().read_unaligned()) >> bit_off;
+                    used = bit_off;
+                } else {
+                    at += 1;
+                    if left < 1 {
+                        in_ptr = in_ptr.add((used >> 3) as usize);
+                        bit_off = used & 7;
                         break;
                     }
+                    left -= 1;
                 }
-                at += made;
-                place += used as usize & 0xff;
-                if left < made {
-                    break;
-                }
-                left -= made;
-                continue;
             }
-            at += 1;
-            place += entry as usize & 0xff;
-            if left < 1 {
+
+            // Decode match: after at most 1 literal (<= 11 bits) + bit_off (<= 7),
+            // at least 46 bits remain >= 11 + 5 + 9 + 13 = 38 bits.
+            let length = value(bits, entry);
+            let len_used = (entry >> 8 & 63) as u32;
+            bits >>= len_used;
+            let far = i64::from(*dist_tab.add(bits as usize & DIST_MASK) as i32);
+            let distance = value(bits, far);
+            if distance > at || length > left {
+                in_ptr = in_ptr.add((used >> 3) as usize);
+                bit_off = used & 7;
                 break;
             }
-            left -= 1;
-            entry = next;
+            used += len_used + (far >> 8 & 63) as u32;
+            in_ptr = in_ptr.add((used >> 3) as usize);
+            bit_off = used & 7;
+            let begin = at;
+            at += length;
+            left -= length;
+            copy_quickly(start, begin, distance, length);
         }
-        // After a literal, a match takes at most 11 + 11 + 5 + 8 + 13 bits.
-        let length = value(bits, entry);
-        bits >>= entry >> 8 & 63;
-        let far = i64::from(tables.distances[bits as usize % (1 << DISTANCE_ROOT)] as i32);
-        let distance = value(bits, far);
-        if distance > at || length > left {
-            break;
-        }
-        place += (entry + far) as usize >> 8 & 0xff;
-        let begin = at;
-        at += length;
-        left -= length;
-        // SAFETY: `distance` is at most `begin`, and `BLOCK + left` bytes
-        // follow the match.
-        unsafe { copy_quickly(start, begin, distance, length) }
     }
-    input.skip(place - from);
+    // SAFETY: `in_ptr` stays within `piece` (`in_base <= in_ptr < in_base + piece.len()`).
+    let now = unsafe { in_ptr.offset_from(in_base) as usize } * 8 + bit_off as usize;
+    input.skip(now - from);
     at
 }
 

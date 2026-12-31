@@ -254,20 +254,21 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
         let dest = offsets[idx] as usize;
         let orig = entry.original as usize;
         let stored = &data[entry.offset..entry.offset + entry.compressed];
-        if stored.len() == orig {
+        let mut own = if stored.len() == orig {
             out[dest..dest + orig].copy_from_slice(stored);
+            checksum(&out[dest..dest + orig])
         } else {
             inflate.reset_zlib(stored, limits.work);
-            let end = inflate
-                .decompress(&mut out[dest..dest + orig], 0)
+            let (end, be_sum) = inflate
+                .decompress_zlib_with_be32_sum(&mut out[dest..dest + orig])
                 .map_err(|error| failed(error, "WOFF table stream"))?;
             limits.work = inflate.work_left();
             if !inflate.done() || end != orig {
                 return Err(super::super::tables::Error::Malformed("WOFF table length"));
             }
-        }
+            be_sum
+        };
         let table = &out[dest..dest + orig];
-        let mut own = checksum(table);
         if entry.tag == HEAD {
             own = own.wrapping_sub(u32_at(table, 8).unwrap_or(0));
             head_at = Some((dest, orig));

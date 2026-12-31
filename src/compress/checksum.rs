@@ -243,6 +243,105 @@ fn add_wide(adler: u32, data: &[u8]) -> u32 {
     b << 16 | a
 }
 
+/// Continues Adler-32 `adler` and computes the SFNT big-endian 32-bit word sum
+/// (zero-padded to 4 bytes) over `data` in a single pass. When called across
+/// chunks, every chunk before the last must have a length divisible by 4.
+/// O(n) for n bytes.
+#[inline]
+pub(crate) fn adler32_and_be32_sum(adler: u32, data: &[u8]) -> (u32, u32) {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 64 && crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2 {
+        // SAFETY: the kernel is chosen from what the CPU has.
+        return unsafe { add_wide_and_be32(adler, data) };
+    }
+    (adler32(adler, data), be32_sum_scalar(data))
+}
+
+/// Scalar big-endian 32-bit word sum, zero-padded to 4 bytes. O(n) for n bytes.
+#[inline]
+fn be32_sum_scalar(data: &[u8]) -> u32 {
+    let (words, rest) = data.as_chunks::<4>();
+    let mut sum = 0u32;
+    for &word in words {
+        sum = sum.wrapping_add(u32::from_be_bytes(word));
+    }
+    if !rest.is_empty() {
+        let mut last = [0u8; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        sum = sum.wrapping_add(u32::from_be_bytes(last));
+    }
+    sum
+}
+
+/// Fused AVX2 [`adler32`] + big-endian `u32` SFNT checksum over 64 bytes per
+/// step, reusing each loaded 32-byte vector for both sums. O(n) for n bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn add_wide_and_be32(adler: u32, data: &[u8]) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    const COUNTS: [u8; 32] = {
+        let mut counts = [0; 32];
+        let mut i = 0;
+        while i < 32 {
+            counts[i] = 32 - i as u8;
+            i += 1;
+        }
+        counts
+    };
+    // SAFETY: it reads a whole array.
+    let load = |bytes: &[u8; 32]| unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) };
+    let hsum32 = |sums| {
+        let halves = _mm_add_epi32(
+            _mm256_castsi256_si128(sums),
+            _mm256_extracti128_si256::<1>(sums),
+        );
+        let pairs = _mm_add_epi32(halves, _mm_shuffle_epi32::<0x4e>(halves));
+        _mm_cvtsi128_si32(_mm_add_epi32(pairs, _mm_shuffle_epi32::<0xb1>(pairs))) as u32
+    };
+    let zero = _mm256_setzero_si256();
+    let counts = load(&COUNTS);
+    let ones16 = _mm256_set1_epi16(1);
+    let bswap = _mm256_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8,
+        15, 14, 13, 12,
+    );
+    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
+    let mut be0 = zero;
+    let mut be1 = zero;
+    let mut be_tail = 0u32;
+    // `86 * 64 = 5504` is a multiple of 4, preserving word alignment across runs.
+    for run in data.chunks(86 * 64) {
+        let (steps, rest) = run.as_chunks::<32>();
+        let (steps, odd) = steps.as_chunks::<2>();
+        let (mut sums, mut before, mut first, mut counted) = (zero, zero, zero, zero);
+        for step in steps {
+            let [one, two] = [load(&step[0]), load(&step[1])];
+            be0 = _mm256_add_epi32(be0, _mm256_shuffle_epi8(one, bswap));
+            be1 = _mm256_add_epi32(be1, _mm256_shuffle_epi8(two, bswap));
+            before = _mm256_add_epi32(before, sums);
+            let sum = _mm256_sad_epu8(one, zero);
+            first = _mm256_add_epi32(first, sum);
+            sums = _mm256_add_epi32(_mm256_add_epi32(sums, sum), _mm256_sad_epu8(two, zero));
+            let pairs = _mm256_add_epi16(
+                _mm256_maddubs_epi16(one, counts),
+                _mm256_maddubs_epi16(two, counts),
+            );
+            counted = _mm256_add_epi32(counted, _mm256_madd_epi16(pairs, ones16));
+        }
+        b += 64 * steps.len() as u32 * a;
+        b += 64 * hsum32(before) + 32 * hsum32(first) + hsum32(counted);
+        a += hsum32(sums);
+        let odd_bytes = odd.as_flattened();
+        (a, b) = add_bytes((a, b), odd_bytes);
+        (a, b) = add_bytes((a, b), rest);
+        be_tail = be_tail
+            .wrapping_add(be32_sum_scalar(odd_bytes))
+            .wrapping_add(be32_sum_scalar(rest));
+    }
+    let be_total = hsum32(_mm256_add_epi32(be0, be1)).wrapping_add(be_tail);
+    (b << 16 | a, be_total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +419,46 @@ mod tests {
             }
             let (one, two) = data.split_at(100);
             assert_eq!(adler32(adler32(1, one), two), adler32(1, data));
+        }
+    }
+
+    #[test]
+    fn fused_adler32_and_be32_sum_matches_separate_passes() {
+        let full = vec![0xff; 3 * 5552 + 19];
+        let mixed: Vec<u8> = (0..12_000u32).map(|i| (i * 13 + i / 7) as u8).collect();
+        for data in [&full, &mixed] {
+            for len in [
+                0,
+                1,
+                2,
+                3,
+                4,
+                31,
+                32,
+                35,
+                63,
+                64,
+                65,
+                96,
+                97,
+                5504,
+                5505,
+                5508,
+                data.len(),
+            ] {
+                let slice = &data[..len.min(data.len())];
+                let expected = (adler32(1, slice), be32_sum_scalar(slice));
+                assert_eq!(adler32_and_be32_sum(1, slice), expected, "{len} bytes");
+            }
+            // Streaming across 4-byte-aligned chunks matches a single pass.
+            let mut adler = 1u32;
+            let mut be = 0u32;
+            for chunk in data.chunks(1024) {
+                let (next_adler, chunk_be) = adler32_and_be32_sum(adler, chunk);
+                adler = next_adler;
+                be = be.wrapping_add(chunk_be);
+            }
+            assert_eq!((adler, be), (adler32(1, data), be32_sum_scalar(data)));
         }
     }
 }
