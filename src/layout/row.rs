@@ -182,7 +182,7 @@ impl HitRow {
                     let next_x = lig_buf
                         .get(k as usize)
                         .map_or(pen.saturating_add(w), |&end| pen.saturating_add(end));
-                    let part_w = next_x - cur_x;
+                    let part_w = next_x.saturating_sub(cur_x);
                     if part_w < 0 {
                         mono = false;
                     }

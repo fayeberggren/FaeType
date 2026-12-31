@@ -1810,6 +1810,117 @@ fn ascii_ligatures_and_streaming_hit_caret_match_row() {
             );
         }
     }
+
+    // 3. Positive inter-unit kerning (`tail_own = 800 > base advance 500`) on >128 lines.
+    {
+        use crate::tables::kern::tests::{pairs, table};
+        let mut rows = vec![(1u16, 3u16, 800i16)];
+        rows.sort();
+        let kern = table(false, &[(1, 0, pairs(&rows))]);
+        let face = synthetic_sfnt(&[(' ', 1), ('a', 2), ('b', 3)], None, None, Some(kern));
+        let mut text = String::new();
+        for _ in 0..140 {
+            text.push_str("a ba\n");
+        }
+        let mut cache = ShapeCache::new();
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: style(&[&face], 100.0),
+        }];
+        let flow = ParagraphStyle {
+            max_width: f32::INFINITY,
+            line_height: Some(20.0),
+            ..ParagraphStyle::default()
+        };
+        let layout = ParagraphLayout::new(&mut cache, &text, &spans, &flow);
+        assert!(layout.line_count() > 128);
+        let line = layout.line_by_index(10);
+        let (_, full, edge) = layout.hit_entry_rows(10);
+        let y = line.top + line.height() / 2.0;
+        for step in -10..=200 {
+            let x = line.x - 10.0 + (line.width + 20.0) * step as f32 / 200.0;
+            let got = layout.hit_test(x, y);
+            let want_rel = full.hit(crate::layout::marks::units(f64::from(x) - edge)) as usize;
+            assert_eq!(
+                got.offset,
+                line.range.start + want_rel,
+                "positive kern streaming hit mismatch x={x}"
+            );
+        }
+        layout.stream_overflow_probe(10);
+    }
+
+    // 4. `style.size == 0.0` and zero-advance final cluster on >128 lines match full Row.
+    {
+        let mut text = String::new();
+        for _ in 0..140 {
+            text.push_str("ab\n");
+        }
+        let mut cache = ShapeCache::new();
+        let face = synthetic_sfnt(&[(' ', 1), ('a', 2), ('b', 3)], None, None, None);
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: style(&[&face], 0.0),
+        }];
+        let flow = ParagraphStyle {
+            max_width: f32::INFINITY,
+            line_height: Some(20.0),
+            ..ParagraphStyle::default()
+        };
+        let layout = ParagraphLayout::new(&mut cache, &text, &spans, &flow);
+        assert!(layout.line_count() > 128);
+        let line = layout.line_by_index(5);
+        let (_, full, edge) = layout.hit_entry_rows(5);
+        let y = line.top + line.height() / 2.0;
+        for step in -2..=20 {
+            let x = step as f32;
+            let got = layout.hit_test(x, y);
+            let want_rel = full.hit(crate::layout::marks::units(f64::from(x) - edge)) as usize;
+            assert_eq!(
+                got.offset,
+                line.range.start + want_rel,
+                "size=0 hit mismatch x={x}"
+            );
+        }
+    }
+    {
+        // GPOS SinglePos format 1: gid=3 ('b') gets x_advance delta -500 -> final cluster width 0.
+        use crate::tables::tests::Bytes;
+        let mut sp = Bytes::default();
+        sp.u16(1).u16(8).u16(4).u16((-500i16) as u16);
+        sp.u16(1).u16(1).u16(3);
+        let gpos = ot_table(b"kern", &[(1, sp.0)]);
+        let face = synthetic_sfnt(&[(' ', 1), ('a', 2), ('b', 3)], None, Some(gpos), None);
+        let mut text = String::new();
+        for _ in 0..140 {
+            text.push_str("ab\n");
+        }
+        let mut cache = ShapeCache::new();
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: style(&[&face], 100.0),
+        }];
+        let flow = ParagraphStyle {
+            max_width: f32::INFINITY,
+            line_height: Some(20.0),
+            ..ParagraphStyle::default()
+        };
+        let layout = ParagraphLayout::new(&mut cache, &text, &spans, &flow);
+        assert!(layout.line_count() > 128);
+        let line = layout.line_by_index(5);
+        let (_, full, edge) = layout.hit_entry_rows(5);
+        let y = line.top + line.height() / 2.0;
+        for step in -10..=120 {
+            let x = line.x - 10.0 + (line.width + 20.0) * step as f32 / 120.0;
+            let got = layout.hit_test(x, y);
+            let want_rel = full.hit(crate::layout::marks::units(f64::from(x) - edge)) as usize;
+            assert_eq!(
+                got.offset,
+                line.range.start + want_rel,
+                "zero-width final cluster hit mismatch x={x}"
+            );
+        }
+    }
 }
 
 #[test]

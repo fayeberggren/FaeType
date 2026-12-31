@@ -1086,7 +1086,7 @@ impl ParagraphLayout {
     }
 
     /// Zero-allocation check returning `(indent_u, edge, lay)` when `nr` is eligible for
-    /// streaming single-leg LTR hit/caret queries. O(1).
+    /// streaming single-leg LTR hit/caret queries. O(log marks).
     fn stream_setup(&self, nr: usize) -> Option<(i64, f64, &Lay)> {
         let line = &self.lines[nr];
         if self.fill(nr).is_some() || line.hang == i64::MIN || line.then == Then::Cut {
@@ -1099,15 +1099,14 @@ impl ParagraphLayout {
         let start = line.start as usize;
         let end = line.end as usize;
         let road = prose.road();
-        if road.is_spaced(start) || road.base(start) != 0 {
-            return None;
-        }
         let leg = road.leg(start);
-        if leg.until < end || road.level_of(&leg) != 0 || leg.kind != Kind::Text {
+        let mark = road.marks[leg.mark - 1];
+        if mark.base != 0 || mark.level != 0 || leg.until < end || leg.kind != Kind::Text {
             return None;
         }
         let lay = &prose.lays[usize::from(leg.lay)];
         if lay.back
+            || lay.scale <= 0
             || lay.way & (way::SPACED | way::MUTE) != 0
             || lay.way & (way::MARKED | way::MIXED) == way::MIXED
         {
@@ -1115,9 +1114,13 @@ impl ParagraphLayout {
         }
         let indent_u = road.indent(start);
         let hang_u = line.hang;
-        let width_u = line.width + hang_u;
+        let width_u = line.width.saturating_add(hang_u);
         let px = |its: i64| (its as f64 / UNIT) as f32;
-        let (indent, width, hang) = (px(indent_u), px(width_u - indent_u), px(hang_u));
+        let (indent, width, hang) = (
+            px(indent_u),
+            px(width_u.saturating_sub(indent_u)),
+            px(hang_u),
+        );
         let x = aligned(self.align, false, self.width() - indent, width - hang, hang) + indent;
         let edge = f64::from(x) - indent_u as f64 / UNIT;
         Some((indent_u, edge, lay))
@@ -1343,6 +1346,44 @@ impl ParagraphLayout {
     pub(super) fn line_by_index(&self, nr: usize) -> Line<'_> {
         self.line_at_index(nr, self.width())
     }
+
+    #[cfg(test)]
+    pub(super) fn stream_overflow_probe(&self, nr: usize) {
+        let (indent_u, _edge, lay) = self
+            .stream_setup(nr)
+            .expect("overflow probe line must be stream-eligible");
+        let line = &self.lines[nr];
+        let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<_> = machine
+            .units
+            .units
+            .iter()
+            .map(|u| (u.advance, u.tail))
+            .collect();
+        for u in &mut machine.units.units {
+            u.advance = i32::MAX;
+        }
+        let _ = stream_hit_units(
+            &mut machine.units,
+            &self.prose.text,
+            line,
+            lay,
+            indent_u,
+            i64::MAX / 2,
+        );
+        let _ = stream_caret_units(
+            &mut machine.units,
+            &self.prose.text,
+            line,
+            lay,
+            indent_u,
+            (line.end - line.start).saturating_sub(1),
+        );
+        for (u, (adv, tail)) in machine.units.units.iter_mut().zip(saved) {
+            u.advance = adv;
+            u.tail = tail;
+        }
+    }
 }
 
 impl fmt::Debug for ParagraphLayout {
@@ -1418,10 +1459,14 @@ fn next_stream_unit(
     let bytes = text.as_bytes();
     let b0 = bytes[at];
     let unit_script = if b0 < 0x80 {
-        if matches!(b0, b'\n' | b'\r' | 0x0b | 0x0c) {
+        if matches!(b0, b'\n' | b'\r' | 0x0b | 0x0c | 0x1c..=0x1e) {
             return None;
         }
-        script
+        if b0.is_ascii_alphabetic() {
+            Script::Latin
+        } else {
+            script
+        }
     } else {
         let (place, _) = Place::read(bytes, at)?;
         if is_break(place) {
@@ -1503,6 +1548,72 @@ fn char_offset(s: &str, ascii: bool, k: u32) -> usize {
     }
 }
 
+/// Returns GDEF ligature carets for cluster `c` occupying `glyphs[start_gi..end_gi]` within an LTR
+/// unit whose first glyph has extra advance `head_next`. Uses saturating `i64` arithmetic.
+/// O(glyphs in cluster).
+#[allow(clippy::too_many_arguments)]
+fn unit_gdef_carets(
+    units: &Units,
+    glyphs: &[super::units::Glyph],
+    lay: &Lay,
+    start_gi: usize,
+    end_gi: usize,
+    span: u32,
+    first_gid: u16,
+    first_x_rel: i64,
+    head_next: i32,
+    scale: i64,
+    w: i64,
+) -> Option<(i64, Vec<f32>)> {
+    if start_gi == 0 && end_gi == 1 {
+        ascii_gdef_carets(
+            lay,
+            (span - 1) as usize,
+            std::iter::once((first_gid, first_x_rel)),
+            0,
+            w,
+        )
+    } else {
+        let mut local_pen = if start_gi == 0 {
+            i64::from(head_next).saturating_mul(scale)
+        } else {
+            0
+        };
+        let iter = glyphs[start_gi..end_gi].iter().map(|&g| {
+            let (id, _, a, xo, _) = units.unpack_glyph(g);
+            let gx = local_pen.saturating_add(i64::from(xo).saturating_mul(scale));
+            local_pen = local_pen.saturating_add(i64::from(a).saturating_mul(scale));
+            (id, gx)
+        });
+        ascii_gdef_carets(lay, (span - 1) as usize, iter, 0, w)
+    }
+}
+
+/// Returns `true` when `prev` is `None` or its final glyph cluster has strictly positive advance.
+/// O(glyphs in final cluster).
+fn final_cluster_positive(units: &Units, prev: Option<u32>, prev_head_next: i32) -> bool {
+    let Some(p) = prev else {
+        return true;
+    };
+    let u = &units.units[p as usize];
+    let gs = &units.glyphs[u.glyphs[0] as usize..u.glyphs[1] as usize];
+    let Some(&last_g) = gs.last() else {
+        return false;
+    };
+    let last_c = units.glyph_cluster(last_g);
+    let mut adv = 0i64;
+    for (idx, &g) in gs.iter().enumerate().rev() {
+        if units.glyph_cluster(g) != last_c {
+            break;
+        }
+        adv = adv.saturating_add(i64::from(units.glyph_advance(g)));
+        if idx == 0 {
+            adv = adv.saturating_add(i64::from(prev_head_next));
+        }
+    }
+    adv > 0
+}
+
 /// Finds the nearest cluster boundary to `target` inside a single cached LTR unit whose clusters
 /// start at `pen_start` with `head_next` and `tail_own` kerning adjustments. O(glyphs in unit).
 #[allow(clippy::too_many_arguments)]
@@ -1536,24 +1647,26 @@ fn unit_hit(
         if c != expected {
             return None;
         }
-        let mut adv = i64::from(adv0) + if i == 0 { i64::from(head_next) } else { 0 };
-        let first_x_rel =
-            (pen - pen_start) + i64::from(if i == 0 { head_next } else { 0 } + x_off0) * scale;
+        let head = if i == 0 { i64::from(head_next) } else { 0 };
+        let mut adv = i64::from(adv0).saturating_add(head);
+        let first_x_rel = pen
+            .saturating_sub(pen_start)
+            .saturating_add(head.saturating_add(i64::from(x_off0)).saturating_mul(scale));
         let first_gid = gid;
+        let start_gi = i;
         i += 1;
         while i < glyphs.len() {
-            let (ngid, nc, nadv, _, _) = units.unpack_glyph(glyphs[i]);
+            let (_, nc, nadv, _, _) = units.unpack_glyph(glyphs[i]);
             if nc != c {
                 break;
             }
-            let _ = ngid;
-            adv += i64::from(nadv);
+            adv = adv.saturating_add(i64::from(nadv));
             i += 1;
         }
         let next_c = if i < glyphs.len() {
             units.glyph_cluster(glyphs[i]) as u32
         } else {
-            adv += i64::from(tail_own);
+            adv = adv.saturating_add(i64::from(tail_own));
             u_len
         };
         if next_c > u_len || next_c <= c {
@@ -1572,64 +1685,39 @@ fn unit_hit(
                 return Some(rel_base + if right { next_c } else { c });
             }
             // Ligature cluster: match `parted`'s exact GDEF carets or equal division.
-            let gdef = if i - 1 == 0 {
-                ascii_gdef_carets(
-                    lay,
-                    (span - 1) as usize,
-                    std::iter::once((first_gid, first_x_rel)),
-                    0,
-                    w,
-                )
-            } else {
-                let start_gi = {
-                    let mut s = i - 1;
-                    while s > 0 && units.glyph_cluster(glyphs[s - 1]) as u32 == c {
-                        s -= 1;
-                    }
-                    s
-                };
-                let mut local_pen = if start_gi == 0 {
-                    i64::from(head_next) * scale
-                } else {
-                    0
-                };
-                let iter = glyphs[start_gi..i].iter().map(|&g| {
-                    let (id, _, a, xo, _) = units.unpack_glyph(g);
-                    let gx = local_pen + i64::from(xo) * scale;
-                    local_pen += i64::from(a) * scale;
-                    (id, gx)
-                });
-                ascii_gdef_carets(lay, (span - 1) as usize, iter, 0, w)
-            };
+            let gdef = unit_gdef_carets(
+                units,
+                glyphs,
+                lay,
+                start_gi,
+                i,
+                span,
+                first_gid,
+                first_x_rel,
+                head_next,
+                scale,
+                w,
+            );
             let mut cur_x = pen;
-            if gdef.is_some() {
-                let mut buf = Vec::with_capacity(span as usize);
+            let mut buf = Vec::new();
+            let has_gdef = gdef.is_some();
+            if has_gdef {
                 ligature_ends_from_carets(gdef, scale, w, span, &mut buf);
-                for k in 0..span {
-                    let next_x = buf
-                        .get(k as usize)
-                        .map_or(end_x, |&off| pen.saturating_add(off));
-                    if next_x > target || k + 1 == span {
-                        let right = next_x.abs_diff(target) < target.abs_diff(cur_x);
-                        let ch_idx = k + u32::from(right);
-                        return Some(rel_base + c + char_offset(part, ascii, ch_idx) as u32);
-                    }
-                    cur_x = next_x;
+            }
+            for k in 0..span {
+                let next_x = if k + 1 >= span {
+                    end_x
+                } else if has_gdef {
+                    pen.saturating_add(buf[k as usize])
+                } else {
+                    pen.saturating_add(ligature_equal_end(w, span, k + 1))
+                };
+                if next_x > target || k + 1 == span {
+                    let right = next_x.abs_diff(target) < target.abs_diff(cur_x);
+                    let ch_idx = k + u32::from(right);
+                    return Some(rel_base + c + char_offset(part, ascii, ch_idx) as u32);
                 }
-            } else {
-                for k in 0..span {
-                    let next_x = if k + 1 < span {
-                        pen.saturating_add(ligature_equal_end(w, span, k + 1))
-                    } else {
-                        end_x
-                    };
-                    if next_x > target || k + 1 == span {
-                        let right = next_x.abs_diff(target) < target.abs_diff(cur_x);
-                        let ch_idx = k + u32::from(right);
-                        return Some(rel_base + c + char_offset(part, ascii, ch_idx) as u32);
-                    }
-                    cur_x = next_x;
-                }
+                cur_x = next_x;
             }
         }
         pen = end_x;
@@ -1669,9 +1757,11 @@ fn unit_caret(
         if c != expected {
             return None;
         }
-        let mut adv = i64::from(adv0) + if i == 0 { i64::from(head_next) } else { 0 };
-        let first_x_rel =
-            (pen - pen_start) + i64::from(if i == 0 { head_next } else { 0 } + x_off0) * scale;
+        let head = if i == 0 { i64::from(head_next) } else { 0 };
+        let mut adv = i64::from(adv0).saturating_add(head);
+        let first_x_rel = pen
+            .saturating_sub(pen_start)
+            .saturating_add(head.saturating_add(i64::from(x_off0)).saturating_mul(scale));
         let first_gid = gid;
         let start_gi = i;
         i += 1;
@@ -1680,13 +1770,13 @@ fn unit_caret(
             if nc != c {
                 break;
             }
-            adv += i64::from(nadv);
+            adv = adv.saturating_add(i64::from(nadv));
             i += 1;
         }
         let next_c = if i < glyphs.len() {
             units.glyph_cluster(glyphs[i]) as u32
         } else {
-            adv += i64::from(tail_own);
+            adv = adv.saturating_add(i64::from(tail_own));
             u_len
         };
         if next_c > u_len || next_c <= c {
@@ -1723,28 +1813,19 @@ fn unit_caret(
             if k == 0 {
                 return Some((pen, false));
             }
-            let gdef = if start_gi == 0 && i == 1 {
-                ascii_gdef_carets(
-                    lay,
-                    (span - 1) as usize,
-                    std::iter::once((first_gid, first_x_rel)),
-                    0,
-                    w,
-                )
-            } else {
-                let mut local_pen = if start_gi == 0 {
-                    i64::from(head_next) * scale
-                } else {
-                    0
-                };
-                let iter = glyphs[start_gi..i].iter().map(|&g| {
-                    let (id, _, a, xo, _) = units.unpack_glyph(g);
-                    let gx = local_pen + i64::from(xo) * scale;
-                    local_pen += i64::from(a) * scale;
-                    (id, gx)
-                });
-                ascii_gdef_carets(lay, (span - 1) as usize, iter, 0, w)
-            };
+            let gdef = unit_gdef_carets(
+                units,
+                glyphs,
+                lay,
+                start_gi,
+                i,
+                span,
+                first_gid,
+                first_x_rel,
+                head_next,
+                scale,
+                w,
+            );
             let off = if gdef.is_some() {
                 let mut buf = Vec::with_capacity(span as usize);
                 ligature_ends_from_carets(gdef, scale, w, span, &mut buf);
@@ -1780,6 +1861,7 @@ fn stream_hit_units(
     let mut at = start;
     let mut pen = indent_u;
     let mut prev: Option<u32> = None;
+    let mut prev_head_next = 0i32;
     let mut cached_next: Option<(u32, usize, [i32; 2])> = None;
     while at < end {
         let (nr, u_end, sums) = match cached_next.take() {
@@ -1787,9 +1869,12 @@ fn stream_hit_units(
             None => match next_stream_unit(units, text, end, at, script, voice, prev) {
                 Some(it) => it,
                 None => {
-                    // Only valid if we reached the trailing line break cleanly.
+                    // Only valid if we reached the trailing line break cleanly and the final cluster has >0 width.
                     let (place, _) = Place::read(text.as_bytes(), at)?;
-                    return is_break(place).then_some((at - start) as u32);
+                    if !is_break(place) || !final_cluster_positive(units, prev, prev_head_next) {
+                        return None;
+                    }
+                    return Some((at - start) as u32);
                 }
             },
         };
@@ -1797,40 +1882,38 @@ fn stream_hit_units(
         let adv = unit.advance;
         let has_tail = unit.tail != Tail::None;
         let pen_start = pen.saturating_add(i64::from(sums[0]).saturating_mul(scale));
-        let unit_end_x = pen_start.saturating_add(i64::from(sums[1] + adv).saturating_mul(scale));
+        let unit_end_x =
+            pen_start.saturating_add((i64::from(sums[1]) + i64::from(adv)).saturating_mul(scale));
         if adv < 0 || sums[0] < 0 || sums[1] < 0 {
             return None;
         }
-        if target < unit_end_x {
-            let mut tail_own = 0i32;
-            if has_tail && u_end < end {
-                let next_it = next_stream_unit(units, text, end, u_end, script, voice, Some(nr));
-                if let Some(it) = next_it {
-                    tail_own = it.2[0];
-                    if tail_own != 0
-                        && unit_end_x.saturating_add(i64::from(tail_own).saturating_mul(scale))
-                            <= target
-                    {
-                        cached_next = Some(it);
-                        pen = unit_end_x;
-                        prev = Some(nr);
-                        at = u_end;
-                        continue;
-                    }
-                } else {
-                    let (place, _) = Place::read(text.as_bytes(), u_end)?;
-                    if !is_break(place) {
-                        return None;
-                    }
+        let mut tail_own = 0i32;
+        let mut next_it = None;
+        if has_tail && u_end < end {
+            next_it = next_stream_unit(units, text, end, u_end, script, voice, Some(nr));
+            if let Some(it) = next_it {
+                tail_own = it.2[0];
+            } else {
+                let (place, _) = Place::read(text.as_bytes(), u_end)?;
+                if !is_break(place) {
+                    return None;
                 }
             }
+        }
+        let effective_end_x = unit_end_x.saturating_add(i64::from(tail_own).saturating_mul(scale));
+        if target < effective_end_x {
             return unit_hit(
                 units, text, lay, start, at, u_end, nr, pen_start, sums[1], tail_own, target,
             );
         }
+        cached_next = next_it;
         pen = unit_end_x;
         prev = Some(nr);
+        prev_head_next = sums[1];
         at = u_end;
+    }
+    if !final_cluster_positive(units, prev, prev_head_next) {
+        return None;
     }
     Some((end - start) as u32)
 }
@@ -1895,7 +1978,7 @@ fn stream_caret_units(
                 (target_at - at) as u32,
             );
         }
-        pen = pen_start.saturating_add(i64::from(sums[1] + adv).saturating_mul(scale));
+        pen = pen_start.saturating_add((i64::from(sums[1]) + i64::from(adv)).saturating_mul(scale));
         prev = Some(nr);
         at = u_end;
     }
