@@ -176,24 +176,41 @@ impl Packed {
         if let (true, Some(first)) = (overlap, self.flags.first_mut()) {
             *first |= OVERLAP_SIMPLE;
         }
+        glyf.reserve(
+            10 + 2 * ends.len()
+                + 2
+                + instructions.len()
+                + self.flags.len()
+                + self.x.len()
+                + self.y.len(),
+        );
         push_header(glyf, ends.len() as i16, bounds);
         for &end in ends {
-            glyf.extend(((end as u16).wrapping_sub(1)).to_be_bytes());
+            glyf.extend_from_slice(&((end as u16).wrapping_sub(1)).to_be_bytes());
         }
-        glyf.extend((instructions.len() as u16).to_be_bytes());
-        glyf.extend(instructions);
+        glyf.extend_from_slice(&(instructions.len() as u16).to_be_bytes());
+        glyf.extend_from_slice(instructions);
         // A flag and the count of its repeats, up to 255, take two bytes.
         // Two equal flags stay apart: as long, and read in fewer steps.
-        let runs = self.flags.chunk_by(|a, b| a == b);
-        for run in runs.flat_map(|run| run.chunks(256)) {
-            if run.len() > 2 {
-                glyf.extend([run[0] | REPEAT, (run.len() - 1) as u8]);
-            } else {
-                glyf.extend(run);
+        let fl = self.flags.as_slice();
+        let mut i = 0;
+        while i < fl.len() {
+            let f = fl[i];
+            let mut run = 1;
+            while i + run < fl.len() && fl[i + run] == f && run < 256 {
+                run += 1;
             }
+            if run > 2 {
+                glyf.extend_from_slice(&[f | REPEAT, (run - 1) as u8]);
+            } else if run == 2 {
+                glyf.extend_from_slice(&[f, f]);
+            } else {
+                glyf.push(f);
+            }
+            i += run;
         }
-        glyf.extend(&self.x);
-        glyf.extend(&self.y);
+        glyf.extend_from_slice(&self.x);
+        glyf.extend_from_slice(&self.y);
     }
 }
 
@@ -215,10 +232,29 @@ pub(crate) const SHORT_LOCA: usize = 2 * 0xffff;
 pub(crate) fn loca(offsets: &[u32], long: bool) -> (Vec<u8>, bool) {
     let long = long || offsets.last().is_some_and(|&end| end as usize > SHORT_LOCA);
     let loca = if long {
-        offsets.iter().flat_map(|at| at.to_be_bytes()).collect()
+        let mut out = vec![0u8; offsets.len() * 4];
+        // SAFETY: `out` has exact byte length `offsets.len() * 4`, and
+        // `write_unaligned` handles arbitrary alignment.
+        unsafe {
+            let mut dst = out.as_mut_ptr().cast::<u32>();
+            for &at in offsets {
+                dst.write_unaligned(at.to_be());
+                dst = dst.add(1);
+            }
+        }
+        out
     } else {
-        let halves = offsets.iter().map(|at| (at / 2) as u16);
-        halves.flat_map(u16::to_be_bytes).collect()
+        let mut out = vec![0u8; offsets.len() * 2];
+        // SAFETY: `out` has exact byte length `offsets.len() * 2`, and
+        // `write_unaligned` handles arbitrary alignment.
+        unsafe {
+            let mut dst = out.as_mut_ptr().cast::<u16>();
+            for &at in offsets {
+                dst.write_unaligned(((at >> 1) as u16).to_be());
+                dst = dst.add(1);
+            }
+        }
+        out
     };
     (loca, long)
 }
