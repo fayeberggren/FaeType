@@ -455,12 +455,12 @@ pub(super) fn open(data: &[u8], index: u32) -> Result<Vec<u8>> {
     super::sfnt(&decoded)
 }
 
-/// Assembles a single-face WOFF2 with a transformed `glyf` directly into its
-/// final sfnt buffer by placing `glyf` physically last while keeping the
-/// directory records sorted by tag (OpenType spec), eliminating the
+/// Assembles a single-face (or collection-face) WOFF2 with a transformed `glyf`
+/// directly into its final sfnt buffer by placing `glyf` physically last while
+/// keeping the directory records sorted by tag (OpenType spec), eliminating the
 /// intermediate `rebuilt.glyf` allocation and copy. When `with_checksums` is
 /// true, populates per-table checksums and `head`'s `checkSumAdjustment`.
-/// O(t log t + n) for t tables and n output bytes.
+/// O(t + n) for t already-sorted tables and n output bytes.
 fn assemble_glyf_last(
     data: &[u8],
     header: &Header,
@@ -470,7 +470,7 @@ fn assemble_glyf_last(
 ) -> Result<Vec<u8>> {
     let (glyf_entry, loca_entry) = face.glyf.expect("caller checked face.glyf");
     let rebuilt_hmtx = face.hmtx.map_or(0, |(h, _)| u64::from(h.original));
-    if with_checksums && header.total + rebuilt_hmtx > limit {
+    if header.total.saturating_add(rebuilt_hmtx) > limit {
         return Err(Error::Limit("decoded font size"));
     }
     let stream = header.run(data, header.total as usize)?;
@@ -481,6 +481,11 @@ fn assemble_glyf_last(
         limit,
         glyf_entry.original as usize,
     )?;
+    if let Some((h, _)) = face.hmtx
+        && u64::from(h.original) > 4u64.saturating_mul(glyf_streams.glyphs as u64)
+    {
+        return Err(Error::Malformed("WOFF2 hmtx counts"));
+    }
 
     let count = face.tables.len();
     let dir_size = 12 + 16 * count;
@@ -586,6 +591,7 @@ fn assemble_glyf_last(
         if head_len >= 52 && out[head_slot + 50..head_slot + 52] != format {
             out[head_slot + 50..head_slot + 52].copy_from_slice(&format);
             if head_len > 54 {
+                out[head_slot + 54..head_slot + head_len].fill(0);
                 head_len = 54;
                 lens[hp] = 54;
             }
@@ -1536,19 +1542,35 @@ fn components(mut reader: Reader) -> Result<(usize, bool)> {
     }
 }
 
-/// Rebuilds `hmtx` directly into `dst` from its transform: the advances, then
-/// the side bearings that are present, the others taken from `x_mins`.
-/// O(g) for g glyphs.
-fn reconstruct_hmtx_into(data: &[u8], metrics: u16, x_mins: &[i16], dst: &mut [u8]) -> Result<()> {
+/// Validates a transformed `hmtx` header and output length before allocating.
+/// Returns `(flags, reader_after_flags)`. O(1).
+fn validate_hmtx_header(
+    data: &[u8],
+    metrics: u16,
+    glyphs: usize,
+    length: u64,
+) -> Result<(u8, Reader<'_>)> {
     let mut reader = Reader::new(data);
     let flags = reader.u8()?;
     if flags & 0xfc != 0 || flags & 3 == 0 {
         return Err(Error::Malformed("WOFF2 hmtx flags"));
     }
-    let (metrics, glyphs) = (usize::from(metrics), x_mins.len());
-    if metrics == 0 || metrics > glyphs || dst.len() != 4 * metrics + 2 * (glyphs - metrics) {
+    let metrics_us = usize::from(metrics);
+    let expected = 4u64
+        .saturating_mul(metrics_us as u64)
+        .saturating_add(2u64.saturating_mul(glyphs.saturating_sub(metrics_us) as u64));
+    if metrics_us == 0 || metrics_us > glyphs || length != expected {
         return Err(Error::Malformed("WOFF2 hmtx counts"));
     }
+    Ok((flags, reader))
+}
+
+/// Rebuilds `hmtx` directly into `dst` from its transform: the advances, then
+/// the side bearings that are present, the others taken from `x_mins`.
+/// O(g) for g glyphs.
+fn reconstruct_hmtx_into(data: &[u8], metrics: u16, x_mins: &[i16], dst: &mut [u8]) -> Result<()> {
+    let (flags, mut reader) = validate_hmtx_header(data, metrics, x_mins.len(), dst.len() as u64)?;
+    let metrics = usize::from(metrics);
     let mut advances = reader;
     reader.skip(2 * metrics)?;
     let mut at = 0usize;
@@ -1574,6 +1596,7 @@ fn reconstruct_hmtx_into(data: &[u8], metrics: u16, x_mins: &[i16], dst: &mut [u
 /// advances, then the side bearings that are present, the others taken
 /// from `x_mins`. O(g) for g glyphs.
 fn reconstruct_hmtx(data: &[u8], metrics: u16, x_mins: &[i16], length: u32) -> Result<Vec<u8>> {
+    validate_hmtx_header(data, metrics, x_mins.len(), u64::from(length))?;
     let mut out = vec![0u8; length as usize];
     reconstruct_hmtx_into(data, metrics, x_mins, &mut out)?;
     Ok(out)
@@ -2339,5 +2362,54 @@ mod tests {
         let mut file = woff2(&[(1, None, 4, vec![1, 2, 3, 4])]);
         file[48 + 1] = 5;
         assert!(super::super::open(&file, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_hostile_hmtx_length_before_allocating() {
+        assert_eq!(
+            reconstruct_hmtx(&[1], 1, &[0], u32::MAX),
+            Err(Error::Malformed("WOFF2 hmtx counts"))
+        );
+    }
+
+    #[test]
+    fn open_rejects_oversized_transformed_hmtx() {
+        let glyf = contour_glyphs(0, &[(&[(10, 10, true)], 0)]);
+        let mut hhea = vec![0u8; 36];
+        hhea[35] = 1;
+        let file = woff2(&[
+            (10, None, 0, glyf),
+            (11, None, 4, vec![]),
+            (2, None, 36, hhea),
+            (0x40 | 3, None, 250_000_000, vec![1, 0, 10]),
+        ]);
+        assert_eq!(
+            super::super::open(&file, 0).map(|_| ()),
+            Err(Error::Limit("decoded font size"))
+        );
+    }
+
+    #[test]
+    fn unpacks_head_longer_than_54_with_valid_checksum() {
+        let mut head = vec![0x55u8; 100];
+        head[50] = 0;
+        head[51] = 1;
+        let glyf = contour_glyphs(0, &[(&[(300, 300, true)], 0)]);
+        let file = woff2(&[
+            (10, None, 0, glyf),
+            (11, None, 4, vec![]),
+            (1, None, 100, head),
+        ]);
+        let unpacked = unpack(&file).unwrap();
+        let directory = Directory::parse(&unpacked, 0).unwrap();
+        let head_rec = directory
+            .records(&unpacked)
+            .into_iter()
+            .find(|r| r.tag == HEAD)
+            .unwrap();
+        assert_eq!(head_rec.length, 54);
+        let start = head_rec.offset as usize;
+        assert!(unpacked[start + 54..start + 100].iter().all(|&b| b == 0));
+        assert_eq!(checksum(&unpacked), 0xb1b0_afba);
     }
 }

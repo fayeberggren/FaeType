@@ -308,8 +308,7 @@ fn add_wide_and_be32(adler: u32, data: &[u8]) -> (u32, u32) {
     let (mut a, mut b) = (adler & 0xffff, adler >> 16);
     let mut be0 = zero;
     let mut be1 = zero;
-    let mut be_tail = 0u32;
-    // `86 * 64 = 5504` is a multiple of 4, preserving word alignment across runs.
+    // `86 * 64 = 5504` is a multiple of 64, so only the final chunk can have a tail.
     for run in data.chunks(86 * 64) {
         let (steps, rest) = run.as_chunks::<32>();
         let (steps, odd) = steps.as_chunks::<2>();
@@ -331,14 +330,12 @@ fn add_wide_and_be32(adler: u32, data: &[u8]) -> (u32, u32) {
         b += 64 * steps.len() as u32 * a;
         b += 64 * hsum32(before) + 32 * hsum32(first) + hsum32(counted);
         a += hsum32(sums);
-        let odd_bytes = odd.as_flattened();
-        (a, b) = add_bytes((a, b), odd_bytes);
+        (a, b) = add_bytes((a, b), odd.as_flattened());
         (a, b) = add_bytes((a, b), rest);
-        be_tail = be_tail
-            .wrapping_add(be32_sum_scalar(odd_bytes))
-            .wrapping_add(be32_sum_scalar(rest));
     }
-    let be_total = hsum32(_mm256_add_epi32(be0, be1)).wrapping_add(be_tail);
+    let tail_start = data.len() - data.len() % 64;
+    let be_total =
+        hsum32(_mm256_add_epi32(be0, be1)).wrapping_add(be32_sum_scalar(&data[tail_start..]));
     (b << 16 | a, be_total)
 }
 
