@@ -27,6 +27,8 @@ impl Deep {
     /// Goes to the `band`th band of `place`, a shape drawn in the rows from one up to
     /// another, `size` at a time. For a shape's bands from its first down: O(p + b) in
     /// all, for p pieces and b bands.
+    #[cold]
+    #[inline(never)]
     pub fn begin<L: Lanes>(
         &mut self,
         l: L,
@@ -35,76 +37,109 @@ impl Deep {
         size: usize,
         band: usize,
     ) {
-        if self.next.is_none() {
-            self.bands.list(place, rows, size, false);
-        }
-        for above in self.next.unwrap_or(0)..band {
-            self.bands.begin(above);
-            while self.bands.eight(l, place).is_some() {}
-        }
-        self.bands.begin(band);
-        self.next = Some(band + 1);
+        l.apart(
+            #[inline(always)]
+            || {
+                if self.next.is_none() {
+                    self.bands.list(place, rows, size, false);
+                }
+                for above in self.next.unwrap_or(0)..band {
+                    self.bands.begin(above);
+                    while self.bands.eight(l, place).is_some() {}
+                }
+                self.bands.begin(band);
+                self.next = Some(band + 1);
+            },
+        );
     }
 
     /// Sums the band in the pixels of `view`, of a shape in the box `bounds`.
     /// O(p + r + n) for p pieces in the band, r rows and columns that they pass, and n
     /// pixels.
+    #[cold]
+    #[inline(never)]
     pub fn sum<L: Lanes>(&mut self, l: L, place: &Place<L>, view: [i32; 4], bounds: [i32; 4]) {
-        let [left, top, right, bottom] = view;
-        let width = (right - left) as usize;
-        self.sums.clear();
-        self.sums.resize(width * (bottom - top) as usize, 0);
-        let sums = &mut self.sums;
-        let mut add = |[row, column]: [i32; 2], change: i32| {
-            if row >= top && row < bottom && column < right {
-                let place = (row - top) as usize * width + (column.max(left) - left) as usize;
-                sums[place] = sums[place].wrapping_add(change);
-            }
-        };
-        let bounds = bounds.map(|v| l.wholes(v * ONE));
-        while let Some(placed) = self.bands.eight(l, place) {
-            let kinds = placed.kinds();
-            let [from, to] = [placed.p[0], placed.p[1]].map(|v| v.array());
-            for i in bits((kinds.steep | kinds.upright | kinds.flat).into()) {
-                let p = placed.p.map(|v| l.wholes(v.array()[i]));
-                let flat = kinds.flat >> i & 1 != 0;
-                let (mut first, mut end) = (from[i] >> 10, (to[i] + ONE - 1) >> 10);
-                if flat {
-                    end = end.min(right);
-                } else {
-                    (first, end) = (first.max(top), end.min(bottom));
-                }
-                let side = usize::from(flat);
-                for first in (first..end).step_by(8) {
-                    let lines = l.wholes(first) + l.load_wholes(&LANES);
-                    let s = step(&p, lines, [bounds[side], bounds[2 + side]]);
-                    // Along the row from each of its three pixels on.
-                    let changes = if flat {
-                        s.flat_rows()
-                    } else {
-                        s.steep().map(|change| [change, l.wholes(0)])
-                    };
-                    let changes = changes.map(|pair| pair.map(|v| v.array()));
-                    let pixels = s.first.array();
-                    for lane in 0..(end - first).min(8) as usize {
-                        let line = first + lane as i32;
-                        for (n, [begun, rest]) in (0..).zip(&changes) {
-                            let across = pixels[lane] + n;
-                            let at = if flat { [across, line] } else { [line, across] };
-                            add(at, begun[lane]);
-                            add([at[0], at[1] + 1], rest[lane]);
+        l.apart(
+            #[inline(always)]
+            || {
+                let [left, top, right, bottom] = view;
+                let width = (right - left) as usize;
+                self.sums.clear();
+                self.sums.resize(width * (bottom - top) as usize, 0);
+                let sums = &mut self.sums;
+                let mut add = |[row, column]: [i32; 2], change: i32| {
+                    if row >= top && row < bottom && column < right {
+                        let place =
+                            (row - top) as usize * width + (column.max(left) - left) as usize;
+                        sums[place] = sums[place].wrapping_add(change);
+                    }
+                };
+                let bounds = [
+                    l.wholes(bounds[0] * ONE),
+                    l.wholes(bounds[1] * ONE),
+                    l.wholes(bounds[2] * ONE),
+                    l.wholes(bounds[3] * ONE),
+                ];
+                while let Some(placed) = self.bands.eight(l, place) {
+                    let kinds = placed.kinds();
+                    let [from, to] = [placed.p[0].array(), placed.p[1].array()];
+                    for i in bits((kinds.steep | kinds.upright | kinds.flat).into()) {
+                        let p = [
+                            l.wholes(placed.p[0].array()[i]),
+                            l.wholes(placed.p[1].array()[i]),
+                            l.wholes(placed.p[2].array()[i]),
+                            l.wholes(placed.p[3].array()[i]),
+                            l.wholes(placed.p[4].array()[i]),
+                            l.wholes(placed.p[5].array()[i]),
+                            l.wholes(placed.p[6].array()[i]),
+                            l.wholes(placed.p[7].array()[i]),
+                        ];
+                        let flat = kinds.flat >> i & 1 != 0;
+                        let (mut first, mut end) = (from[i] >> 10, (to[i] + ONE - 1) >> 10);
+                        if flat {
+                            end = end.min(right);
+                        } else {
+                            (first, end) = (first.max(top), end.min(bottom));
+                        }
+                        let side = usize::from(flat);
+                        for first in (first..end).step_by(8) {
+                            let lines = l.wholes(first) + l.load_wholes(&LANES);
+                            let s = step(&p, lines, [bounds[side], bounds[2 + side]]);
+                            // Along the row from each of its three pixels on.
+                            let changes = if flat {
+                                s.flat_rows()
+                            } else {
+                                let [c0, c1, c2] = s.steep();
+                                let zero = l.wholes(0);
+                                [[c0, zero], [c1, zero], [c2, zero]]
+                            };
+                            let changes = [
+                                [changes[0][0].array(), changes[0][1].array()],
+                                [changes[1][0].array(), changes[1][1].array()],
+                                [changes[2][0].array(), changes[2][1].array()],
+                            ];
+                            let pixels = s.first.array();
+                            for lane in 0..(end - first).min(8) as usize {
+                                let line = first + lane as i32;
+                                for (n, [begun, rest]) in (0..).zip(&changes) {
+                                    let across = pixels[lane] + n;
+                                    let at = if flat { [across, line] } else { [line, across] };
+                                    add(at, begun[lane]);
+                                    add([at[0], at[1] + 1], rest[lane]);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        for row in self.sums.chunks_exact_mut(width) {
-            let mut sum = 0i32;
-            for pixel in row {
-                sum = sum.wrapping_add(*pixel);
-                *pixel = sum;
-            }
-        }
+                for row in self.sums.chunks_exact_mut(width) {
+                    let mut sum = 0i32;
+                    for pixel in row {
+                        sum = sum.wrapping_add(*pixel);
+                        *pixel = sum;
+                    }
+                }
+            },
+        );
     }
 }
 
