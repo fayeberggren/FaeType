@@ -71,27 +71,11 @@ pub(super) enum Then {
     Cut,
 }
 
-/// Flag bit in [`Atom::end`] marking a break opportunity that requires shaping fallback if taken.
+/// Flag bit in [`SoaAtoms::end`] marking a break opportunity that requires shaping fallback if taken.
 pub(super) const ATOM_UNSAFE: u32 = 0x8000_0000;
-
-/// A compact breakable segment of a uniform-scale paragraph used for fast re-breaking.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Atom {
-    /// Byte offset in the paragraph's text where this atom ends; bit 31 ([`ATOM_UNSAFE`]) marks an unsafe break.
-    pub end: u32,
-    /// Total advance in font units when continuing on the same line (including `kern` and `hang`).
-    pub adv: i16,
-    /// Trailing hanging space in font units (`0 <= hang <= adv`).
-    pub hang: u16,
-    /// Inter-atom kerning adjustment in font units from the previous atom; omitted if this atom starts a line.
-    pub kern: i16,
-    /// Restarted line-break state at `end`.
-    pub node: Node,
-}
 
 /// Structure-of-Arrays breakable atom buffer for a uniform-scale paragraph, ready for
 /// sub-linear prefix-sum line breaking in `RebreakCache`.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(super) struct SoaAtoms {
     /// Byte offset in the paragraph's text where each atom ends; bit 31 ([`ATOM_UNSAFE`]) marks an unsafe break.
@@ -262,7 +246,6 @@ impl SoaAtoms {
 }
 
 /// Saved state for O(1) rollback of [`SoaAtoms`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SoaSnapshot {
     len: usize,
@@ -271,35 +254,6 @@ pub(super) struct SoaSnapshot {
     has_hang: bool,
     total_content_fu: i32,
     max_atom_fu: i32,
-}
-
-/// Sink receiving breakable atoms from [`Machine::atoms_of_once`].
-trait AtomSink {
-    fn push(&mut self, end: u32, adv: i16, hang: u16, kern: i16, node: Node) -> bool;
-}
-
-impl AtomSink for Vec<Atom> {
-    #[inline(always)]
-    fn push(&mut self, end: u32, adv: i16, hang: u16, kern: i16, node: Node) -> bool {
-        Vec::push(
-            self,
-            Atom {
-                end,
-                adv,
-                hang,
-                kern,
-                node,
-            },
-        );
-        true
-    }
-}
-
-impl AtomSink for SoaAtoms {
-    #[inline(always)]
-    fn push(&mut self, end: u32, adv: i16, hang: u16, kern: i16, node: Node) -> bool {
-        self.push_atom(end, adv, hang, kern, node)
-    }
 }
 
 /// What ends the last line that a text may have, if there is more.
@@ -1970,38 +1924,8 @@ impl Machine {
                 }))
     }
 
-    /// Collects compact breakable [`Atom`]s for a uniform-scale paragraph `[start..end]` into
-    /// `out`, returning `(scale, then, plain_hang)` if every break opportunity is safe and fits in
-    /// [`Atom`]. O(bytes of the paragraph).
-    pub(super) fn atoms_of(
-        &mut self,
-        road: &Road,
-        start: usize,
-        end: usize,
-        out: &mut Vec<Atom>,
-    ) -> Result<Option<(i64, Then, bool)>, Unmarked> {
-        let Some(single_level) = self.check_atom_para(road, start, end) else {
-            return Ok(None);
-        };
-        let saved = out.len();
-        let res = self.steady(|machine| {
-            out.truncate(saved);
-            machine.atoms_of_once(road, start, end, out)
-        })?;
-        let Some((scale, then)) = res else {
-            out.truncate(saved);
-            return Ok(None);
-        };
-        Ok(Some((
-            scale,
-            then,
-            Self::is_plain_hang(road, start, end, single_level),
-        )))
-    }
-
     /// Collects Structure-of-Arrays prefix-sum atoms for a uniform-scale paragraph `[start..end]`
     /// into `out`, returning `(scale, then, plain_hang)`. O(bytes of the paragraph).
-    #[allow(dead_code)]
     pub(super) fn atoms_soa_of(
         &mut self,
         road: &Road,
@@ -2030,12 +1954,12 @@ impl Machine {
 
     /// Collects breakable atoms for paragraph `[start..end]` in one walk into `out`.
     /// O(bytes of the paragraph).
-    fn atoms_of_once<S: AtomSink>(
+    fn atoms_of_once(
         &mut self,
         road: &Road,
         start: usize,
         end: usize,
-        out: &mut S,
+        out: &mut SoaAtoms,
     ) -> Result<Option<(i64, Then)>, Hard> {
         let text = road.text;
         let start_node = Node::first(&text[start..]);
@@ -2078,7 +2002,7 @@ impl Machine {
                 return false;
             };
             let end_val = (at as u32) | if unsafe_cut { ATOM_UNSAFE } else { 0 };
-            if !out.push(end_val, adv, hang, pending_kern, node.restart()) {
+            if !out.push_atom(end_val, adv, hang, pending_kern, node.restart()) {
                 return false;
             }
             atom_x = now_x;

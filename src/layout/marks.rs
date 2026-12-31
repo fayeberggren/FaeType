@@ -147,13 +147,13 @@ impl Prose {
     ) {
         self.text.push_str(text);
         self.spans.reserve(spans.len());
-        for span in spans {
+        for (idx, span) in spans.iter().enumerate() {
             let last = self.spans.last().map(|its| its.1.clone());
             let styled = match last {
                 Some(last) if last.style == span.style => last,
                 last => first_styled
                     .take()
-                    .filter(|s| s.style == span.style)
+                    .filter(|s| idx == 0 || s.style == span.style)
                     .unwrap_or_else(|| Styled::new(&span.style, last.as_deref())),
             };
             let lay = self.first_lay(machine, &styled);
@@ -166,6 +166,22 @@ impl Prose {
             && let Some((_, styled, _)) = self.spans.first()
         {
             self.tabs = TabStops::new(cache, &styled.style, styled.faces.first.as_ref());
+        }
+        // Single-span horizontal non-RTL-forced text without boxes needs only one plain mark.
+        if self.marks.is_empty()
+            && self.spans.len() == 1
+            && !self.flow.vertical
+            && self.flow.level != Some(1)
+            && self.spans[0].1.style.inline_box.is_none()
+            && !(self.mixed && self.flow.line_height.is_some())
+        {
+            let level = self.flow.level.filter(|_| text.is_empty()).unwrap_or(0);
+            self.marks.push(Mark {
+                level,
+                base: level,
+                ..Mark::plain(0, self.spans[0].2)
+            });
+            return;
         }
         self.begin(machine, cache, 0..text.len(), 0..self.marks.len());
     }
@@ -547,7 +563,18 @@ impl Prose {
     /// dictionary word breaks for plain LTR complex scripts, and all if that isn't enough.
     /// As [`Prose::mark_all`].
     pub fn mark(&mut self, machine: &mut Machine, cache: &mut ShapeCache, start: usize) {
-        if self.road().is_marked(start) || !(self.turn(start) || self.mark_complex(start)) {
+        if self.road().is_marked(start) {
+            self.mark_all(machine, cache, start);
+            return;
+        }
+        if self.spans.len() == 1 {
+            let lay = &self.lays[usize::from(self.spans[0].2)];
+            if lay.way & (way::ALONE | way::MIXED | way::MUTE | way::SPACED) != way::ALONE {
+                self.mark_all(machine, cache, start);
+                return;
+            }
+        }
+        if !(self.turn(start) || self.mark_complex(start)) {
             self.mark_all(machine, cache, start);
         }
     }
@@ -689,9 +716,178 @@ impl Prose {
         self.marks.splice(first..last, marks);
     }
 
+    /// Fast path for a single-span horizontal LTR paragraph containing only ASCII letters and
+    /// spaces (at least one letter) with no letter spacing or inline box. Resolves per-character
+    /// coverage directly from the Latin fallback chain into up to 8 contiguous face runs without
+    /// running bidi, UAX #14/#29 segmentation, or full itemisation, matching [`Prose::mark_all`]
+    /// bit-for-bit. O(bytes × faces checked).
+    fn mark_ascii_plain(&mut self, machine: &mut Machine, start: usize) -> Option<usize> {
+        if self.flow.vertical || self.flow.level == Some(1) || self.spans.len() != 1 {
+            return None;
+        }
+        let end = self.text[start..]
+            .find(SEPARATORS)
+            .map_or(self.text.len(), |off| {
+                let ch = self.text[start + off..].chars().next().expect("separator");
+                start + off + ch.len_utf8()
+            });
+        let text = &self.text[start..end];
+        if text.is_empty() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let mut has_alpha = false;
+        for &b in bytes {
+            if b.is_ascii_alphabetic() {
+                has_alpha = true;
+            } else if b != b' ' {
+                return None;
+            }
+        }
+        if !has_alpha {
+            return None;
+        }
+        let styled = self.spans[0].1.clone();
+        let style = &styled.style;
+        if style.letter_spacing != 0.0 || style.inline_box.is_some() {
+            return None;
+        }
+        // `(byte_start, face_idx)` runs on the stack; overflow (> 8 runs) falls back to `mark_all`.
+        const MAX_RUNS: usize = 8;
+        let mut runs = [(0usize, 0usize); MAX_RUNS];
+        let mut run_count = 0usize;
+        let mut push_byte = |at: usize, face_idx: usize| -> bool {
+            if run_count > 0 && runs[run_count - 1].1 == face_idx {
+                return true;
+            }
+            if run_count >= MAX_RUNS {
+                return false;
+            }
+            runs[run_count] = (at, face_idx);
+            run_count += 1;
+            true
+        };
+        let mut run_lays = [(0usize, 0u16); MAX_RUNS];
+        let mut lay_count = 0usize;
+        let mut resolve_face = |face_idx: usize,
+                                face: &FaceInstance,
+                                east: bool,
+                                frame_ref: &Frame,
+                                prose: &mut Prose|
+         -> u16 {
+            for &(cached_idx, lay) in &run_lays[..lay_count] {
+                if cached_idx == face_idx {
+                    return lay;
+                }
+            }
+            let setting = ScriptMetrics::new(Some(face), Script::Latin, &styled)
+                .on(frame_ref, Orientation::Level);
+            let lay = prose.lay(machine, face, style, Script::Latin, &setting, |lay| {
+                (lay.back, lay.letters, lay.whole, lay.up, lay.presentation) =
+                    (false, true, false, false, Presentation::Text);
+                lay.way = way::MARKED | (u8::from(east) * way::EAST);
+            });
+            run_lays[lay_count] = (face_idx, lay);
+            lay_count += 1;
+            lay
+        };
+        let east = has_language(&style.language, &["zh", "ja"]);
+        match &style.faces {
+            Faces::Chain(chain) => {
+                for (i, &b) in bytes.iter().enumerate() {
+                    let ch = char::from(b);
+                    let pos = chain.iter().position(|f| f.glyph(ch).is_some())?;
+                    if !push_byte(i, pos) {
+                        return None;
+                    }
+                }
+                let own = ScriptMetrics::new(Some(&chain[runs[0].1]), Script::Latin, &styled);
+                let frame = frame(&own, None, &self.flow, &styled);
+                match self.frames.binary_search_by_key(&start, |its| its.0) {
+                    Ok(nr) => self.frames[nr].1 = frame.clone(),
+                    Err(nr) => self.frames.insert(nr, (start, frame.clone())),
+                }
+                let mut marks_buf = [Mark::plain(0, 0); MAX_RUNS];
+                for (r, &(at, face_idx)) in runs[..run_count].iter().enumerate() {
+                    let lay = resolve_face(face_idx, &chain[face_idx], east, &frame, self);
+                    marks_buf[r] = Mark {
+                        at: (start + at) as u32,
+                        lay,
+                        within: false,
+                        open: false,
+                        level: 0,
+                        base: 0,
+                        kind: Kind::Text,
+                    };
+                }
+                if start == 0 && end == self.text.len() && self.marks.len() == 1 {
+                    self.marks[0] = marks_buf[0];
+                    self.marks.extend_from_slice(&marks_buf[1..run_count]);
+                } else {
+                    self.replace(start, end, marks_buf[..run_count].to_vec());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Faces::Families(super::faces::Families {
+                collection,
+                query,
+                variations,
+            }) => {
+                let chain =
+                    collection.chain(query, variations, Script::Latin, &style.language, false);
+                for (i, &b) in bytes.iter().enumerate() {
+                    let ch = char::from(b);
+                    let mut found = None;
+                    for (idx, late) in chain.faces.iter().enumerate() {
+                        if let Some(face) = late.get()
+                            && face.glyph(ch).is_some()
+                        {
+                            found = Some(idx);
+                            break;
+                        }
+                    }
+                    if !push_byte(i, found?) {
+                        return None;
+                    }
+                }
+                let first_face = chain.faces[runs[0].1].get()?;
+                let own = ScriptMetrics::new(Some(first_face), Script::Latin, &styled);
+                let frame = frame(&own, None, &self.flow, &styled);
+                match self.frames.binary_search_by_key(&start, |its| its.0) {
+                    Ok(nr) => self.frames[nr].1 = frame.clone(),
+                    Err(nr) => self.frames.insert(nr, (start, frame.clone())),
+                }
+                let mut marks_buf = [Mark::plain(0, 0); MAX_RUNS];
+                for (r, &(at, face_idx)) in runs[..run_count].iter().enumerate() {
+                    let face = chain.faces[face_idx].get()?;
+                    let lay = resolve_face(face_idx, face, east, &frame, self);
+                    marks_buf[r] = Mark {
+                        at: (start + at) as u32,
+                        lay,
+                        within: false,
+                        open: false,
+                        level: 0,
+                        base: 0,
+                        kind: Kind::Text,
+                    };
+                }
+                if start == 0 && end == self.text.len() && self.marks.len() == 1 {
+                    self.marks[0] = marks_buf[0];
+                    self.marks.extend_from_slice(&marks_buf[1..run_count]);
+                } else {
+                    self.replace(start, end, marks_buf[..run_count].to_vec());
+                }
+            }
+        }
+        Some(end)
+    }
+
     /// Makes all marks of the paragraph at `start`, and gives its end. O(characters), and the search for
     /// their faces.
     fn mark_all(&mut self, machine: &mut Machine, cache: &mut ShapeCache, start: usize) -> usize {
+        if let Some(end) = self.mark_ascii_plain(machine, start) {
+            return end;
+        }
         let end = bidi::paragraphs(&self.text[start..])
             .next()
             .map_or(start, |its| start + its.end);

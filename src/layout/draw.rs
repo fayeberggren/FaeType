@@ -8,21 +8,143 @@ use crate::shape::{ShapedGlyph, is_default_ignorable};
 use crate::unicode::bidi::{reorder, resets_at_line_end};
 use crate::unicode::props::{Place, Script};
 
-/// A glyph on its line. Its place counts from the line's start edge: from the left, or in a
-/// paragraph from right to left, below 0, from the right.
+/// Sentinel stored in [`Drawn::y`] when `y` or `off` exceeds compact `i16` range.
+pub(super) const WIDE_Y: i16 = i16::MIN;
+
+/// Rare full-precision `(y, off)` overflow entry for a glyph at `idx` in a line's `Vec<Drawn>`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WideYOff {
+    pub idx: u32,
+    pub y: i32,
+    pub off: i32,
+}
+
+/// Optional side table holding rare out-of-`i16` `(y, off)` values sorted by glyph index.
+pub(super) type WideTable = Option<Box<Vec<WideYOff>>>;
+
+/// A glyph on its line (24 bytes, zero padding). Its place counts from the line's start edge: from
+/// the left, or in a paragraph from right to left, below 0, from the right.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Drawn {
-    /// In the walk's units.
+    /// In the walk's Q32.32 fixed-point units (`±2^31` px range).
     pub x: i64,
     /// The first byte of its cluster, counted from the line's.
     pub cluster: u32,
+    /// In font units.
+    pub advance: i32,
     pub glyph: u16,
     pub lay: u16,
-    /// In font units, y up.
-    pub y: i32,
-    /// How far right of its cluster's start it stands.
-    pub off: i32,
-    pub advance: i32,
+    /// In font units, y up. [`WIDE_Y`] signals spillover into the line's [`WideTable`].
+    pub y: i16,
+    /// How far right of its cluster's start it stands, in font units.
+    pub off: i16,
+}
+
+const _: () = assert!(std::mem::size_of::<Drawn>() == 24);
+
+/// Reads full-precision `(y, off)` for `glyph` at `idx` in its line buffer. O(1) fast path,
+/// O(log wide) on rare `i16` spillover.
+#[inline(always)]
+pub(super) fn y_off_of(glyph: &Drawn, idx: usize, wide: Option<&[WideYOff]>) -> (i32, i32) {
+    if glyph.y != WIDE_Y {
+        (i32::from(glyph.y), i32::from(glyph.off))
+    } else {
+        wide_lookup(wide, idx)
+    }
+}
+
+/// Cold lookup of spillover `(y, off)` for glyph `idx`. O(log wide).
+#[cold]
+fn wide_lookup(wide: Option<&[WideYOff]>, idx: usize) -> (i32, i32) {
+    let Some(entries) = wide else {
+        return (i32::from(WIDE_Y), 0);
+    };
+    let key = idx as u32;
+    entries
+        .binary_search_by_key(&key, |entry| entry.idx)
+        .map_or((i32::from(WIDE_Y), 0), |pos| {
+            (entries[pos].y, entries[pos].off)
+        })
+}
+
+/// Cold insert/update of a spillover `(y, off)` entry, keeping `wide` sorted by `idx`. O(wide).
+#[cold]
+fn wide_upsert(wide: &mut WideTable, idx: usize, y: i32, off: i32) {
+    let entries = wide.get_or_insert_with(|| Box::new(Vec::new()));
+    let key = idx as u32;
+    match entries.binary_search_by_key(&key, |entry| entry.idx) {
+        Ok(pos) => {
+            entries[pos].y = y;
+            entries[pos].off = off;
+        }
+        Err(pos) => entries.insert(pos, WideYOff { idx: key, y, off }),
+    }
+}
+
+/// Packs a [`Drawn`], spilling `(y, off)` into `wide` if `y == WIDE_Y` or either overflows `i16`.
+/// O(1) on normal glyphs.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_drawn(
+    x: i64,
+    cluster: u32,
+    glyph: u16,
+    lay: u16,
+    advance: i32,
+    y: i32,
+    off: i32,
+    idx: usize,
+    wide: &mut WideTable,
+) -> Drawn {
+    let (cy, coff) = if y != i32::from(WIDE_Y)
+        && let (Ok(y16), Ok(o16)) = (i16::try_from(y), i16::try_from(off))
+    {
+        (y16, o16)
+    } else {
+        wide_upsert(wide, idx, y, off);
+        (WIDE_Y, 0)
+    };
+    Drawn {
+        x,
+        cluster,
+        advance,
+        glyph,
+        lay,
+        y: cy,
+        off: coff,
+    }
+}
+
+/// Adds `delta` font units to `glyph`'s offset at `idx`, spilling to `wide` on `i16` overflow.
+/// O(1) on normal glyphs.
+#[inline(always)]
+pub(super) fn add_off(glyph: &mut Drawn, wide: &mut WideTable, idx: usize, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    if glyph.y != WIDE_Y {
+        let next = i32::from(glyph.off).saturating_add(delta);
+        if let Ok(o16) = i16::try_from(next) {
+            glyph.off = o16;
+        } else {
+            let old_y = i32::from(glyph.y);
+            glyph.y = WIDE_Y;
+            glyph.off = 0;
+            wide_upsert(wide, idx, old_y, next);
+        }
+    } else {
+        add_off_wide(wide, idx, delta);
+    }
+}
+
+/// Cold update of a spillover glyph's offset. O(log wide).
+#[cold]
+fn add_off_wide(wide: &mut WideTable, idx: usize, delta: i32) {
+    if let Some(entries) = wide.as_deref_mut()
+        && let Ok(pos) = entries.binary_search_by_key(&(idx as u32), |entry| entry.idx)
+    {
+        entries[pos].off = entries[pos].off.saturating_add(delta);
+    }
 }
 
 /// The part of a line from one mark to the next.
@@ -46,6 +168,8 @@ pub(super) struct Part {
 /// A line's glyphs with the runs that they are of, in the order of the text.
 pub(super) struct Set {
     pub parts: Vec<Part>,
+    /// Rare full-precision `(y, off)` entries for glyphs whose `y == WIDE_Y`.
+    pub wide: WideTable,
     /// Where the line begins in the text, and the separators that end it on the line.
     start: usize,
     pub until: u32,
@@ -113,6 +237,7 @@ impl Machine {
         let mut script = walk.node.script;
         let mut single_graphemes = true;
         let mut ascii_only = true;
+        let mut wide: WideTable = None;
         let span = end - start;
         let est = if span > 0 && road.text.as_bytes()[start] >= 0x80 {
             span / 2 + 4
@@ -236,22 +361,23 @@ impl Machine {
                             out.push(Drawn {
                                 x,
                                 cluster: (walk.at - start) as u32,
+                                advance: adv,
                                 glyph: single.glyph,
                                 lay: lay_idx,
                                 y: 0,
                                 off: 0,
-                                advance: adv,
                             });
-                            if (own, next_s) != (0, 0)
-                                && let Ok([last, first]) =
-                                    out.get_disjoint_mut([from_idx.wrapping_sub(1), from_idx])
-                            {
-                                last.advance += own;
+                            if (own, next_s) != (0, 0) && from_idx > 0 && from_idx < out.len() {
+                                out[from_idx - 1].advance =
+                                    out[from_idx - 1].advance.saturating_add(own);
                                 if back {
-                                    last.off += own;
+                                    add_off(&mut out[from_idx - 1], &mut wide, from_idx - 1, own);
                                 }
-                                first.advance += next_s;
-                                first.off += if back { 0 } else { next_s };
+                                out[from_idx].advance =
+                                    out[from_idx].advance.saturating_add(next_s);
+                                if !back {
+                                    add_off(&mut out[from_idx], &mut wide, from_idx, next_s);
+                                }
                             }
                             walk.x = next_x;
                             walk.at = next_at;
@@ -301,18 +427,18 @@ impl Machine {
                         lay,
                         base,
                         out,
+                        &mut wide,
                     );
-                    if (own, next) != (0, 0)
-                        && let Ok([last, first]) =
-                            out.get_disjoint_mut([from.wrapping_sub(1), from])
-                    {
-                        last.advance += own;
+                    if (own, next) != (0, 0) && from > 0 && from < out.len() {
+                        out[from - 1].advance = out[from - 1].advance.saturating_add(own);
                         if lay.back {
-                            last.off += own;
+                            add_off(&mut out[from - 1], &mut wide, from - 1, own);
                         }
-                        first.advance += next;
+                        out[from].advance = out[from].advance.saturating_add(next);
                         // As much of it is within its cluster.
-                        first.off += if lay.back { 0 } else { next };
+                        if !lay.back {
+                            add_off(&mut out[from], &mut wide, from, next);
+                        }
                     }
                     walk.node = self.behind(&piece);
                     self.step(&mut walk, &piece);
@@ -343,6 +469,7 @@ impl Machine {
                 rest.lay,
                 until,
                 out,
+                &mut wide,
             );
             let end = (road.text.len() - start) as u32;
             parts.push(Part {
@@ -362,6 +489,7 @@ impl Machine {
         }
         Ok(Set {
             parts: Vec::new(),
+            wide,
             start,
             until,
             indent,
@@ -375,6 +503,7 @@ impl Machine {
 
 /// Places compact cached unit glyphs directly into `out` from `pen` on. O(glyphs).
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn lay_out_units(
     units: &units::Units,
     range: std::ops::Range<usize>,
@@ -383,21 +512,25 @@ fn lay_out_units(
     lay: &Lay,
     base: u32,
     out: &mut Vec<Drawn>,
+    wide: &mut WideTable,
 ) -> i64 {
     let (scale, back) = (lay.scale, lay.back);
     for &its in &units.glyphs[range] {
         let (glyph, cluster, x_advance, x_offset, y_offset) = units.unpack_glyph(its);
         let next = pen + i64::from(x_advance) * scale;
         let x = if back { -next } else { pen };
-        out.push(Drawn {
-            x: x + i64::from(x_offset) * scale,
-            cluster: base.wrapping_add(cluster),
+        let idx = out.len();
+        out.push(pack_drawn(
+            x + i64::from(x_offset) * scale,
+            base.wrapping_add(cluster),
             glyph,
-            lay: lay_idx,
-            y: y_offset,
-            off: x_offset,
-            advance: x_advance,
-        });
+            lay_idx,
+            x_advance,
+            y_offset,
+            x_offset,
+            idx,
+            wide,
+        ));
         pen = next;
     }
     pen
@@ -406,6 +539,7 @@ fn lay_out_units(
 /// Puts `glyphs`, in the order of the text, side by side from `pen` on behind `out`, and gives where
 /// the last one ends. Their clusters are counted from `base` on. O(glyphs).
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn lay_out(
     glyphs: impl Iterator<Item = ShapedGlyph>,
     mut pen: i64,
@@ -414,19 +548,23 @@ fn lay_out(
     lay: u16,
     base: u32,
     out: &mut Vec<Drawn>,
+    wide: &mut WideTable,
 ) -> i64 {
     for glyph in glyphs {
         let next = pen + i64::from(glyph.x_advance) * scale;
         let x = if back { -next } else { pen };
-        out.push(Drawn {
-            x: x + i64::from(glyph.x_offset) * scale,
-            cluster: base.wrapping_add(glyph.cluster),
-            glyph: glyph.glyph,
+        let idx = out.len();
+        out.push(pack_drawn(
+            x + i64::from(glyph.x_offset) * scale,
+            base.wrapping_add(glyph.cluster),
+            glyph.glyph,
             lay,
-            y: glyph.y_offset,
-            off: glyph.x_offset,
-            advance: glyph.x_advance,
-        });
+            glyph.x_advance,
+            glyph.y_offset,
+            glyph.x_offset,
+            idx,
+            wide,
+        ));
         pen = next;
     }
     pen
@@ -434,8 +572,14 @@ fn lay_out(
 
 impl Drawn {
     /// Where its cluster or the part of it begins on the left.
-    pub(super) fn left(&self, road: &Road) -> i64 {
-        self.x - i64::from(self.off) * road.lays[usize::from(self.lay)].scale
+    #[inline(always)]
+    pub(super) fn left_at(&self, road: &Road, idx: usize, wide: Option<&[WideYOff]>) -> i64 {
+        let off = if self.y != WIDE_Y {
+            i32::from(self.off)
+        } else {
+            wide_lookup(wide, idx).1
+        };
+        self.x - i64::from(off) * road.lays[usize::from(self.lay)].scale
     }
 }
 
@@ -456,7 +600,7 @@ fn white_from(text: &str) -> u32 {
 impl Part {
     /// Has its glyphs, which are white space, follow each other to the left if it is to go `back`,
     /// and else to the right. O(glyphs).
-    fn turn(&mut self, road: &Road, back: bool, glyphs: &mut [Drawn]) {
+    fn turn(&mut self, road: &Road, back: bool, glyphs: &mut [Drawn], wide: Option<&[WideYOff]>) {
         if std::mem::replace(&mut self.back, back) == back {
             return;
         }
@@ -464,12 +608,10 @@ impl Part {
         // Where each begins and the last one ends, in the order of the text.
         let mut edges: Vec<i64> = own
             .iter()
-            .map(|glyph| {
-                if back {
-                    glyph.left(road)
-                } else {
-                    -glyph.left(road)
-                }
+            .enumerate()
+            .map(|(nr, glyph)| {
+                let left = glyph.left_at(road, self.first + nr, wide);
+                if back { left } else { -left }
             })
             .collect();
         if back {
@@ -478,7 +620,8 @@ impl Part {
             edges.insert(0, self.x)
         }
         for (nr, glyph) in own.iter_mut().enumerate() {
-            glyph.x += if back { -edges[nr + 1] } else { edges[nr] } - glyph.left(road);
+            let left = glyph.left_at(road, self.first + nr, wide);
+            glyph.x += if back { -edges[nr + 1] } else { edges[nr] } - left;
         }
     }
 }
@@ -489,6 +632,7 @@ impl Set {
     /// left to right (L2). O(parts × resets + bytes of the line).
     pub fn order(&mut self, road: &Road, base: u8, glyphs: &mut [Drawn]) {
         let text = &road.text[self.start..][..self.until as usize];
+        let wide = self.wide.as_deref().map(Vec::as_slice);
         let parts = &mut self.parts;
         if !parts
             .iter()
@@ -534,9 +678,9 @@ impl Set {
                             parts.insert(nr + 1, right);
                         } else if split > last.first && split < last.end {
                             let x = if last.back {
-                                -glyphs[split - 1].left(road)
+                                -glyphs[split - 1].left_at(road, split - 1, wide)
                             } else {
-                                glyphs[split].left(road)
+                                glyphs[split].left_at(road, split, wide)
                             };
                             let right = Part {
                                 first: split,
@@ -552,7 +696,7 @@ impl Set {
                     let last = &mut parts[nr];
                     if last.at >= from {
                         last.level = base;
-                        last.turn(road, base % 2 == 1, glyphs);
+                        last.turn(road, base % 2 == 1, glyphs, wide);
                         continue;
                     }
                     let split = last.first
@@ -568,16 +712,16 @@ impl Set {
                             ..*last
                         };
                         (last.end, last.until, last.width) = (last.first, from, 0);
-                        right.turn(road, base % 2 == 1, glyphs);
+                        right.turn(road, base % 2 == 1, glyphs, wide);
                         parts.insert(nr + 1, right);
                         continue;
                     }
                     // Where the glyph at the split begins, which from right to left is where the one
                     // before it ends.
                     let x = if last.back {
-                        -glyphs[split - 1].left(road)
+                        -glyphs[split - 1].left_at(road, split - 1, wide)
                     } else {
-                        glyphs[split].left(road)
+                        glyphs[split].left_at(road, split, wide)
                     };
                     let mut right = Part {
                         first: split,
@@ -588,7 +732,7 @@ impl Set {
                         ..*last
                     };
                     (last.end, last.until, last.width) = (split, from, x - last.x);
-                    right.turn(road, base % 2 == 1, glyphs);
+                    right.turn(road, base % 2 == 1, glyphs, wide);
                     parts.insert(nr + 1, right);
                 }
             }

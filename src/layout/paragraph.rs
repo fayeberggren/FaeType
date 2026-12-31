@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::draw::{Drawn, Part};
+use super::draw::{Drawn, Part, WideTable, y_off_of};
 use super::faces::{Faces, Styled};
 use super::itemize::Presentation;
 use super::marks::{Flow, Kind, Lay, Prose, held, units};
@@ -18,9 +18,10 @@ use super::shaped::{
     pixels,
 };
 use super::units::{
-    ANY, MID, State, UNIT_ASCII, UNIT_SINGLE_GRAPHEME, UNIT_SINGLE_SCRIPT, Units, unit_end,
+    ANY, MID, State, UNIT_ASCII, UNIT_NEGATIVE_ADVANCE, UNIT_SINGLE_GRAPHEME, UNIT_SINGLE_SCRIPT,
+    Units, unit_end,
 };
-use super::walk::{ATOM_UNSAFE, Atom, Break, Machine, Road, Then, UNIT, Unmarked};
+use super::walk::{ATOM_UNSAFE, Break, Machine, Road, SoaAtoms, Then, UNIT, Unmarked};
 use super::{
     Affinity, Align, Caret, CaretRect, Cursor, InlineBox, ParagraphStyle, Style, StyleSpan,
     WritingMode,
@@ -44,22 +45,34 @@ pub struct Glyph {
     pub cluster: usize,
 }
 
-/// Compact per-paragraph breakable atom table built lazily on [`ParagraphLayout::rebreak`].
+/// Compact per-paragraph metadata for the lazily built Structure-of-Arrays [`RebreakCache`].
 struct ParaAtoms {
     start: u32,
     end: u32,
-    /// `None` when this paragraph cannot use the fast atom table (mixed lays, spacing, unsafe cuts).
+    /// `None` when this paragraph cannot use the fast atom table (mixed lays, spacing, overflow).
     atoms: Option<Range<usize>>,
+    /// Starting index into [`RebreakCache::kern`] when this paragraph has any non-zero kerning.
+    kern_start: Option<usize>,
     start_state: Node,
     scale: i64,
     indent: i64,
     line_height: f64,
     then: Then,
     plain_hang: bool,
+    monotone: bool,
+    has_hang: bool,
+    total_content_fu: i32,
 }
 
+/// Structure-of-Arrays prefix-sum atom table shared across all paragraphs of a layout, built
+/// lazily on the first [`ParagraphLayout::rebreak`] at a new width.
 struct RebreakCache {
-    atoms: Vec<Atom>,
+    end: Vec<u32>,
+    px: Vec<i32>,
+    hang: Vec<u16>,
+    /// Packed inter-atom kerning adjustments only for paragraphs with `kern_start.is_some()`.
+    kern: Vec<i16>,
+    node: Vec<Node>,
     paras: Vec<ParaAtoms>,
 }
 
@@ -134,6 +147,7 @@ impl Clone for ParagraphLayout {
 /// Placed glyphs and parts of a plain line in a single shared allocation.
 struct FastLine {
     glyphs: Vec<Drawn>,
+    wide: WideTable,
     parts: Vec<Part>,
     until: u32,
     hang: i64,
@@ -472,7 +486,8 @@ impl ParagraphLayout {
     }
 
     /// Re-breaks lines to fit `max_width` and `max_lines` with alignment `align`. O(1) if only
-    /// `align` changes, O(atoms) with a warm rebreak table, else O(bytes).
+    /// `align` changes, O(lines × log(atoms/line)) with a warm monotone SoA rebreak table,
+    /// O(atoms) for non-monotone paragraphs, else O(bytes).
     pub fn rebreak(
         &mut self,
         cache: &mut ShapeCache,
@@ -509,7 +524,9 @@ impl ParagraphLayout {
         self.again(&mut m, cache);
     }
 
-    /// Builds a compact break-atom table from the current paragraph boundaries. O(bytes).
+    /// Builds a lazy Structure-of-Arrays prefix-sum atom table from the current paragraph
+    /// boundaries, keeping per-paragraph `px` 0-based to prevent cross-paragraph `i32` overflow.
+    /// O(bytes).
     fn build_rebreak_cache(
         &mut self,
         machine: &mut Machine,
@@ -530,25 +547,50 @@ impl ParagraphLayout {
         if ranges.is_empty() {
             return None;
         }
-        let mut atoms = Vec::new();
+        let mut scratch = SoaAtoms::new();
+        let mut end_all = Vec::new();
+        let mut px_all = Vec::new();
+        let mut hang_all = Vec::new();
+        let mut kern_all = Vec::new();
+        let mut node_all = Vec::new();
         let mut paras = Vec::with_capacity(ranges.len());
         let mut any_fast = false;
         for (start, end) in ranges {
             let built = loop {
-                let before = atoms.len();
+                scratch.clear();
                 let road = self.prose.road();
-                match machine.atoms_of(&road, start, end, &mut atoms) {
+                match machine.atoms_soa_of(&road, start, end, &mut scratch) {
                     Ok(Some((scale, then, plain_hang))) => {
-                        let range = before..atoms.len();
+                        let base = end_all.len();
+                        let len = scratch.len();
+                        let kern_start = if scratch.has_kern {
+                            let ks = kern_all.len();
+                            kern_all.extend_from_slice(&scratch.kern);
+                            Some(ks)
+                        } else {
+                            None
+                        };
+                        end_all.extend_from_slice(&scratch.end);
+                        px_all.extend_from_slice(&scratch.px);
+                        hang_all.extend_from_slice(&scratch.hang);
+                        node_all.extend_from_slice(&scratch.node);
                         any_fast = true;
-                        break Some((range, scale, then, road.indent(start), plain_hang));
+                        break Some((
+                            base..base + len,
+                            kern_start,
+                            scale,
+                            then,
+                            road.indent(start),
+                            plain_hang,
+                            scratch.monotone,
+                            scratch.has_hang,
+                            scratch.total_content_fu,
+                        ));
                     }
                     Ok(None) => {
-                        atoms.truncate(before);
                         break None;
                     }
                     Err(Unmarked) => {
-                        atoms.truncate(before);
                         self.prose.mark(machine, cache, start);
                     }
                 }
@@ -569,35 +611,63 @@ impl ParagraphLayout {
                 0.0
             };
             match built {
-                Some((range, scale, then, indent, plain_hang)) => paras.push(ParaAtoms {
+                Some((
+                    range,
+                    kern_start,
+                    scale,
+                    then,
+                    indent,
+                    plain_hang,
+                    monotone,
+                    has_hang,
+                    total_content_fu,
+                )) => paras.push(ParaAtoms {
                     start: start as u32,
                     end: end as u32,
                     atoms: Some(range),
+                    kern_start,
                     start_state: Node::first(&self.prose.text[start..]),
                     scale,
                     indent,
                     line_height,
                     then,
                     plain_hang,
+                    monotone,
+                    has_hang,
+                    total_content_fu,
                 }),
                 None => paras.push(ParaAtoms {
                     start: start as u32,
                     end: end as u32,
                     atoms: None,
+                    kern_start: None,
                     start_state: Node::first(&self.prose.text[start..]),
                     scale: 0,
                     indent: 0,
                     line_height,
                     then: Then::Nothing,
                     plain_hang: false,
+                    monotone: false,
+                    has_hang: false,
+                    total_content_fu: 0,
                 }),
             }
         }
-        any_fast.then(|| Arc::new(RebreakCache { atoms, paras }))
+        any_fast.then(|| {
+            Arc::new(RebreakCache {
+                end: end_all,
+                px: px_all,
+                hang: hang_all,
+                kern: kern_all,
+                node: node_all,
+                paras,
+            })
+        })
     }
 
-    /// Re-breaks all paragraphs using the precomputed atom table, falling back to `paragraph()`
-    /// for any ineligible or single-atom-overflowing paragraph. O(atoms).
+    /// Re-breaks all paragraphs using the precomputed SoA atom table, falling back to `paragraph()`
+    /// for any ineligible, unsafe-cut, or single-atom-overflowing paragraph. O(lines × log(atoms/line))
+    /// when monotone, else O(atoms).
     fn rebreak_from_cache(&mut self, rc: &RebreakCache, cache: &mut ShapeCache) {
         self.lines.clear();
         let limit = if self.max_width.is_finite() {
@@ -609,8 +679,8 @@ impl ParagraphLayout {
         let mut machine_guard: Option<std::sync::MutexGuard<'_, Machine>> = None;
         for para in &rc.paras {
             let saved = self.lines.len();
-            if let Some(range) = &para.atoms
-                && self.rebreak_para(para, &rc.atoms[range.clone()], limit)
+            if let Some(range) = para.atoms.clone()
+                && self.rebreak_para_soa(para, rc, range, limit)
             {
                 continue;
             }
@@ -622,9 +692,23 @@ impl ParagraphLayout {
         self.update_content_width();
     }
 
-    /// Re-breaks one eligible paragraph from its [`Atom`] slice. Returns `false` if a single atom
-    /// overflows an empty line (requiring grapheme-level fallback). O(atoms in paragraph).
-    fn rebreak_para(&mut self, para: &ParaAtoms, atoms: &[Atom], limit: i64) -> bool {
+    /// Re-breaks one eligible paragraph from its SoA prefix-sum atom slices. Uses exponential
+    /// galloping over `px` when `para.monotone` (exact O(lines × log(atoms/line))), falling back
+    /// cleanly to exact linear checks when `!para.monotone`. Returns `false` if a single atom
+    /// overflows an empty line or a soft break hits an `ATOM_UNSAFE` cut.
+    fn rebreak_para_soa(
+        &mut self,
+        para: &ParaAtoms,
+        rc: &RebreakCache,
+        range: Range<usize>,
+        limit: i64,
+    ) -> bool {
+        let end = &rc.end[range.clone()];
+        let px = &rc.px[range.clone()];
+        let hang = &rc.hang[range.clone()];
+        let node = &rc.node[range.clone()];
+        let kern = para.kern_start.map(|ks| &rc.kern[ks..ks + range.len()]);
+        let n = px.len();
         let scale = para.scale;
         let mut bottom = self.bottom();
         let mut line_start = para.start;
@@ -642,6 +726,213 @@ impl ParagraphLayout {
         } else {
             (limit.max(line_indent) - line_indent).div_euclid(scale)
         };
+        if n == 0 {
+            bottom += para.line_height;
+            let width = line_indent.max(0);
+            self.lines.push(Break {
+                width,
+                hang: if para.plain_hang { 0 } else { i64::MIN },
+                start: para.start,
+                end: para.end,
+                para_start: para.start,
+                state: para.start_state,
+                then: para.then,
+                bottom,
+            });
+            return true;
+        }
+        // O(1) single-line fast skip when the whole paragraph fits (including any trailing hang).
+        if (limit == i64::MAX && kern.is_none_or(|k| k[0] == 0))
+            || (para.monotone && kern.is_none() && i64::from(px[n - 1]) <= limit_fu)
+        {
+            let x_fu = i64::from(px[n - 1]);
+            let content_fu = if para.has_hang {
+                i64::from(para.total_content_fu)
+            } else {
+                x_fu
+            };
+            bottom += para.line_height;
+            let width = (line_indent + content_fu * scale).max(0);
+            let full = line_indent + x_fu * scale;
+            let line_hang = if para.plain_hang && full >= width {
+                full - width
+            } else {
+                i64::MIN
+            };
+            self.lines.push(Break {
+                width,
+                hang: line_hang,
+                start: line_start,
+                end: para.end,
+                para_start: para.start,
+                state: line_state,
+                then: para.then,
+                bottom,
+            });
+            return true;
+        }
+        if para.monotone && !para.has_hang {
+            let mut s = 0usize;
+            let mut prev_len = 0usize;
+            loop {
+                let px_before = if s == 0 { 0 } else { i64::from(px[s - 1]) };
+                let kern_s = kern.map_or(0, |k| i64::from(k[s]));
+                let base_px = px_before + kern_s;
+                let goal = base_px.saturating_add(limit_fu);
+                let j = if n - s <= 12 || (prev_len > 0 && prev_len <= 6) {
+                    let mut p = s;
+                    while p < n && i64::from(px[p]) <= goal {
+                        p += 1;
+                    }
+                    p
+                } else {
+                    first_over_hint(px, s, goal, prev_len)
+                };
+                if j == n {
+                    let x_fu = i64::from(px[n - 1]) - base_px;
+                    bottom += para.line_height;
+                    let width = (line_indent + x_fu * scale).max(0);
+                    let line_hang = if para.plain_hang { 0 } else { i64::MIN };
+                    self.lines.push(Break {
+                        width,
+                        hang: line_hang,
+                        start: line_start,
+                        end: para.end,
+                        para_start: para.start,
+                        state: line_state,
+                        then: para.then,
+                        bottom,
+                    });
+                    return true;
+                }
+                if j == s {
+                    return false;
+                }
+                let k = j - 1;
+                let end_k = end[k];
+                if end_k & ATOM_UNSAFE != 0 {
+                    return false;
+                }
+                let x_fu = i64::from(px[k]) - base_px;
+                bottom += para.line_height;
+                let width = (line_indent + x_fu * scale).max(0);
+                let line_hang = if para.plain_hang { 0 } else { i64::MIN };
+                let prev_end = end_k & !ATOM_UNSAFE;
+                self.lines.push(Break {
+                    width,
+                    hang: line_hang,
+                    start: line_start,
+                    end: prev_end,
+                    para_start: para.start,
+                    state: line_state,
+                    then: Then::Soft,
+                    bottom,
+                });
+                prev_len = j - s;
+                s = j;
+                line_start = prev_end;
+                line_state = node[k];
+                line_indent = 0;
+                limit_fu = cont_limit_fu;
+            }
+        }
+        if para.monotone {
+            let mut s = 0usize;
+            let mut prev_len = 0usize;
+            loop {
+                let px_before = if s == 0 { 0 } else { i64::from(px[s - 1]) };
+                let kern_s = kern.map_or(0, |k| i64::from(k[s]));
+                let base_px = px_before + kern_s;
+                let limit_px = base_px.saturating_add(limit_fu);
+                let (mut j, mut content_px) = if n - s > 64 && prev_len > 8 {
+                    let m = first_over_hint(px, s, limit_px, prev_len);
+                    let c = if m > s {
+                        if hang[m - 1] != u16::MAX {
+                            i64::from(px[m - 1]) - i64::from(hang[m - 1])
+                        } else {
+                            (s..m - 1)
+                                .rev()
+                                .find(|&idx| hang[idx] != u16::MAX)
+                                .map_or(base_px, |idx| i64::from(px[idx]) - i64::from(hang[idx]))
+                        }
+                    } else {
+                        base_px
+                    };
+                    (m, c)
+                } else {
+                    (s, base_px)
+                };
+                while j < n {
+                    let h = hang[j];
+                    if h != u16::MAX {
+                        let c = i64::from(px[j]) - i64::from(h);
+                        if c > limit_px {
+                            if j == s {
+                                return false;
+                            }
+                            break;
+                        }
+                        content_px = c;
+                    }
+                    j += 1;
+                }
+                let content_fu = content_px - base_px;
+                if j == n {
+                    let x_fu = i64::from(px[n - 1]) - base_px;
+                    bottom += para.line_height;
+                    let width = (line_indent + content_fu * scale).max(0);
+                    let full = line_indent + x_fu * scale;
+                    let line_hang = if para.plain_hang && full >= width {
+                        full - width
+                    } else {
+                        i64::MIN
+                    };
+                    self.lines.push(Break {
+                        width,
+                        hang: line_hang,
+                        start: line_start,
+                        end: para.end,
+                        para_start: para.start,
+                        state: line_state,
+                        then: para.then,
+                        bottom,
+                    });
+                    return true;
+                }
+                let k = j - 1;
+                let end_k = end[k];
+                if end_k & ATOM_UNSAFE != 0 {
+                    return false;
+                }
+                let x_fu = i64::from(px[k]) - base_px;
+                bottom += para.line_height;
+                let width = (line_indent + content_fu * scale).max(0);
+                let full = line_indent + x_fu * scale;
+                let line_hang = if para.plain_hang && full >= width {
+                    full - width
+                } else {
+                    i64::MIN
+                };
+                let prev_end = end_k & !ATOM_UNSAFE;
+                self.lines.push(Break {
+                    width,
+                    hang: line_hang,
+                    start: line_start,
+                    end: prev_end,
+                    para_start: para.start,
+                    state: line_state,
+                    then: Then::Soft,
+                    bottom,
+                });
+                prev_len = j - s;
+                s = j;
+                line_start = prev_end;
+                line_state = node[k];
+                line_indent = 0;
+                limit_fu = cont_limit_fu;
+            }
+        }
+        // Exact linear fallback for non-monotone paragraphs (negative atom advances).
         let mut x_fu: i64 = 0;
         let mut content_fu: i64 = 0;
         let mut has_any = false;
@@ -649,16 +940,18 @@ impl ParagraphLayout {
         let mut prev_unsafe = false;
         let mut prev_state = para.start_state;
         let mut i = 0;
-        while i < atoms.len() {
-            let atom = atoms[i];
-            let kern = if has_any { 0 } else { i64::from(atom.kern) };
-            let adv = i64::from(atom.adv) - kern;
-            let all_hang = atom.hang == u16::MAX;
-            let content_add = if all_hang {
+        while i < n {
+            let prev_px = if i == 0 { 0 } else { i64::from(px[i - 1]) };
+            let raw_adv = i64::from(px[i]) - prev_px;
+            let k_val = if has_any {
                 0
             } else {
-                adv - i64::from(atom.hang)
+                kern.map_or(0, |k| i64::from(k[i]))
             };
+            let adv = raw_adv - k_val;
+            let h = hang[i];
+            let all_hang = h == u16::MAX;
+            let content_add = if all_hang { 0 } else { adv - i64::from(h) };
             if has_any && !all_hang && x_fu + content_add > limit_fu {
                 if prev_unsafe {
                     return false;
@@ -666,14 +959,14 @@ impl ParagraphLayout {
                 bottom += para.line_height;
                 let width = (line_indent + content_fu * scale).max(0);
                 let full = line_indent + x_fu * scale;
-                let hang = if para.plain_hang && full >= width {
+                let line_hang = if para.plain_hang && full >= width {
                     full - width
                 } else {
                     i64::MIN
                 };
                 self.lines.push(Break {
                     width,
-                    hang,
+                    hang: line_hang,
                     start: line_start,
                     end: prev_end,
                     para_start: para.start,
@@ -697,23 +990,24 @@ impl ParagraphLayout {
                 content_fu = x_fu + content_add;
             }
             x_fu += adv;
-            prev_end = atom.end & !ATOM_UNSAFE;
-            prev_unsafe = atom.end & ATOM_UNSAFE != 0;
-            prev_state = atom.node;
+            let end_i = end[i];
+            prev_end = end_i & !ATOM_UNSAFE;
+            prev_unsafe = end_i & ATOM_UNSAFE != 0;
+            prev_state = node[i];
             has_any = true;
             i += 1;
         }
         bottom += para.line_height;
         let width = (line_indent + content_fu * scale).max(0);
         let full = line_indent + x_fu * scale;
-        let hang = if para.plain_hang && full >= width {
+        let line_hang = if para.plain_hang && full >= width {
             full - width
         } else {
             i64::MIN
         };
         self.lines.push(Break {
             width,
-            hang,
+            hang: line_hang,
             start: line_start,
             end: para.end,
             para_start: para.start,
@@ -1384,6 +1678,81 @@ impl ParagraphLayout {
             u.tail = tail;
         }
     }
+
+    /// Probes that `stream_hit_units` and `stream_caret_units` reject a cached unit carrying
+    /// [`UNIT_NEGATIVE_ADVANCE`], even when its total advance is non-negative.
+    #[cfg(test)]
+    pub(super) fn stream_negative_advance_probe(&self, nr: usize) -> (bool, bool) {
+        let (indent_u, _edge, lay) = self
+            .stream_setup(nr)
+            .expect("negative-advance probe line must be stream-eligible");
+        let line = &self.lines[nr];
+        let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<u8> = machine.units.units.iter().map(|u| u.flags).collect();
+        for u in &mut machine.units.units {
+            u.flags |= UNIT_NEGATIVE_ADVANCE;
+        }
+        let hit_res = stream_hit_units(
+            &mut machine.units,
+            &self.prose.text,
+            line,
+            lay,
+            indent_u,
+            indent_u,
+        );
+        let caret_res = stream_caret_units(
+            &mut machine.units,
+            &self.prose.text,
+            line,
+            lay,
+            indent_u,
+            1.min(line.end - line.start),
+        );
+        for (u, flags) in machine.units.units.iter_mut().zip(saved) {
+            u.flags = flags;
+        }
+        (hit_res.is_none(), caret_res.is_none())
+    }
+
+    /// Verifies `rebreak_para_soa`'s non-monotone fallback against linear breaking on a synthetic
+    /// paragraph containing a negative atom advance.
+    #[cfg(test)]
+    pub(super) fn rebreak_non_monotone_probe(&mut self, limit: i64) -> Vec<(u32, u32, i64)> {
+        let para = ParaAtoms {
+            start: 0,
+            end: 6,
+            atoms: Some(0..4),
+            kern_start: Some(0),
+            start_state: Node::first("a b c "),
+            scale: 1,
+            indent: 0,
+            line_height: 10.0,
+            then: Then::Nothing,
+            plain_hang: true,
+            monotone: false,
+            has_hang: true,
+            total_content_fu: 5,
+        };
+        let rc = RebreakCache {
+            end: vec![2, 4, 5, 6],
+            px: vec![10, 5, 11, 16],
+            hang: vec![2, 0, 0, 1],
+            kern: vec![0, 0, 1, 0],
+            node: vec![
+                Node::first("b c "),
+                Node::first("c "),
+                Node::first(" "),
+                Node::first(""),
+            ],
+            paras: Vec::new(),
+        };
+        self.lines.clear();
+        assert!(self.rebreak_para_soa(&para, &rc, 0..4, limit));
+        self.lines
+            .iter()
+            .map(|l| (l.start, l.end, l.width))
+            .collect()
+    }
 }
 
 impl fmt::Debug for ParagraphLayout {
@@ -1411,6 +1780,66 @@ const MARKED: &str = "a paragraph that was laid out has the marks that it needs"
 
 fn height([ascent, descent, line_gap]: [f32; 3]) -> f32 {
     on_grid(ascent + descent + line_gap)
+}
+
+/// Returns the first index `m` in `start..px.len()` with `px[m] > goal`, or `px.len()` if none,
+/// assuming `px[start..]` is monotonically non-decreasing. Uses `hint` for exponential galloping.
+/// O(log(m - start)).
+#[inline]
+pub(super) fn first_over_hint(px: &[i32], start: usize, goal: i64, hint: usize) -> usize {
+    let n = px.len();
+    if start >= n || i64::from(px[start]) > goal {
+        return start;
+    }
+    if i64::from(px[n - 1]) <= goal {
+        return n;
+    }
+    let (mut lo, mut hi) = if hint > 0 {
+        let probe = start.saturating_add(hint).min(n - 1);
+        if i64::from(px[probe]) <= goal {
+            let mut l = probe;
+            let mut step = 1usize;
+            let mut h = l.saturating_add(step).min(n - 1);
+            while i64::from(px[h]) <= goal {
+                l = h;
+                if h == n - 1 {
+                    return n;
+                }
+                step = step.saturating_mul(2);
+                h = l.saturating_add(step).min(n - 1);
+            }
+            (l, h)
+        } else {
+            let mut h = probe;
+            let mut step = 1usize;
+            let mut l = h.saturating_sub(step).max(start);
+            while i64::from(px[l]) > goal {
+                h = l;
+                step = step.saturating_mul(2);
+                l = h.saturating_sub(step).max(start);
+            }
+            (l, h)
+        }
+    } else {
+        let mut l = start;
+        let mut step = 1usize;
+        let mut h = l.saturating_add(step).min(n - 1);
+        while i64::from(px[h]) <= goal {
+            l = h;
+            step = step.saturating_mul(2);
+            h = l.saturating_add(step).min(n - 1);
+        }
+        (l, h)
+    };
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if i64::from(px[mid]) <= goal {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
 }
 
 /// What a line needs that is as wide: no less.
@@ -1516,7 +1945,7 @@ fn next_stream_unit(
     let nr = units.find(v, [left, right], &text[at..u_end])?;
     let unit = &units.units[nr as usize];
     if unit.state != State::Shaped
-        || unit.flags & (UNIT_SINGLE_SCRIPT | UNIT_SINGLE_GRAPHEME)
+        || unit.flags & (UNIT_SINGLE_SCRIPT | UNIT_SINGLE_GRAPHEME | UNIT_NEGATIVE_ADVANCE)
             != (UNIT_SINGLE_SCRIPT | UNIT_SINGLE_GRAPHEME)
     {
         return None;
@@ -2024,6 +2453,7 @@ fn build_line_body(
                 let n = glyphs.len();
                 let mut pen = set.indent;
                 let mut hang = 0i64;
+                let wide = set.wide.as_deref().map(Vec::as_slice);
                 for (i, g) in glyphs.iter_mut().enumerate() {
                     let left = if i > 0 { half } else { 0 };
                     let right = if i + 1 < n && i + 1 != tail_at {
@@ -2032,7 +2462,7 @@ fn build_line_body(
                         0
                     };
                     let adv = i64::from(g.advance) * scale;
-                    let off = i64::from(g.off) * scale;
+                    let off = i64::from(y_off_of(g, i, wide).1) * scale;
                     g.x = pen + left + off;
                     let cell_w = adv + left + right;
                     pen += cell_w;
@@ -2050,6 +2480,7 @@ fn build_line_body(
                     hang,
                     LineBody::Fast(Arc::new(FastLine {
                         glyphs,
+                        wide: set.wide,
                         parts: set.parts,
                         until: set.until,
                         hang,
@@ -2172,6 +2603,7 @@ fn build_line_body(
                 hang,
                 LineBody::Fast(Arc::new(FastLine {
                     glyphs,
+                    wide: set.wide,
                     parts: set.parts,
                     until: set.until,
                     hang,
@@ -2501,10 +2933,11 @@ impl Iterator for Glyphs {
                     i
                 };
                 let glyph = &fast.glyphs[idx];
+                let y = y_off_of(glyph, idx, fast.wide.as_deref().map(Vec::as_slice)).0;
                 Some(Glyph {
                     id: glyph.glyph,
                     x: (*edge + glyph.x as f64 / UNIT) as f32,
-                    y: *baseline - glyph.y as f32 * *scale,
+                    y: *baseline - y as f32 * *scale,
                     advance: glyph.advance as f32 * *scale,
                     cluster: *start + glyph.cluster as usize,
                 })
@@ -2537,10 +2970,11 @@ impl Iterator for Glyphs {
                     i
                 };
                 let glyph = &row.glyphs[idx];
+                let y = y_off_of(glyph, idx, row.wide.as_deref().map(Vec::as_slice)).0;
                 Some(Glyph {
                     id: glyph.glyph,
                     x: (*edge + glyph.x as f64 / UNIT) as f32,
-                    y: *baseline - glyph.y as f32 * *scale,
+                    y: *baseline - y as f32 * *scale,
                     advance: glyph.advance as f32 * *scale,
                     cluster: *cell_at,
                 })

@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use super::draw::{Drawn, Part};
+use super::draw::{Drawn, Part, WideTable};
 use super::marks::{Kind, Lay, units};
 use super::shaped::{
     BOX, Kind as Class, Widens, by_carets, classify, equally, is_hidden, widens_loosely,
@@ -411,6 +411,8 @@ pub(super) fn ligature_equal_end(width: i64, span: u32, k: u32) -> i64 {
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     pub glyphs: Vec<Drawn>,
+    /// Rare full-precision `(y, off)` entries for glyphs whose `y == WIDE_Y`.
+    pub(super) wide: WideTable,
     /// From left to right.
     pub cells: Vec<Cell>,
     pub(super) parts: Vec<Part>,
@@ -477,6 +479,7 @@ impl Machine {
         }
         row.sorted =
             set.parts.iter().all(|part| !part.back) && set.parts.is_sorted_by_key(|part| part.at);
+        row.wide = set.wide;
         row.parts = set.parts;
         row.spread(road, fill, spaced);
         Ok(row)
@@ -524,10 +527,11 @@ impl Row {
                     // One that begins within a grapheme cluster is of the one before it.
                     if last_of > first_of && bounds[last_of] == next.cluster as usize {
                         // From right to left it begins where the one before it ends.
+                        let wide = self.wide.as_deref().map(Vec::as_slice);
                         end = if part.back {
-                            -glyphs[nr_of - 1].left(road)
+                            -glyphs[nr_of - 1].left_at(road, part.first + nr_of - 1, wide)
                         } else {
-                            next.left(road)
+                            next.left_at(road, part.first + nr_of, wide)
                         } - part.x;
                         break;
                     }

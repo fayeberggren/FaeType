@@ -4376,3 +4376,184 @@ fn build_rebreak_cache_computes_line_height_after_marking() {
     assert_eq!(rebroken.height(), fresh.height());
     assert_eq!(rebroken.line_count(), fresh.line_count());
 }
+
+#[test]
+fn first_over_hint_matches_linear_scan() {
+    use super::paragraph::first_over_hint;
+    let arrays: [&[i32]; 4] = [
+        &[],
+        &[10],
+        &[0, 5, 5, 10, 10, 10, 20, 30],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    ];
+    for px in arrays {
+        for start in 0..px.len() {
+            for goal in [-5i64, 0, 4, 5, 6, 9, 10, 11, 20, 30, 100] {
+                let expected = px[start..]
+                    .iter()
+                    .position(|&p| i64::from(p) > goal)
+                    .map_or(px.len(), |off| start + off);
+                for hint in [0, 1, 2, 3, 5, 8, 12, 100] {
+                    assert_eq!(
+                        first_over_hint(px, start, goal, hint),
+                        expected,
+                        "px={px:?} start={start} goal={goal} hint={hint}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn drawn_compacts_to_24_bytes_with_lossless_wide_spill() {
+    use super::draw::{Drawn, WIDE_Y, WideTable, add_off, pack_drawn, y_off_of};
+    assert_eq!(std::mem::size_of::<Drawn>(), 24);
+    let mut wide: WideTable = None;
+    let mut glyphs = Vec::new();
+    // Normal glyph stays inline with zero heap spill.
+    glyphs.push(pack_drawn(100, 0, 1, 0, 500, 120, -45, 0, &mut wide));
+    assert!(wide.is_none());
+    assert_eq!(y_off_of(&glyphs[0], 0, None), (120, -45));
+    // `y == i16::MIN` spills losslessly.
+    glyphs.push(pack_drawn(
+        200,
+        1,
+        2,
+        0,
+        500,
+        i32::from(WIDE_Y),
+        7,
+        1,
+        &mut wide,
+    ));
+    assert_eq!(
+        y_off_of(&glyphs[1], 1, wide.as_deref().map(Vec::as_slice)),
+        (i32::from(WIDE_Y), 7)
+    );
+    // Out-of-range `y` and `off` spill losslessly.
+    glyphs.push(pack_drawn(300, 2, 3, 0, 500, 40_000, -40_000, 2, &mut wide));
+    assert_eq!(
+        y_off_of(&glyphs[2], 2, wide.as_deref().map(Vec::as_slice)),
+        (40_000, -40_000)
+    );
+    // `add_off` crossing `i16::MAX` spills inline glyph 0 preserving its `y`.
+    add_off(&mut glyphs[0], &mut wide, 0, 35_000);
+    assert_eq!(
+        y_off_of(&glyphs[0], 0, wide.as_deref().map(Vec::as_slice)),
+        (120, 34_955)
+    );
+    // Updating an already-spilled entry preserves `y` and updates `off`.
+    add_off(&mut glyphs[2], &mut wide, 2, -500);
+    assert_eq!(
+        y_off_of(&glyphs[2], 2, wide.as_deref().map(Vec::as_slice)),
+        (40_000, -40_500)
+    );
+}
+
+#[test]
+fn unit_negative_advance_disables_streaming_hit_and_caret() {
+    let [mono, ..] = faces();
+    let text = "alpha beta gamma delta epsilon";
+    let mut cache = ShapeCache::new();
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&mono], MONO),
+    }];
+    let layout = ParagraphLayout::new(&mut cache, text, &spans, &wide(400.0));
+    assert_eq!(layout.stream_negative_advance_probe(0), (true, true));
+}
+
+#[test]
+fn soa_rebreak_matches_fresh_across_edge_cases() {
+    let [mono, _, neue, _] = faces();
+    let cases: [(&str, &[&FaceInstance], f32); 6] = [
+        (
+            "one two three four five six   seven\neight nine ten",
+            &[&mono],
+            0.0,
+        ),
+        (
+            "first line   \n\nsecond\twith\ttab\n   trailing   ",
+            &[&mono],
+            12.0,
+        ),
+        (
+            "plain ascii paragraph\nwith \u{5d0}\u{5d1}\u{5d2} bidi inside",
+            &[&mono, &neue],
+            0.0,
+        ),
+        (
+            "日本語のテキストを折り返すテスト文章です。",
+            &[&mono, &neue],
+            0.0,
+        ),
+        ("unspaced\n\n\nlines", &[&mono], 0.0),
+        ("Open file", &[&mono], 0.0),
+    ];
+    let widths = [
+        f32::INFINITY,
+        300.0,
+        90.0,
+        40.0,
+        0.0,
+        -10.0,
+        f32::NAN,
+        150.0,
+    ];
+    let mut cache = ShapeCache::new();
+    for (text, chain, indent) in cases {
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: style(chain, MONO),
+        }];
+        let base_flow = ParagraphStyle {
+            max_width: f32::INFINITY,
+            indent,
+            ..ParagraphStyle::default()
+        };
+        let mut rebroken = ParagraphLayout::new(&mut cache, text, &spans, &base_flow);
+        for w in widths {
+            rebroken.rebreak(&mut cache, w, None, Align::Start);
+            let fresh = ParagraphLayout::new(
+                &mut cache,
+                text,
+                &spans,
+                &ParagraphStyle {
+                    max_width: w,
+                    indent,
+                    ..ParagraphStyle::default()
+                },
+            );
+            assert_eq!(
+                rebroken.line_count(),
+                fresh.line_count(),
+                "text={text:?} w={w}"
+            );
+            for (got, want) in rebroken.lines().zip(fresh.lines()) {
+                assert_eq!(got.range, want.range, "text={text:?} w={w}");
+                assert_eq!(got.width, want.width, "text={text:?} w={w}");
+                assert_eq!(
+                    got.content_width(),
+                    want.content_width(),
+                    "text={text:?} w={w}"
+                );
+                assert_eq!(got.hard_break, want.hard_break, "text={text:?} w={w}");
+            }
+        }
+    }
+    // Exercise non-monotone fallback path explicitly.
+    let spans = [StyleSpan {
+        range: 0.."a b c ".len(),
+        style: style(&[&mono], MONO),
+    }];
+    let mut probe = ParagraphLayout::new(&mut cache, "a b c ", &spans, &wide(100.0));
+    assert_eq!(
+        probe.rebreak_non_monotone_probe(12),
+        vec![(0, 5, 11), (5, 6, 4)]
+    );
+    assert_eq!(
+        probe.rebreak_non_monotone_probe(9),
+        vec![(0, 4, 5), (4, 6, 9)]
+    );
+}
