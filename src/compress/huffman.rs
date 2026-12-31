@@ -193,25 +193,32 @@ pub(super) const MAX_ALPHABET: usize = 704;
 
 /// Stack-allocated length-limited Huffman code lengths (≤ `limit` bits) for
 /// `counts` (at most [`MAX_ALPHABET`] symbols), written into `out` (`out.len()
-/// == counts.len()`). Builds the exact Huffman tree in O(s) via two sorted
-/// queues and clamps depths exceeding `limit` while restoring an exact Kraft
-/// sum of 2^`limit`. O(s log s) for s symbols, zero heap allocations.
+/// == counts.len()`). Uses `MaybeUninit` so only `0..n` active symbols touch
+/// the stack, sorts deterministically by `(count, sym)`, builds the exact
+/// Huffman tree in O(n) via two sorted queues, and clamps depths exceeding
+/// `limit` while restoring an exact Kraft sum of 2^`limit`. O(s + n log n) for
+/// alphabet size s and n non-zero symbols, zero heap allocations.
 pub(super) fn fast_code_lengths(counts: &[u32], limit: usize, out: &mut [u8]) {
+    use std::mem::MaybeUninit;
+
     debug_assert_eq!(counts.len(), out.len());
     debug_assert!(counts.len() <= MAX_ALPHABET);
-    debug_assert!(limit <= MAX_LENGTH);
+    debug_assert!((1..=MAX_LENGTH).contains(&limit));
     out.fill(0);
-    let mut leaves = [(0u32, 0u16); MAX_ALPHABET];
+    let mut leaves_u = [MaybeUninit::<(u32, u16)>::uninit(); MAX_ALPHABET];
     let mut n = 0usize;
     for (sym, &count) in counts.iter().enumerate() {
         if count > 0 {
-            leaves[n] = (count, sym as u16);
+            leaves_u[n].write((count, sym as u16));
             n += 1;
         }
     }
     if n == 0 {
         return;
     }
+    // SAFETY: indices `0..n` were written in the loop above.
+    let leaves =
+        unsafe { std::slice::from_raw_parts_mut(leaves_u.as_mut_ptr().cast::<(u32, u16)>(), n) };
     if n == 1 {
         out[usize::from(leaves[0].1)] = 1;
         return;
@@ -221,43 +228,57 @@ pub(super) fn fast_code_lengths(counts: &[u32], limit: usize, out: &mut [u8]) {
         out[usize::from(leaves[1].1)] = 1;
         return;
     }
-    leaves[..n].sort_unstable_by_key(|&(count, _)| count);
+    debug_assert!(n <= (1usize << limit));
+    leaves.sort_unstable_by_key(|&(count, sym)| (count, sym));
     // Two-queue Huffman tree construction (van Leeuwen): internal nodes are
-    // produced in non-decreasing weight order.
-    let mut node_weight = [0u64; MAX_ALPHABET];
-    let mut node_parent = [0u16; MAX_ALPHABET];
-    let mut leaf_parent = [0u16; MAX_ALPHABET];
+    // produced in non-decreasing weight order without zeroing unused tail slots.
+    let mut node_weight_u = [MaybeUninit::<u64>::uninit(); MAX_ALPHABET];
+    let mut node_parent_u = [MaybeUninit::<u16>::uninit(); MAX_ALPHABET];
+    let mut leaf_parent_u = [MaybeUninit::<u16>::uninit(); MAX_ALPHABET];
+    let mut node_depth_u = [MaybeUninit::<u16>::uninit(); MAX_ALPHABET];
+    let node_weight = node_weight_u.as_mut_ptr().cast::<u64>();
+    let node_parent = node_parent_u.as_mut_ptr().cast::<u16>();
+    let leaf_parent = leaf_parent_u.as_mut_ptr().cast::<u16>();
+    let node_depth = node_depth_u.as_mut_ptr().cast::<u16>();
     let mut leaf_i = 0usize;
     let mut node_head = 0usize;
-    for node_i in 0..(n - 1) {
-        let mut combined = 0u64;
-        for _ in 0..2 {
-            let take_leaf = leaf_i < n
-                && (node_head == node_i || u64::from(leaves[leaf_i].0) <= node_weight[node_head]);
-            if take_leaf {
-                combined += u64::from(leaves[leaf_i].0);
-                leaf_parent[leaf_i] = node_i as u16;
-                leaf_i += 1;
-            } else {
-                combined += node_weight[node_head];
-                node_parent[node_head] = node_i as u16;
-                node_head += 1;
-            }
-        }
-        node_weight[node_i] = combined;
-    }
-    let mut node_depth = [0u16; MAX_ALPHABET];
-    for node_i in (0..(n - 2)).rev() {
-        node_depth[node_i] = node_depth[usize::from(node_parent[node_i])] + 1;
-    }
     let mut bl_count = [0u32; MAX_LENGTH + 1];
     let mut max_depth = 0usize;
-    for &parent in &leaf_parent[..n] {
-        let depth = usize::from(node_depth[usize::from(parent)]) + 1;
-        if depth > max_depth {
-            max_depth = depth;
+    // SAFETY: `3 <= n <= MAX_ALPHABET`, `node_i` runs `0..n-1` initializing
+    // `node_weight[node_i]`, every consumed node gets `node_parent` written
+    // before the reverse depth pass (`n-2` is the root), every leaf `0..n` gets
+    // `leaf_parent` written, and `leaves[idx].1 < counts.len() == out.len()`.
+    unsafe {
+        for node_i in 0..(n - 1) {
+            let mut combined = 0u64;
+            for _ in 0..2 {
+                let take_leaf = leaf_i < n
+                    && (node_head == node_i
+                        || u64::from(leaves.get_unchecked(leaf_i).0)
+                            <= *node_weight.add(node_head));
+                if take_leaf {
+                    combined += u64::from(leaves.get_unchecked(leaf_i).0);
+                    *leaf_parent.add(leaf_i) = node_i as u16;
+                    leaf_i += 1;
+                } else {
+                    combined += *node_weight.add(node_head);
+                    *node_parent.add(node_head) = node_i as u16;
+                    node_head += 1;
+                }
+            }
+            *node_weight.add(node_i) = combined;
         }
-        bl_count[depth.min(limit)] += 1;
+        *node_depth.add(n - 2) = 0;
+        for node_i in (0..(n - 2)).rev() {
+            *node_depth.add(node_i) = *node_depth.add(usize::from(*node_parent.add(node_i))) + 1;
+        }
+        for i in 0..n {
+            let depth = usize::from(*node_depth.add(usize::from(*leaf_parent.add(i)))) + 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            bl_count[depth.min(limit)] += 1;
+        }
     }
     if max_depth > limit {
         // Restore exact Kraft sum == 1 << limit after clamping depths > limit.

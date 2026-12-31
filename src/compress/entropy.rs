@@ -31,15 +31,38 @@ static LOG2: [u32; 257] = {
     table
 };
 
+/// Precomputed `n * log2(n)` in [`BIT`]s for `n < 2048`, avoiding repeated
+/// [`log2`] calls in [`Tally::add`] and histogram clustering. Fits in `u32`
+/// (`2047 * log2(2047) ≈ 1.48e9 < u32::MAX`) for an 8 KiB L1 footprint.
+static NLOG2N: [u32; 2048] = {
+    let mut table = [0u32; 2048];
+    let mut i = 1usize;
+    while i < 2048 {
+        table[i] = i as u32 * log2(i as u32);
+        i += 1;
+    }
+    table
+};
+
 /// log2(n) in [`BIT`]s, within a few of them, for n > 0. O(1).
-#[inline]
-fn log2(n: u32) -> u32 {
+#[inline(always)]
+const fn log2(n: u32) -> u32 {
     let power = n.ilog2();
     // The bits below the highest, as a fraction.
     let fraction = n << (31 - power) << 1;
     let (index, rest) = ((fraction >> 24) as usize, fraction >> 8 & 0xffff);
     let (low, high) = (LOG2[index], LOG2[index + 1]);
     power * BIT + low + (((high - low) * rest) >> 16)
+}
+
+/// `count * log2(count)` in [`BIT`]s, or 0 for 0. O(1).
+#[inline(always)]
+pub(super) fn nlog2n(count: u32) -> u64 {
+    if (count as usize) < NLOG2N.len() {
+        u64::from(NLOG2N[count as usize])
+    } else {
+        u64::from(count) * u64::from(log2(count))
+    }
 }
 
 /// About what symbols that occur `counts` times take with a code of their
@@ -66,37 +89,58 @@ pub(super) struct Tally {
 
 impl Tally {
     /// Counts a symbol `more` times, `before` times so far. O(1).
-    #[inline]
+    #[inline(always)]
     pub(super) fn add(&mut self, before: u32, more: u32) {
-        let product = |count: u32| match count {
-            0 => 0,
-            _ => u64::from(count) * u64::from(log2(count)),
-        };
         self.total += more;
         self.used += u32::from(before == 0);
-        self.sum += product(before + more) - product(before);
+        self.sum += nlog2n(before + more) - nlog2n(before);
     }
 
     /// O(1).
+    #[inline(always)]
     pub(super) fn price(&self) -> u64 {
+        self.price_with_header(60, 5)
+    }
+
+    /// [`Self::price`] with configurable complex-code fixed overhead `base`
+    /// bits and `per_used_half` half-bits per distinct symbol. O(1).
+    #[inline(always)]
+    pub(super) fn price_with_header(&self, base: u32, per_used_half: u32) -> u64 {
         if self.used == 0 {
             return 0;
         }
-        let code = (60 + 5 * self.used / 2).min(4 + 10 * self.used);
+        let code = (base + per_used_half * self.used / 2).min(4 + 10 * self.used);
         let code = u64::from(code) * u64::from(BIT);
-        code + u64::from(self.total) * u64::from(log2(self.total)) - self.sum
+        code + nlog2n(self.total) - self.sum
     }
 }
 
 /// What each symbol costs, in [`FINE`]s, in a code for symbols that occur
 /// `counts` times, one that does not as if it did half a time: a bit at least,
 /// as in every code but that of a single symbol. O(s) for s symbols.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn symbol_costs(counts: &[u32]) -> Vec<u32> {
-    let total = log2(2 * counts.iter().sum::<u32>() + counts.len() as u32);
+    let mut out = vec![0u32; counts.len()];
+    symbol_costs_into(counts, &mut out);
+    out
+}
+
+/// Stack-friendly version of [`symbol_costs`] writing into `out`. O(s) for s
+/// symbols.
+pub(super) fn symbol_costs_into(counts: &[u32], out: &mut [u32]) {
+    debug_assert_eq!(counts.len(), out.len());
+    if counts.is_empty() {
+        return;
+    }
+    let sum: u32 = counts.iter().sum();
+    let total = log2(2u32.saturating_mul(sum).saturating_add(counts.len() as u32));
     let used = counts.iter().filter(|&&count| count > 0).count();
     let least = if used > 1 { FINE } else { 0 };
-    let cost = |&count: &u32| ((total - log2(2 * count + 1)) / (BIT / FINE)).max(least);
-    counts.iter().map(cost).collect()
+    for (dst, &count) in out.iter_mut().zip(counts) {
+        *dst = ((total.saturating_sub(log2(2u32.saturating_mul(count).saturating_add(1))))
+            / (BIT / FINE))
+            .max(least);
+    }
 }
 
 /// Adds `counts` to `total`, symbol by symbol. O(s) for s symbols.

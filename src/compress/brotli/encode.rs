@@ -1492,14 +1492,207 @@ fn write_map(bw: &mut BitWriter<'_>, coded: &Coded) -> u64 {
     (2 * coded.map.len() + CODE_WORK + alphabet) as u64
 }
 
+/// Exact RFC 7932 bit cost (header + payload) of encoding symbols with
+/// `orig_counts` using `lengths`. O(s) for alphabet size s.
+fn eval_brotli_tree_cost(orig_counts: &[u32], lengths: &[u8]) -> u64 {
+    let alpha = orig_counts.len();
+    let mut used_n = 0usize;
+    let mut last_used = 0usize;
+    let mut pay_bits = 0u64;
+    for (s, (&c, &l)) in orig_counts.iter().zip(lengths).enumerate() {
+        if l > 0 {
+            used_n += 1;
+            last_used = s;
+            pay_bits += u64::from(c) * u64::from(l);
+        } else if c > 0 {
+            return u64::MAX / 2;
+        }
+    }
+    if used_n <= 4 {
+        let bits = u64::from(alpha.next_power_of_two().ilog2());
+        let nsym = used_n.max(1) as u64;
+        let hdr = 2 + 2 + nsym * bits + u64::from(used_n == 4);
+        return hdr + if used_n <= 1 { 0 } else { pay_bits };
+    }
+    let end = last_used + 1;
+    let mut rle = [(0u8, 0u8); MAX_ALPHABET];
+    let rle_len = length_symbols_into(&lengths[..end], &mut rle);
+    let mut cl_counts = [0u32; 18];
+    for &(sym, _) in &rle[..rle_len] {
+        cl_counts[usize::from(sym)] += 1;
+    }
+    let mut own = [0u8; 18];
+    fast_code_lengths(&cl_counts, 5, &mut own);
+    let ordered = CODE_LENGTH_ORDER.map(|sym| own[sym]);
+    let skipped = match ordered {
+        [0, 0, 0, ..] => 3,
+        [0, 0, ..] => 2,
+        _ => 0,
+    };
+    let last = ordered.iter().rposition(|&l| l > 0).expect("a length") + 1;
+    let single_cl = own.iter().filter(|&&l| l > 0).count() == 1;
+    let ord_end = if single_cl { ordered.len() } else { last };
+    let mut hdr = 2u64;
+    for &l in &ordered[skipped..ord_end] {
+        hdr += u64::from(FIXED_CODE_LENGTHS[usize::from(l)]);
+    }
+    if single_cl {
+        own.fill(0);
+    }
+    for &(sym, _) in &rle[..rle_len] {
+        let s = usize::from(sym);
+        hdr += u64::from(own[s]);
+        if s >= 16 {
+            hdr += (s - 14) as u64;
+        }
+    }
+    hdr + pay_bits
+}
+
+/// Zopfli-style RLE count smoother that bridges non-locked zero gaps
+/// (`run < zero_lock`) when `0` lies within the running tolerance of a
+/// low-count stride, producing longer equal-length code runs. O(s) for
+/// alphabet size s.
+fn smooth_rle_bridged(
+    counts: &[u32],
+    out: &mut [u32],
+    zero_lock: usize,
+    tol_shift: u32,
+    min_tol: u32,
+    min_stride: usize,
+) {
+    debug_assert_eq!(counts.len(), out.len());
+    debug_assert!(counts.len() <= MAX_ALPHABET);
+    out.copy_from_slice(counts);
+    let mut len = out.len();
+    while len > 0 && out[len - 1] == 0 {
+        len -= 1;
+    }
+    if len < 5 {
+        return;
+    }
+    let mut good = [false; MAX_ALPHABET];
+    let mut i = 0;
+    while i < len {
+        let v = out[i];
+        let mut run = 1;
+        while i + run < len && out[i + run] == v {
+            run += 1;
+        }
+        if (v == 0 && run >= zero_lock) || (v != 0 && run >= 7) {
+            good[i..i + run].fill(true);
+        }
+        i += run;
+    }
+    let mut i = 0;
+    while i < len {
+        if good[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut sum = u64::from(out[i]);
+        let mut stride = 1usize;
+        let mut has_nonzero = out[i] > 0;
+        i += 1;
+        while i < len && !good[i] {
+            let avg = (sum / stride as u64) as u32;
+            let limit = (avg >> tol_shift).max(min_tol);
+            if out[i].abs_diff(avg) > limit {
+                break;
+            }
+            sum += u64::from(out[i]);
+            has_nonzero |= out[i] > 0;
+            stride += 1;
+            i += 1;
+        }
+        if stride >= min_stride && has_nonzero {
+            let avg = ((sum + (stride as u64 / 2)) / stride as u64) as u32;
+            out[start..start + stride].fill(avg.max(1));
+        }
+    }
+}
+
+/// Exact-MDL RFC 7932 Huffman code lengths across raw counts and up to three
+/// Kraft-friendly zero-gap-bridged RLE candidates. O(s log s) for alphabet
+/// size s.
+fn mdl_code_lengths(orig_counts: &[u32], out: &mut [u8]) {
+    let alpha = orig_counts.len();
+    debug_assert_eq!(alpha, out.len());
+    debug_assert!(alpha <= MAX_ALPHABET);
+    let mut used_n = 0usize;
+    let mut total = 0u64;
+    let mut first_nz = usize::MAX;
+    let mut last_nz = 0usize;
+    for (s, &c) in orig_counts.iter().enumerate() {
+        if c > 0 {
+            used_n += 1;
+            total += u64::from(c);
+            if first_nz == usize::MAX {
+                first_nz = s;
+            }
+            last_nz = s;
+        }
+    }
+    if used_n <= 4 {
+        fast_code_lengths(orig_counts, MAX_LENGTH, out);
+        return;
+    }
+    let mut best_lens = [0u8; MAX_ALPHABET];
+    let mut cand_lens = [0u8; MAX_ALPHABET];
+    let mut buf = [0u32; MAX_ALPHABET];
+
+    fast_code_lengths(orig_counts, MAX_LENGTH, &mut best_lens[..alpha]);
+    let mut best_cost = eval_brotli_tree_cost(orig_counts, &best_lens[..alpha]);
+
+    let mut try_candidate = |pseudo: &[u32], limit: usize| {
+        let nz = pseudo.iter().filter(|&&c| c > 0).count();
+        let req = (nz.next_power_of_two().ilog2() as usize).max(1);
+        let lim = limit.max(req).min(MAX_LENGTH);
+        fast_code_lengths(pseudo, lim, &mut cand_lens[..alpha]);
+        let cost = eval_brotli_tree_cost(orig_counts, &cand_lens[..alpha]);
+        if cost < best_cost {
+            best_cost = cost;
+            best_lens[..alpha].copy_from_slice(&cand_lens[..alpha]);
+        }
+    };
+
+    // Candidate 1: zero-bridging RLE smooth.
+    smooth_rle_bridged(orig_counts, &mut buf[..alpha], 5, 1, 4, 3);
+    try_candidate(&buf[..alpha], MAX_LENGTH);
+
+    // Candidate 2: wider zero-bridging with tight depth clamp on small/medium trees.
+    if total < 8192 {
+        smooth_rle_bridged(orig_counts, &mut buf[..alpha], 8, 0, 6, 2);
+        let nz = buf[..alpha].iter().filter(|&&c| c > 0).count();
+        let req = (nz.next_power_of_two().ilog2() as usize).max(1);
+        try_candidate(&buf[..alpha], req + 1);
+    }
+
+    // Candidate 3: dense support on small trees (< 2048 symbols).
+    if total < 2048 {
+        buf[..alpha].copy_from_slice(orig_counts);
+        for v in &mut buf[first_nz..=last_nz] {
+            if *v == 0 {
+                *v = 1;
+            }
+        }
+        let span = last_nz + 1 - first_nz;
+        let span_lim = (span.next_power_of_two().ilog2() as usize).clamp(1, MAX_LENGTH);
+        try_candidate(&buf[..alpha], span_lim + 1);
+    }
+
+    out.copy_from_slice(&best_lens[..alpha]);
+}
+
 /// Writes a prefix code for symbols that occur `counts` times (section 3),
-/// using stack-allocated length-limited Huffman coding, and returns its packed
-/// encoding table. O(s log s) for s symbols.
+/// using exact-MDL length-limited Huffman coding with Kraft-friendly zero-gap
+/// bridging, and returns its packed encoding table. O(s log s) for s symbols.
 fn write_code(bw: &mut BitWriter<'_>, counts: &[u32]) -> PackedCode {
     let alpha = counts.len();
     debug_assert!(alpha <= MAX_ALPHABET);
     let mut lengths = [0u8; MAX_ALPHABET];
-    fast_code_lengths(counts, MAX_LENGTH, &mut lengths[..alpha]);
+    mdl_code_lengths(counts, &mut lengths[..alpha]);
 
     let mut used = [0usize; MAX_ALPHABET];
     let mut used_n = 0usize;
