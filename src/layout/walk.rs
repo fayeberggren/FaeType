@@ -16,8 +16,8 @@ use super::rules::*;
 use super::shaped::{is_break, is_space};
 use super::tabs::TabStops;
 use super::units::{
-    self, ANY, Asked, JOINED, MID, ON, START, State, UNIT_ASCII, UNIT_PLAIN_HANG,
-    UNIT_SINGLE_GRAPHEME, UNIT_SINGLE_SCRIPT, Units, unit_end,
+    self, ANY, Asked, JOINED, MID, ON, START, State, UNIT_ASCII, UNIT_NEGATIVE_ADVANCE,
+    UNIT_PLAIN_HANG, UNIT_SINGLE_GRAPHEME, UNIT_SINGLE_SCRIPT, Units, unit_end,
 };
 use crate::face::dominant_baseline;
 use crate::shape::{ShapedGlyph, is_default_ignorable, joins, own_shaper};
@@ -701,6 +701,7 @@ impl Machine {
                     let scale = road.lay(&walk.leg).scale;
                     let until = walk.leg.until;
                     let bytes = text.as_bytes();
+                    let mut tail_second = self.units.tail_second(run.voice);
                     let mut cur_run = run;
                     let mut prev_tail = run.last.is_some_and(|(_, last)| {
                         self.units.units[last as usize].tail != crate::shape::Tail::None
@@ -713,8 +714,8 @@ impl Machine {
                             return None;
                         }
                         let (code, next_at) = units::read_char(bytes, pos);
-                        let s = singles[units::single_slot(code, mask)];
-                        (s.ch == code).then_some((s, next_at))
+                        let s = units::lookup_single(singles, mask, code)?;
+                        Some((s, next_at))
                     };
                     let mut cur = lookup(walk.at);
                     while let Some((single, next_at)) = cur {
@@ -728,10 +729,19 @@ impl Machine {
                             let Some((_, prev_unit)) = cur_run.last else {
                                 break;
                             };
-                            let Some([own, next_s]) = self.units.sum(prev_unit, single.unit) else {
+                            if let Some(bits) = tail_second
+                                && self.units.units[prev_unit as usize].tail
+                                    == crate::shape::Tail::Cluster
+                                && units::Units::glyph_tail_safe(bits, single.glyph)
+                            {
+                                0
+                            } else if let Some([own, next_s]) =
+                                self.units.sum(prev_unit, single.unit)
+                            {
+                                own + next_s
+                            } else {
                                 break;
-                            };
-                            own + next_s
+                            }
                         } else {
                             0
                         };
@@ -790,6 +800,7 @@ impl Machine {
                                 last: None,
                                 whole: None,
                             };
+                            tail_second = self.units.tail_second(s_voice);
                         }
                         cur_run.last = Some((walk.at, single.unit));
                         prev_tail = single.voice & units::SINGLE_TAIL != 0;
@@ -1850,6 +1861,7 @@ impl Machine {
                 {
                     let until = walk.leg.until.min(end);
                     let bytes = text.as_bytes();
+                    let mut tail_second = self.units.tail_second(run.voice);
                     let mut cur_run = run;
                     let mut prev_tail = run.last.is_some_and(|(_, last)| {
                         self.units.units[last as usize].tail != crate::shape::Tail::None
@@ -1861,8 +1873,8 @@ impl Machine {
                             return None;
                         }
                         let (code, next_at) = units::read_char(bytes, pos);
-                        let s = singles[units::single_slot(code, mask)];
-                        (s.ch == code).then_some((s, next_at))
+                        let s = units::lookup_single(singles, mask, code)?;
+                        Some((s, next_at))
                     };
                     let mut cur = lookup(walk.at);
                     while let Some((single, next_at)) = cur {
@@ -1876,10 +1888,19 @@ impl Machine {
                             let Some((_, prev_unit)) = cur_run.last else {
                                 break;
                             };
-                            let Some([own, next_s]) = self.units.sum(prev_unit, single.unit) else {
+                            if let Some(bits) = tail_second
+                                && self.units.units[prev_unit as usize].tail
+                                    == crate::shape::Tail::Cluster
+                                && units::Units::glyph_tail_safe(bits, single.glyph)
+                            {
+                                0
+                            } else if let Some([own, next_s]) =
+                                self.units.sum(prev_unit, single.unit)
+                            {
+                                own + next_s
+                            } else {
                                 break;
-                            };
-                            own + next_s
+                            }
                         } else {
                             0
                         };
@@ -1930,6 +1951,7 @@ impl Machine {
                                 last: None,
                                 whole: None,
                             };
+                            tail_second = self.units.tail_second(s_voice);
                         }
                         cur_run.last = Some((walk.at, single.unit));
                         prev_tail = single.voice & units::SINGLE_TAIL != 0;
@@ -2149,7 +2171,9 @@ impl Machine {
             (ph, sg)
         };
         let unit = &mut self.units.units[nr as usize];
-        unit.flags = (u8::from(before.script == after.script) * UNIT_SINGLE_SCRIPT)
+        let keep_neg = unit.flags & UNIT_NEGATIVE_ADVANCE;
+        unit.flags = keep_neg
+            | (u8::from(before.script == after.script) * UNIT_SINGLE_SCRIPT)
             | (u8::from(plain_hang) * UNIT_PLAIN_HANG)
             | (u8::from(ascii) * UNIT_ASCII)
             | (u8::from(single_grapheme) * UNIT_SINGLE_GRAPHEME);

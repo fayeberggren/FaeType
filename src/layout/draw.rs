@@ -130,9 +130,10 @@ impl Machine {
                                 return None;
                             }
                             let (code, next_at) = units::read_char(bytes, pos);
-                            let s = singles[units::single_slot(code, mask)];
-                            (s.ch == code).then_some((s, next_at))
+                            let s = units::lookup_single(singles, mask, code)?;
+                            Some((s, next_at))
                         };
+                        let mut tail_second = self.units.tail_second(run.voice);
                         let mut cur_run = run;
                         let mut prev_tail = run.last.is_some_and(|(_, last)| {
                             self.units.units[last as usize].tail != crate::shape::Tail::None
@@ -150,10 +151,17 @@ impl Machine {
                                 let Some((_, prev_unit)) = cur_run.last else {
                                     break;
                                 };
-                                let Some(sums) = self.units.sum(prev_unit, single.unit) else {
+                                if let Some(bits) = tail_second
+                                    && self.units.units[prev_unit as usize].tail
+                                        == crate::shape::Tail::Cluster
+                                    && units::Units::glyph_tail_safe(bits, single.glyph)
+                                {
+                                    [0, 0]
+                                } else if let Some(sums) = self.units.sum(prev_unit, single.unit) {
+                                    sums
+                                } else {
                                     break;
-                                };
-                                sums
+                                }
                             } else {
                                 [0, 0]
                             };
@@ -183,6 +191,7 @@ impl Machine {
                                     last: None,
                                     whole: None,
                                 };
+                                tail_second = self.units.tail_second(s_voice);
                             }
                             cur_run.last = Some((walk.at, single.unit));
                             prev_tail = single.voice & units::SINGLE_TAIL != 0;
