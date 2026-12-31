@@ -45,6 +45,54 @@ pub const SENTENCES: Automaton = Automaton {
     columns: &props::SENTENCE,
 };
 
+/// Class IDs that contain Thai, Lao, Myanmar, and Khmer letters (`lb=SA`
+/// plus `U+109E`/`U+109F` and `U+17D7`/`U+17DC`).
+const SEA_CLASSES: [u8; 6] = [51, 87, 88, 89, 94, 103];
+/// Class IDs that contain Han, hiragana, and katakana letters.
+const HANKANA_CLASSES: [u8; 8] = [172, 173, 177, 179, 180, 182, 185, 192];
+
+const fn fused_word() -> [u8; 256] {
+    let mut cols = props::WORD;
+    let mut i = 0;
+    while i < SEA_CLASSES.len() {
+        let c = SEA_CLASSES[i] as usize;
+        cols[c] = match cols[c] {
+            0 => data::WORD_COMPLEX_OTHER,
+            11 => data::WORD_COMPLEX_ALETTER,
+            18 => data::WORD_COMPLEX_KATA,
+            other => other,
+        };
+        i += 1;
+    }
+    let mut i = 0;
+    while i < HANKANA_CLASSES.len() {
+        let c = HANKANA_CLASSES[i] as usize;
+        cols[c] = match cols[c] {
+            0 => data::WORD_COMPLEX_OTHER,
+            11 => data::WORD_COMPLEX_ALETTER,
+            18 => data::WORD_COMPLEX_KATA,
+            other => other,
+        };
+        i += 1;
+    }
+    cols
+}
+
+const fn fused_line(base: [u8; 256]) -> [u8; 256] {
+    let mut cols = base;
+    // Classes 87, 88, and 89 already map to columns whose `CELLS` entries carry
+    // `COMPLEX`; only the `AL`-merged SEA classes (51, 94, 103) need the
+    // duplicate column.
+    cols[51] = data::LINE_COMPLEX_AL;
+    cols[94] = data::LINE_COMPLEX_AL;
+    cols[103] = data::LINE_COMPLEX_AL;
+    cols
+}
+
+static WORD_FUSED: [u8; 256] = fused_word();
+static LINE_FUSED: [u8; 256] = fused_line(props::LINE);
+static LINE_CJ_FUSED: [u8; 256] = fused_line(props::LINE_CJ);
+
 /// The rules of [`flags`] for line breaks. O(1).
 pub fn lines(chinese_or_japanese: bool) -> Automaton {
     Automaton {
@@ -55,6 +103,22 @@ pub fn lines(chinese_or_japanese: bool) -> Automaton {
         },
     }
 }
+
+/// The fused line-break automaton carrying `COMPLEX` on SEA letters. O(1).
+fn lines_fused(chinese_or_japanese: bool) -> Automaton {
+    Automaton {
+        start: Cell(data::LINE as u16),
+        columns: match chinese_or_japanese {
+            true => &LINE_CJ_FUSED,
+            false => &LINE_FUSED,
+        },
+    }
+}
+
+const WORDS_FUSED: Automaton = Automaton {
+    start: Cell(data::WORD as u16),
+    columns: &WORD_FUSED,
+};
 
 impl Cell {
     /// [`BREAK`], [`MANDATORY`], [`HOLD`], [`HELD`], and [`MARK`]. O(1).
@@ -88,17 +152,16 @@ impl Automaton {
         }
     }
 
-    /// The same, but in runs of scripts that write words without spaces
-    /// (Thai, Lao, Khmer, Myanmar, and for words Chinese and Japanese) the
-    /// words that [`complex`](super::complex) finds for `purpose`. O(bytes
-    /// before the first run); iterating is O(n) for n bytes.
+    /// The same, detecting runs of scripts that write words without spaces
+    /// (Thai, Lao, Khmer, Myanmar, and for words Chinese and Japanese) in a
+    /// single automaton pass via the fused `COMPLEX` bit. O(1); iterating is
+    /// O(n) for n bytes.
     #[inline]
-    fn with_words(self, text: &str, purpose: Purpose) -> WithWords<'_> {
-        let found = WithWords {
+    fn with_words<const WORDS_PURPOSE: bool>(self, text: &str) -> WithWords<'_, WORDS_PURPOSE> {
+        WithWords {
             rules: self.boundaries(text),
             run: None,
-        };
-        found.before(text.as_bytes(), Run::first(text, purpose))
+        }
     }
 }
 
@@ -174,68 +237,139 @@ impl<const HOLDS: bool> Iterator for Boundaries<'_, HOLDS> {
     }
 }
 
+impl<'a, const HOLDS: bool> Boundaries<'a, HOLDS> {
+    /// Single-pass step for [`WithWords`]: inspects the fused `COMPLEX` bit
+    /// and sets `*pending` when a complex-script run starts at `self.at`.
+    /// O(bytes until the next boundary, complex-script run, or end of text).
+    #[inline(always)]
+    fn next_fused<const WORDS_PURPOSE: bool>(
+        &mut self,
+        pending: &mut Option<Run<'a>>,
+    ) -> Option<Break> {
+        if HOLDS && std::mem::take(&mut self.due) {
+            return Some(self.here());
+        }
+        let purpose = if WORDS_PURPOSE {
+            Purpose::Words
+        } else {
+            Purpose::Lines
+        };
+        loop {
+            self.at = self.next;
+            let class = match Place::read(self.text, self.at) {
+                Some((place, next)) => {
+                    self.next = next;
+                    Some(place.class())
+                }
+                None if self.at != self.end => return None,
+                None => {
+                    self.next = usize::MAX;
+                    None
+                }
+            };
+            self.cell = self.automaton.step(self.cell, class);
+            let answers = self.cell.answers();
+            if answers & (BREAK | HOLD | HELD | data::COMPLEX) == 0 {
+                continue;
+            }
+            if answers & data::COMPLEX != 0 && self.next < self.end {
+                if let Some(run) = Run::starting_at(self.text, self.at, purpose) {
+                    *pending = Some(run);
+                    if answers & (BREAK | HOLD | HELD) == 0 {
+                        return None;
+                    }
+                }
+            }
+            if answers & (BREAK | HOLD | HELD) == 0 {
+                continue;
+            }
+            if answers & (HOLD | HELD) == 0 {
+                return Some(self.here());
+            }
+            let offset = self.held;
+            if answers & HOLD != 0 {
+                self.held = self.at;
+            }
+            if answers & HELD != 0 {
+                self.due = answers & BREAK != 0;
+                return Some(Break {
+                    offset,
+                    mandatory: false,
+                });
+            }
+            if pending.is_some() {
+                return None;
+            }
+        }
+    }
+}
+
 /// The boundaries of an automaton outside runs of scripts that write words
 /// without spaces, and in them the starts of their words.
-#[derive(Clone, Copy)]
-struct WithWords<'a> {
-    /// The automaton, which stops after the next run's first letter.
+struct WithWords<'a, const WORDS_PURPOSE: bool> {
+    /// The automaton, whose `columns` carry the fused `COMPLEX` bit.
     rules: Boundaries<'a, true>,
     run: Option<Run<'a>>,
 }
 
-impl<'a> WithWords<'a> {
-    /// Lets the automaton go on in the UTF-8 `text` up to the next `run`. O(1).
-    fn before(mut self, text: &'a [u8], run: Option<Run<'a>>) -> Self {
-        // A single letter at the text's end has nothing inside.
-        self.run = run.filter(|run| run.first_end() < text.len());
-        let stop = self.run.map_or(text.len(), |run| run.first_end());
-        self.rules.text = &text[..stop];
-        self
+impl<const WORDS_PURPOSE: bool> WithWords<'_, WORDS_PURPOSE> {
+    /// Yields the next word's start inside the active run; when the run ends,
+    /// advances the automaton over the run's last cluster and resumes normal
+    /// scanning without any pre-scan. O(bytes read).
+    #[inline(always)]
+    fn next_complex(&mut self) -> Option<usize> {
+        let run = self.run.as_mut()?;
+        if let Some(word) = run.next() {
+            return Some(word);
+        }
+        self.finish_run();
+        None
     }
 
-    /// The next word's start in the run; when it has no more, the automaton goes on
-    /// after it. O(bytes read).
+    #[cold]
     #[inline(never)]
-    fn inside(mut self, mut run: Run<'a>) -> (Self, Option<usize>) {
-        let word = run.next();
-        self.run = Some(run);
-        if word.is_none() {
-            // Only the last base letter of a run (if not already read as its
-            // first) and any trailing mark on it matter to what follows.
-            let (base, mark) = run.last_cluster();
-            let mut step = |at| {
-                if let Some((place, _)) = Place::read(run.text, at) {
-                    self.rules.cell = self
-                        .rules
-                        .automaton
-                        .step(self.rules.cell, Some(place.class()));
-                }
-            };
-            if base > run.start {
-                step(base);
+    fn finish_run(&mut self) {
+        let Some(run) = self.run.take() else { return };
+        // Only the last base letter of a run (if not already read as its
+        // first) and any trailing mark on it matter to what follows.
+        let (base, mark) = run.last_cluster();
+        let mut step = |at| {
+            if let Some((place, _)) = Place::read(self.rules.text, at) {
+                self.rules.cell = self
+                    .rules
+                    .automaton
+                    .step(self.rules.cell, Some(place.class()));
             }
-            if mark > base {
-                step(mark);
-            }
-            self.rules.next = run.at;
-            self = self.before(run.text, run.following());
+        };
+        if base > run.start {
+            step(base);
         }
-        (self, word)
+        if mark > base {
+            step(mark);
+        }
+        self.rules.next = run.at;
     }
 }
 
-impl Iterator for WithWords<'_> {
+impl<const WORDS_PURPOSE: bool> Iterator for WithWords<'_, WORDS_PURPOSE> {
     type Item = Break;
 
     #[inline(always)]
     fn next(&mut self) -> Option<Break> {
         loop {
-            if let Some(boundary) = self.rules.next() {
-                return Some(boundary);
+            if self.run.is_none() {
+                if let Some(boundary) = self.rules.next_fused::<WORDS_PURPOSE>(&mut self.run) {
+                    return Some(boundary);
+                }
+                if self.run.is_none() {
+                    return None;
+                }
             }
-            let word;
-            (*self, word) = self.inside(self.run?);
-            if let Some(offset) = word {
+            if self.rules.due {
+                self.rules.due = false;
+                return Some(self.rules.here());
+            }
+            if let Some(offset) = self.next_complex() {
                 return Some(Break {
                     offset,
                     mandatory: false,
@@ -272,11 +406,11 @@ pub fn next_grapheme_boundary(text: &str, start: usize) -> usize {
 
 /// The boundaries of `text`'s words (UAX #29, section 4.1.1), those inside a
 /// run of Thai, Lao, Khmer, Myanmar, Han, hiragana, or katakana letters only
-/// where [`complex`](super::complex) finds a word's start. O(bytes before the
-/// first such run); iterating is O(n) for n bytes.
+/// where [`complex`](super::complex) finds a word's start. O(1); iterating is
+/// O(n) for n bytes.
 #[inline]
 pub fn words(text: &str) -> impl Iterator<Item = usize> {
-    let words = WORDS.with_words(text, Purpose::Words);
+    let words = WORDS_FUSED.with_words::<true>(text);
     words.map(|found| found.offset)
 }
 
@@ -287,11 +421,11 @@ pub fn sentences(text: &str) -> impl Iterator<Item = usize> {
 }
 
 /// The line break opportunities of `text`, those of [`flags`] and of
-/// [`breaks`](super::complex::breaks), after its start and up to its end. O(bytes
-/// before the first run of that); iterating is O(n) for n bytes.
+/// [`breaks`](super::complex::breaks), after its start and up to its end. O(1);
+/// iterating is O(n) for n bytes.
 #[inline]
 pub fn line_breaks(text: &str, chinese_or_japanese: bool) -> impl Iterator<Item = Break> {
-    lines(chinese_or_japanese).with_words(text, Purpose::Lines)
+    lines_fused(chinese_or_japanese).with_words::<false>(text)
 }
 
 /// What lies at each byte offset of `text`: a grapheme cluster boundary, a

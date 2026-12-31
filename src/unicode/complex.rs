@@ -27,10 +27,13 @@ static WEIGHTS_CJ: &[u8; 1 << 20] = include_bytes!("tables/words_cj.bin");
 /// How many bytes [`Run::find`] looks at together.
 const PIECE: usize = 64;
 
-/// The four weights of `row` from `table` (of 2^(32 - `shift`) rows), a byte
-/// each in the order of their places. O(1).
-fn weights(table: &[u8], shift: u32, row: u32) -> u32 {
-    let at = (row >> shift) as usize * 2;
+/// The four weights of `row` from a fixed-size `table` (of 2^(32 - `SHIFT`)
+/// rows), a byte each in the order of their places. The fixed length lets the
+/// compiler prove away the bounds checks. O(1).
+#[inline(always)]
+fn read_weights<const N: usize, const SHIFT: u32>(table: &[u8; N], row: u32) -> u32 {
+    const { assert!((1usize << (32 - SHIFT)) * 2 == N) };
+    let at = (row >> SHIFT) as usize * 2;
     let row = u32::from(u16::from_le_bytes([table[at], table[at + 1]]));
     (row | row << 12) & 0x0F0F_0F0F
 }
@@ -50,13 +53,8 @@ pub(super) enum Purpose {
 /// them. Iterating yields where each but the first starts.
 #[derive(Clone, Copy)]
 pub(super) struct Run<'a> {
-    /// The whole UTF-8 text.
-    pub(super) text: &'a [u8],
-    purpose: Purpose,
     units: Units<'a>,
     rows: Rows,
-    table: &'static [u8],
-    shift: u32,
     /// What the weights of a word's start, as the table holds them, sum to
     /// more than.
     bound: u32,
@@ -72,20 +70,47 @@ pub(super) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
+    /// Starts a run at `start` in `text` if `text[start..]` begins with a
+    /// letter of one of this `purpose`'s scripts. O(length of the first cluster).
+    #[inline(always)]
+    pub(super) fn starting_at(text: &'a [u8], start: usize, purpose: Purpose) -> Option<Run<'a>> {
+        let script = Script::of(&text[start..], purpose == Purpose::Words)?;
+        Some(Run::new(text, start, script, purpose))
+    }
+
+    /// Builds a run whose script is already known. O(length of the first cluster).
+    #[inline(always)]
+    fn new(text: &'a [u8], start: usize, script: Script, purpose: Purpose) -> Run<'a> {
+        let bound = match (script, purpose) {
+            (Script::Thai, _) => 82,
+            (Script::Lao, Purpose::Lines) => 79,
+            (Script::Lao, Purpose::Words) => 84,
+            (Script::Khmer, _) => 82,
+            (Script::Myanmar, _) => 85,
+            (Script::HanKana, _) => 81,
+        };
+        Run {
+            units: Units::new(text, start, script),
+            rows: Rows::new(script),
+            bound,
+            sums: 0,
+            places: [start; 2],
+            start,
+            at: start,
+        }
+    }
+
     /// The first run in `text`. O(bytes up to it); iterating is O(n) for its n
     /// bytes.
+    #[cfg(test)]
     pub(super) fn first(text: &'a str, purpose: Purpose) -> Option<Run<'a>> {
         Run::find(text.as_bytes(), 0, purpose)
     }
 
-    /// The run after this one, which has no more words. O(bytes between).
-    pub(super) fn following(&self) -> Option<Run<'a>> {
-        Run::find(self.text, self.at, self.purpose)
-    }
-
-    /// Where the first letter of the run ends. O(1).
-    pub(super) fn first_end(&self) -> usize {
-        self.units.first_end()
+    /// The next run in `text` from byte `from` on. O(bytes up to it).
+    #[cfg(test)]
+    pub(super) fn after(text: &'a str, from: usize, purpose: Purpose) -> Option<Run<'a>> {
+        Run::find(text.as_bytes(), from, purpose)
     }
 
     /// The byte offsets of the last base letter of the run and its last mark
@@ -112,41 +137,21 @@ impl<'a> Run<'a> {
             .filter(|(_, piece)| piece.iter().fold(false, |any, &byte| any | lead(byte)))
             .flat_map(|(at, piece)| (at..).zip(piece).filter(|&(_, &byte)| lead(byte)))
             .find_map(|(at, _)| Some((at, Script::of(&text[at..], han_kana)?)))?;
-        let (table, shift, bound) = match (script, purpose) {
-            (Script::Thai, _) => (WEIGHTS.as_slice(), 14, 82),
-            (Script::Lao, Purpose::Lines) => (WEIGHTS.as_slice(), 14, 79),
-            (Script::Lao, Purpose::Words) => (WEIGHTS.as_slice(), 14, 84),
-            (Script::Khmer, _) => (WEIGHTS.as_slice(), 14, 82),
-            (Script::Myanmar, _) => (WEIGHTS.as_slice(), 14, 85),
-            (Script::HanKana, _) => (WEIGHTS_CJ.as_slice(), 13, 81),
-        };
-        Some(Run {
-            text,
-            purpose,
-            units: Units::new(text, start, script),
-            rows: Rows::new(script),
-            table,
-            shift,
-            bound,
-            sums: 0,
-            places: [start; 2],
-            start,
-            at: start,
-        })
+        Some(Run::new(text, start, script, purpose))
     }
-}
 
-impl Iterator for Run<'_> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<usize> {
+    /// Advances over `table` (fixed-size for bounds-check elimination).
+    /// O(units until the next word start or the run's end).
+    #[inline(always)]
+    fn next_in<const N: usize, const SHIFT: u32>(&mut self, table: &[u8; N]) -> Option<usize> {
         while self.units.end() != Some(self.at) {
             // Units of nothing follow the run and decide its last places.
             let (place, key) = self.units.next().unwrap_or((self.units.place(), 0));
             self.sums >>= 8;
-            for row in self.rows.next(key) {
-                self.sums += weights(self.table, self.shift, row);
-            }
+            let [r0, r1, r2] = self.rows.next(key);
+            self.sums += read_weights::<N, SHIFT>(table, r0)
+                + read_weights::<N, SHIFT>(table, r1)
+                + read_weights::<N, SHIFT>(table, r2);
             let [decided, next] = self.places;
             self.places = [next, place];
             if self.units.end() == Some(decided) {
@@ -160,18 +165,33 @@ impl Iterator for Run<'_> {
     }
 }
 
+impl Iterator for Run<'_> {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        if self.units.script() == Script::HanKana {
+            self.next_in::<{ 1 << 20 }, 13>(WEIGHTS_CJ)
+        } else {
+            self.next_in::<{ 1 << 19 }, 14>(WEIGHTS)
+        }
+    }
+}
+
 /// The places between the words of each run in `text`, where a line may end,
 /// but not the runs' ends, which UAX #14 decides. O(bytes before the first run);
 /// iterating is O(n) for n bytes.
 pub fn breaks(text: &str) -> impl Iterator<Item = usize> {
-    let mut run = Run::first(text, Purpose::Lines);
+    let bytes = text.as_bytes();
+    let mut run = Run::find(bytes, 0, Purpose::Lines);
     std::iter::from_fn(move || {
         loop {
             let open = run.as_mut()?;
             if let Some(at) = open.next() {
                 return Some(at);
             }
-            run = open.following();
+            let from = open.at;
+            run = Run::find(bytes, from, Purpose::Lines);
         }
     })
 }

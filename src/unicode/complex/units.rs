@@ -134,7 +134,19 @@ impl Script {
     pub fn class(self, bytes: &[u8]) -> (u8, u32, usize) {
         if self == HanKana {
             return match *bytes {
-                [a @ (0xE3..=0xE9 | 0xEF), b, c, ..] => {
+                // U+5000..=U+9FFF: 100% CJK Unified Ideographs (LETTER).
+                [a @ 0xE5..=0xE9, b, c, ..] => {
+                    let cp = (u32::from(a & 0x0F) << 12)
+                        | (u32::from(b & 0x3F) << 6)
+                        | u32::from(c & 0x3F);
+                    (LETTER, cp, 3)
+                }
+                // U+4000..=U+4FFF excluding U+4DC0..=U+4DFF (0xE4 0xB7 ..).
+                [0xE4, b, c, ..] if b != 0xB7 => {
+                    let cp = 0x4000 | (u32::from(b & 0x3F) << 6) | u32::from(c & 0x3F);
+                    (LETTER, cp, 3)
+                }
+                [a @ (0xE3 | 0xE4 | 0xEF), b, c, ..] => {
                     let cp = (u32::from(a & 0x0F) << 12)
                         | (u32::from(b & 0x3F) << 6)
                         | u32::from(c & 0x3F);
@@ -200,8 +212,6 @@ pub struct Units<'a> {
     /// starts, its characters' numbers, and how many bits those take, modulo
     /// 64; at the run's end, 0 for both.
     place: usize,
-    /// Byte offset right after the first letter of the run.
-    first_end: usize,
     /// Byte offset of the last base letter read, and of the last mark on it
     /// (or the base letter itself if it has none).
     last_base: usize,
@@ -212,39 +222,46 @@ pub struct Units<'a> {
     /// belongs to its syllable.
     starts: bool,
     bound: bool,
+    /// Cached classification of the character at `self.next`, avoiding a
+    /// duplicate `script.class` decode between consecutive clusters.
+    peek_class: u8,
+    peek_len: u8,
+    peek_num: u32,
 }
 
 impl<'a> Units<'a> {
     /// The units of the run that starts at `start` in the UTF-8 `text`, with a
     /// letter of `script`. O(length of the first cluster).
     pub fn new(text: &'a [u8], start: usize, script: Script) -> Units<'a> {
-        let first_end = start + script.class(&text[start..]).2;
+        let (class, num, len) = script.class(&text[start..]);
         let mut units = Units {
             script,
             text,
             next: start,
             place: start,
-            first_end,
             last_base: start,
             last_mark: start,
             key: 0,
             bits: 0,
             starts: true,
             bound: false,
+            peek_class: class,
+            peek_len: len as u8,
+            peek_num: num,
         };
         units.read();
         units
     }
 
+    /// The script of this run. O(1).
+    #[allow(dead_code)]
+    pub fn script(&self) -> Script {
+        self.script
+    }
+
     /// Where the next unit starts, or the run ends. O(1).
     pub fn place(&self) -> usize {
         self.place
-    }
-
-    /// Where the first letter of the run ends. O(1).
-    #[allow(dead_code)]
-    pub fn first_end(&self) -> usize {
-        self.first_end
     }
 
     /// The byte offsets of the last base letter of the run and its last mark
@@ -259,10 +276,11 @@ impl<'a> Units<'a> {
         (self.place == self.next).then_some(self.place)
     }
 
-    /// Reads a cluster. O(its length).
+    /// Reads a cluster, consuming the cached lookahead at `self.next` and
+    /// refilling it with the first non-mark character that follows. O(its length).
     fn read(&mut self) {
         self.place = self.next;
-        let (class, number, len) = self.script.class(&self.text[self.next..]);
+        let (class, number, len) = (self.peek_class, self.peek_num, usize::from(self.peek_len));
         if class & LETTER == 0 {
             (self.key, self.bits, self.starts) = (0, 0, true);
             return;
@@ -277,6 +295,9 @@ impl<'a> Units<'a> {
         loop {
             let (class, number, len) = self.script.class(&self.text[self.next..]);
             if class & MARK == 0 {
+                self.peek_class = class;
+                self.peek_num = number;
+                self.peek_len = len as u8;
                 return;
             }
             self.last_mark = self.next;

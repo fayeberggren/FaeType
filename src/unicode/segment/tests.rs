@@ -475,9 +475,61 @@ fn runs_are_skipped_as_if_read() {
             let words: Vec<usize> = run.by_ref().collect();
             expected.retain(|at| !(start + 1..run.at).contains(at));
             expected.extend(words);
-            next = run.following();
+            next = Run::after(&text, run.at, Purpose::Words);
         }
         expected.sort_unstable();
         assert_eq!(words(&text).collect::<Vec<_>>(), expected, "{text:?}");
+    }
+}
+
+/// Every Unicode scalar value that starts a complex-script run sets `COMPLEX`
+/// in the fused word/line tables, and normal Indic letters do not.
+#[test]
+fn fused_complex_bit_covers_all_run_starts() {
+    let mut buf = [0u8; 4];
+    for c in '\0'..=char::MAX {
+        let s = c.encode_utf8(&mut buf);
+        let class = Place::of(c).class();
+        let word_cell = WORDS_FUSED.step(WORDS_FUSED.start, Some(class));
+        let line_cell = lines_fused(false).step(lines_fused(false).start, Some(class));
+        let line_cj_cell = lines_fused(true).step(lines_fused(true).start, Some(class));
+
+        if Run::starting_at(s.as_bytes(), 0, Purpose::Words).is_some() {
+            assert_ne!(
+                word_cell.answers() & data::COMPLEX,
+                0,
+                "WORD_FUSED missing COMPLEX for U+{:04X}",
+                c as u32
+            );
+        }
+        if Run::starting_at(s.as_bytes(), 0, Purpose::Lines).is_some() {
+            assert_ne!(
+                line_cell.answers() & data::COMPLEX,
+                0,
+                "LINE_FUSED missing COMPLEX for U+{:04X}",
+                c as u32
+            );
+            assert_ne!(
+                line_cj_cell.answers() & data::COMPLEX,
+                0,
+                "LINE_CJ_FUSED missing COMPLEX for U+{:04X}",
+                c as u32
+            );
+        }
+        // Normal Devanagari letters/marks (U+0900..=U+0963) must never trigger COMPLEX.
+        if ('\u{0900}'..='\u{0963}').contains(&c) {
+            assert_eq!(
+                word_cell.answers() & data::COMPLEX,
+                0,
+                "WORD_FUSED false positive on Indic U+{:04X}",
+                c as u32
+            );
+            assert_eq!(
+                line_cell.answers() & data::COMPLEX,
+                0,
+                "LINE_FUSED false positive on Indic U+{:04X}",
+                c as u32
+            );
+        }
     }
 }

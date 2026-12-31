@@ -257,9 +257,14 @@ pub const MARK: u8 = {MARK};
 pub(super) const STATE: u32 = {STATE};
 /// The column of the text's end.
 pub(super) const END: u8 = {END};
+/// The character can begin a run whose words `complex` finds (`WORD_FUSED`,
+/// `LINE_FUSED`, `LINE_CJ_FUSED`). Bit 2 is unused inside `CELLS`;
+/// `segment::GRAPHEME` uses it only in `flags()`.
+pub(super) const COMPLEX: u8 = 4;
 
 "
     );
+    const COMPLEX: u16 = 4;
     let mut table_cells = Vec::new();
     for (table, field, property, rules) in AUTOMATA {
         // The kinds of code point the names tell apart.
@@ -286,7 +291,7 @@ pub(super) const END: u8 = {END};
         let cells = |kind| rows.iter().map(|row| row[kind]).collect::<Vec<u16>>();
         let (class_of, mut classes) = number((0..kinds.len()).map(cells).collect());
         let class = |&kind: &usize| class_of[kind] as i64;
-        columns.insert(field, kind_of.iter().map(class).collect());
+        let table_classes: Vec<i64> = kind_of.iter().map(class).collect();
         classes.push(cells(kinds.len()));
 
         // The end's column is the last of a row.
@@ -296,6 +301,53 @@ pub(super) const END: u8 = {END};
         }
         classes.resize(WIDTH, vec![0; rows.len()]);
         classes.swap(end, WIDTH - 1);
+
+        // Fuse the `COMPLEX` bit into unused duplicate columns (and, for
+        // `LINE`, the columns used solely by Thai and Lao `SA` characters) so
+        // `WithWords` detects complex-script runs in a single automaton pass
+        // without changing the class columns in `tables/props.rs`.
+        if table == "WORD" {
+            let mut next_free = end;
+            let mut emit = |name: &str, sample: usize| -> Result<(), String> {
+                let src = table_classes[sample] as usize;
+                let dst = next_free;
+                if dst >= END as usize {
+                    return Err(format!("WORD has no free column for {name}"));
+                }
+                next_free += 1;
+                classes[dst] = classes[src].iter().map(|&c| c | COMPLEX).collect();
+                trie::item(
+                    &mut out,
+                    &format!("The fused `COMPLEX` copy of column {src} for `{name}`."),
+                    &format!("pub(super) const {name}: u8 = {dst};"),
+                );
+                Ok(())
+            };
+            emit("WORD_COMPLEX_OTHER", 0x4E00)?;
+            emit("WORD_COMPLEX_ALETTER", 0x3005)?;
+            emit("WORD_COMPLEX_KATA", 0x30A2)?;
+        } else if table == "LINE" {
+            let thai_col = table_classes[0x0E01] as usize;
+            let repeat_col = table_classes[0x0E46] as usize;
+            for col in [thai_col, repeat_col] {
+                for cell in &mut classes[col] {
+                    *cell |= COMPLEX;
+                }
+            }
+            let src = table_classes[0x1000] as usize;
+            let dst = end;
+            if dst >= END as usize {
+                return Err("LINE has no free column for LINE_COMPLEX_AL".into());
+            }
+            classes[dst] = classes[src].iter().map(|&c| c | COMPLEX).collect();
+            trie::item(
+                &mut out,
+                &format!("The fused `COMPLEX` copy of column {src} for Myanmar/Khmer letters."),
+                &format!("pub(super) const LINE_COMPLEX_AL: u8 = {dst};"),
+            );
+        }
+
+        columns.insert(field, table_classes);
         let doc = format!("The cell at the text's start for the rules `{table}`.");
         let start = table_cells.len();
         trie::item(
