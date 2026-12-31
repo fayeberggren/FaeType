@@ -282,7 +282,9 @@ fn an_isolate_is_read_ahead_with_those_in_it() {
     let text = "(\u{2068}".repeat(200) + "\u{5D0}\u{2069}!";
     let mut ahead = Ahead {
         text: &text,
-        isolates: HashMap::new(),
+        isolates: Vec::new(),
+        open: Vec::new(),
+        explicit_scratch: Explicit::new(0),
         stack: Vec::new(),
     };
     assert_eq!(ahead.isolate(4), (None, text.len()));
@@ -367,6 +369,45 @@ fn reordering() {
     let runs = visual("ab \u{5D0}\u{5D1} c", Some(0));
     assert_eq!(runs, vec![(0..3, 0), (3..7, 1), (7..9, 0)]);
     assert_eq!(visual("\u{5D0} ab", Some(1)), vec![(3..5, 2), (0..3, 1)]);
+}
+
+#[test]
+fn linear_reorder_matches_reference_l2_across_all_depths() {
+    let reference = |levels: &[u8]| {
+        let mut items: Vec<usize> = (0..levels.len()).collect();
+        let highest = levels.iter().copied().max().unwrap_or(0);
+        for least in (1..=highest).rev() {
+            let reverses = |item: &usize| levels[*item] >= least;
+            for run in items.chunk_by_mut(|a, b| reverses(a) == reverses(b)) {
+                if reverses(&run[0]) {
+                    run.reverse();
+                }
+            }
+        }
+        items
+    };
+    let check = |levels: &[u8]| {
+        let mut got: Vec<usize> = (0..levels.len()).collect();
+        reorder(&mut got, |&i| levels[i]);
+        assert_eq!(got, reference(levels), "levels={levels:?}");
+    };
+    // Hostile symmetric pyramids at depth 61 and depth 125 (including > 1024 items).
+    for peak in [5u8, 61, 125] {
+        let mut pyramid: Vec<u8> = (0..=peak).collect();
+        pyramid.extend((0..peak).rev());
+        check(&pyramid);
+    }
+    let long: Vec<u8> = (0..1200)
+        .map(|i| ((i % 250).min(249 - (i % 250))) as u8)
+        .collect();
+    check(&long);
+    // Fuzz random sequences across full 0..=125 depth range.
+    let mut rng = random();
+    for _ in 0..20_000 {
+        let len = 1 + rng(80);
+        let levels: Vec<u8> = (0..len).map(|_| rng(126) as u8).collect();
+        check(&levels);
+    }
 }
 
 #[test]

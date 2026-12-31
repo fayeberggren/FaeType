@@ -11,7 +11,6 @@
 //! their bases, so L3 needs no step; L4's mirrored glyphs come from
 //! [`props::mirror`] for characters at odd levels.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use super::props::{self, BidiClass, BracketType, Class, Place};
@@ -149,7 +148,9 @@ impl Paragraph {
         let mut resolver = Resolver {
             ahead: Ahead {
                 text,
-                isolates: HashMap::new(),
+                isolates: Vec::new(),
+                open: Vec::new(),
+                explicit_scratch: Explicit::new(level),
                 stack: Vec::new(),
             },
             level,
@@ -247,29 +248,49 @@ impl Paragraph {
 struct Ahead<'a> {
     text: &'a str,
     /// The first strong character of each, outside those in it (P2), and where it ends:
-    /// at the PDI that matches it (BD9), else with the paragraph; by where its content
-    /// starts.
-    isolates: HashMap<usize, (Option<BidiClass>, usize)>,
+    /// at the PDI that matches it (BD9), else with the paragraph; sorted strictly by
+    /// where its content starts.
+    isolates: Vec<(usize, Option<BidiClass>, usize)>,
+    /// Reusable index stack for [`Ahead::isolate`].
+    open: Vec<usize>,
+    /// Reusable explicit-status scratch for [`pairs`].
+    explicit_scratch: Explicit,
     /// What [`pairs`] uses.
     stack: Vec<(char, usize)>,
 }
 
 impl Ahead<'_> {
-    /// The isolate whose content starts at `start`. O(1), but O(bytes in it) for the
-    /// outermost one that is asked for, which finds those in it too.
+    /// The isolate whose content starts at `start`. O(log k) on cache hit for
+    /// k cached isolates; O(bytes in it) for the outermost uncached one, which
+    /// populates all nested isolates in strictly ascending byte order.
     fn isolate(&mut self, start: usize) -> (Option<BidiClass>, usize) {
-        if let Some(&found) = self.isolates.get(&start) {
-            return found;
+        if let Ok(idx) = self.isolates.binary_search_by_key(&start, |entry| entry.0) {
+            let (_, strong, end) = self.isolates[idx];
+            return (strong, end);
         }
-        let (mut at, mut open) = (start, vec![(start, None)]);
-        while let Some((start, strong)) = open.last_mut()
+        debug_assert!(self.isolates.last().is_none_or(|entry| start > entry.0));
+        let first_slot = self.isolates.len();
+        self.isolates.push((start, None, 0));
+        let mut open = std::mem::take(&mut self.open);
+        open.clear();
+        open.push(first_slot);
+        let mut at = start;
+        while let Some(&slot) = open.last()
             && let Some((place, next)) = Place::read(self.text.as_bytes(), at)
         {
             match place.class().bidi() {
-                class @ (L | R | AL) => *strong = strong.or(Some(class)),
-                LRI | RLI | FSI => open.push((next, None)),
+                class @ (L | R | AL) => {
+                    if self.isolates[slot].1.is_none() {
+                        self.isolates[slot].1 = Some(class);
+                    }
+                }
+                LRI | RLI | FSI => {
+                    let child = self.isolates.len();
+                    self.isolates.push((next, None, 0));
+                    open.push(child);
+                }
                 PDI => {
-                    self.isolates.insert(*start, (*strong, at));
+                    self.isolates[slot].2 = at;
                     open.pop();
                 }
                 B => break,
@@ -277,11 +298,12 @@ impl Ahead<'_> {
             }
             at = next;
         }
-        let rest = open
-            .into_iter()
-            .map(|(start, strong)| (start, (strong, at)));
-        self.isolates.extend(rest);
-        self.isolates[&start]
+        for slot in open.drain(..) {
+            self.isolates[slot].2 = at;
+        }
+        self.open = open;
+        let (_, strong, end) = self.isolates[first_slot];
+        (strong, end)
     }
 }
 
@@ -448,6 +470,17 @@ impl Explicit {
             deep_isolates: 0,
             deep_embeddings: 0,
         }
+    }
+
+    /// Overwrites `self` with `other` while reusing `self.around`'s allocation.
+    /// O(other.around.len()).
+    fn copy_from(&mut self, other: &Explicit) {
+        self.inner = other.inner;
+        self.around.clear();
+        self.around.extend_from_slice(&other.around);
+        self.isolates = other.isolates;
+        self.deep_isolates = other.deep_isolates;
+        self.deep_embeddings = other.deep_embeddings;
     }
 
     /// Takes in a character of `class`, behind which the text goes on at `next`: its
@@ -726,11 +759,12 @@ fn canonical(opening: char) -> char {
 fn pairs(
     ahead: &mut Ahead,
     mut at: usize,
-    explicit: &Explicit,
+    base_explicit: &Explicit,
     mut strong: BidiClass,
     pairs: &mut Vec<Pair>,
 ) -> usize {
-    let mut explicit = explicit.clone();
+    let mut explicit = std::mem::replace(&mut ahead.explicit_scratch, Explicit::new(0));
+    explicit.copy_from(base_explicit);
     let level = explicit.inner.level;
     pairs.clear();
     // The brackets still open, each with its place in `pairs`.
@@ -802,23 +836,121 @@ fn pairs(
         }
     }
     ahead.stack = stack;
+    ahead.explicit_scratch = explicit;
     known
 }
 
+/// Items at or below this count use stack scratch buffers in the `O(n)` L2
+/// reorderer so hostile nested lines allocate zero heap memory.
+const REORDER_STACK_ITEMS: usize = 1024;
+
 /// Reorders `items`, in logical order with the levels `level` gives, into visual order
-/// from left to right (L2): from the highest level down, each sequence at one or above is
-/// reversed. Runs of one level each, the units paragraph layout reorders, take it whole.
-/// O(items × the highest level), which is at most 126. Counting for each item those that
-/// come to stand left of it is O(items), but takes 2,5 to 6 times the instructions on a
-/// line that has levels 1 or 2, and pays only from about 7 levels on.
+/// from left to right (L2). Uses in-place per-level reversal when `highest <= 4`
+/// (fastest for ordinary mixed lines) and a linear-time XOR-linked-list L2 pass
+/// when `5 <= highest <= MAX_DEPTH`, avoiding `O(n × depth)` blowup on hostile
+/// deeply nested lines while using zero heap allocation up to 1.024 items.
 pub fn reorder<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
     let highest = items.iter().map(&level).max().unwrap_or(0);
-    for least in (1..=highest).rev() {
-        let reverses = |item: &T| level(item) >= least;
-        for run in items.chunk_by_mut(|one, two| reverses(one) == reverses(two)) {
-            if reverses(&run[0]) {
-                run.reverse();
+    if highest <= 4 || highest > MAX_DEPTH {
+        for least in (1..=highest).rev() {
+            let reverses = |item: &T| level(item) >= least;
+            for run in items.chunk_by_mut(|one, two| reverses(one) == reverses(two)) {
+                if reverses(&run[0]) {
+                    run.reverse();
+                }
             }
+        }
+        return;
+    }
+    let n = items.len();
+    if n <= REORDER_STACK_ITEMS {
+        let mut xor = [0u32; REORDER_STACK_ITEMS + 1];
+        let mut perm = [0u32; REORDER_STACK_ITEMS];
+        reorder_linear_into(items, level, &mut xor[..=n], &mut perm[..n]);
+    } else {
+        let mut xor = vec![0u32; n + 1];
+        let mut perm = vec![0u32; n];
+        reorder_linear_into(items, level, &mut xor, &mut perm);
+    }
+}
+
+/// Collapses stack frames strictly above `target_lv`, reversing any frame whose
+/// level drops by an odd count via an `O(1)` endpoint swap and joining equal
+/// frames via `O(1)` XOR links. Amortized `O(1)` per pushed frame.
+#[inline]
+fn collapse(stack: &mut [(u32, u32, u8)], top: &mut usize, target_lv: u8, xor: &mut [u32]) {
+    while *top > 0 && stack[*top - 1].2 > target_lv {
+        let (mut h, mut t, lv) = stack[*top - 1];
+        let merge_lv = if *top >= 2 {
+            stack[*top - 2].2.max(target_lv)
+        } else {
+            target_lv
+        };
+        if (lv - merge_lv) & 1 != 0 {
+            std::mem::swap(&mut h, &mut t);
+        }
+        if *top >= 2 && stack[*top - 2].2 == merge_lv {
+            let (ph, pt, plv) = stack[*top - 2];
+            xor[pt as usize] ^= h;
+            xor[h as usize] ^= pt;
+            stack[*top - 2] = (ph, t, plv);
+            *top -= 1;
+        } else {
+            stack[*top - 1] = (h, t, merge_lv);
+            break;
+        }
+    }
+}
+
+/// Linear-time L2 reorderer over pre-allocated `xor` (length `n + 1`, zeroed)
+/// and `perm` (length `n`) scratch slices. O(n) for `n = items.len()`,
+/// independent of nesting depth up to `MAX_DEPTH`.
+fn reorder_linear_into<T>(
+    items: &mut [T],
+    level: impl Fn(&T) -> u8,
+    xor: &mut [u32],
+    perm: &mut [u32],
+) {
+    let n = items.len();
+    let mut stack = [(0u32, 0u32, 0u8); MAX_DEPTH as usize + 1];
+    let mut top = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        let id = (i + 1) as u32;
+        let lv = level(item);
+        collapse(&mut stack, &mut top, lv, xor);
+        if top > 0 && stack[top - 1].2 == lv {
+            let (ph, pt, plv) = stack[top - 1];
+            xor[pt as usize] ^= id;
+            xor[id as usize] ^= pt;
+            stack[top - 1] = (ph, id, plv);
+        } else {
+            stack[top] = (id, id, lv);
+            top += 1;
+        }
+    }
+    collapse(&mut stack, &mut top, 0, xor);
+    debug_assert_eq!(top, 1);
+    let mut prev = 0u32;
+    let mut cur = stack[0].0;
+    for slot in &mut perm[..n] {
+        *slot = cur - 1;
+        let next = xor[cur as usize] ^ prev;
+        prev = cur;
+        cur = next;
+    }
+    for i in 0..n {
+        if perm[i] == i as u32 || perm[i] == u32::MAX {
+            continue;
+        }
+        let mut cur = i;
+        loop {
+            let src = perm[cur];
+            perm[cur] = u32::MAX;
+            if src as usize == i || src == u32::MAX {
+                break;
+            }
+            items.swap(cur, src as usize);
+            cur = src as usize;
         }
     }
 }
