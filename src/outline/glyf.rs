@@ -381,6 +381,197 @@ pub fn outline(
 const STACK_POINTS: usize = 128;
 const STACK_CONTOURS: usize = 16;
 
+/// A `glyf` outline source whose `vmtx` table is fetched only when a
+/// composite, varied glyph, or phantom-point query needs it.
+pub(crate) struct LazySource<'a, V> {
+    pub glyf: &'a [u8],
+    pub loca: Loca<'a>,
+    pub hmtx: Metrics<'a>,
+    pub vmtx: Option<V>,
+    /// The ascender and descender that stand in for `vmtx`.
+    pub vertical: (i16, i16),
+    /// `None` at the default location too, where no point takes deltas.
+    pub gvar: Option<Gvar<'a>>,
+}
+
+impl<'a, V: FnOnce() -> Option<Metrics<'a>>> LazySource<'a, V> {
+    /// Materialises a [`Source`] by resolving `vmtx` once. O(as for `vmtx`).
+    #[inline(always)]
+    fn into_source(self) -> Source<'a> {
+        Source {
+            glyf: self.glyf,
+            loca: self.loca,
+            hmtx: self.hmtx,
+            vmtx: self.vmtx.and_then(|f| f()),
+            vertical: self.vertical,
+            gvar: self.gvar,
+        }
+    }
+}
+
+/// Draws `glyph` at `coords` into `pen`, its left phantom point at x = 0,
+/// resolving `vmtx` only for composites or varied glyphs and decoding small
+/// simple unvaried glyphs on the stack without touching `scratch`.
+/// O(min(w, limit)) for w work units.
+pub(crate) fn outline_lazy<'a, V: FnOnce() -> Option<Metrics<'a>>>(
+    source: LazySource<'a, V>,
+    glyph: u16,
+    coords: &[i32],
+    scratch: &mut Scratch,
+    pen: &mut Pen,
+    work: &mut Work,
+) -> Result<()> {
+    if source.gvar.is_none()
+        && let Ok(Some(data)) = glyf::glyph(source.glyf, &source.loca, glyph)
+        && data.contours >= 0
+        && data.body.len() <= MAX_SHIFTED
+    {
+        let mut budget = Budget::new(*work);
+        if let Some(result) =
+            try_outline_stack(&source.hmtx, glyph, &data, scratch, pen, &mut budget).transpose()
+        {
+            *work = budget.work;
+            return result;
+        }
+    }
+    let source = source.into_source();
+    outline(&source, glyph, coords, scratch, pen, work)
+}
+
+/// Decodes a simple unvaried `glyf` glyph onto stack buffers directly into
+/// `pen`'s uninitialised spare capacity. Returns `Ok(None)` without charging
+/// `budget` when the glyph exceeds [`STACK_CONTOURS`] or [`STACK_POINTS`] or
+/// is truncated before its instructions end. O(c + p) for c contours and p points.
+#[inline(always)]
+fn try_outline_stack(
+    hmtx: &Metrics<'_>,
+    glyph: u16,
+    data: &glyf::Glyph,
+    _scratch: &mut Scratch,
+    pen: &mut Pen,
+    budget: &mut Budget,
+) -> Result<Option<()>> {
+    let contours = data.contours as usize;
+    if contours > STACK_CONTOURS {
+        return Ok(None);
+    }
+    let body = data.body;
+    if body.len() / 2 < contours {
+        return Ok(None);
+    }
+    let mut ends = [0usize; STACK_CONTOURS];
+    let mut count = 0usize;
+    for (dst, end) in ends[..contours].iter_mut().zip(body.chunks_exact(2)) {
+        let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
+        if end <= count || end > STACK_POINTS {
+            return Ok(None);
+        }
+        *dst = end;
+        count = end;
+    }
+    let Some(length) = body.get(2 * contours..2 * contours + 2) else {
+        return Ok(None);
+    };
+    let instructions = usize::from(u16::from_be_bytes([length[0], length[1]]));
+    let at = 2 * contours + 2 + instructions;
+    if at > body.len() {
+        return Ok(None);
+    }
+    budget.visit()?;
+    budget.work.charge(contours as u64)?;
+    budget.work.charge(count as u64)?;
+    if contours == 0 {
+        return Ok(Some(()));
+    }
+    let mut raw_flags = [MaybeUninit::<u8>::uninit(); STACK_POINTS + simd::GLYF_FLAGS];
+    let flags_len = count + simd::GLYF_FLAGS;
+    let flags_out = &mut raw_flags[..flags_len];
+    let at = read_flags_slice(data.tail, at as u32, count, flags_out);
+    // SAFETY: `read_flags_slice` initialised every byte of `0..flags_len`.
+    let flags =
+        unsafe { std::slice::from_raw_parts_mut(flags_out.as_mut_ptr().cast::<u8>(), flags_len) };
+    let room_flags = count.next_multiple_of(simd::GLYF_FLAGS);
+    let room_pts = count.next_multiple_of(simd::GLYF_POINTS);
+    let left = i32::from(data.bounds[0]) - i32::from(hmtx.bearing(glyph));
+    let mut raw_points = [MaybeUninit::<Point>::uninit(); STACK_POINTS + simd::GLYF_POINTS];
+    let (end, largest) = simd::glyf_points(
+        &flags[..room_flags],
+        data.tail,
+        at,
+        -left,
+        &mut raw_points[..room_pts],
+    );
+    if end as usize > body.len() {
+        return Err(TRUNCATED);
+    }
+    // SAFETY: `0..room_pts` was initialised by `simd::glyf_points`, and `count <= room_pts`.
+    let points =
+        unsafe { std::slice::from_raw_parts_mut(raw_points.as_mut_ptr().cast::<Point>(), count) };
+    let kept = pen
+        .mapping
+        .kept_limit()
+        .is_some_and(|limit| largest as f32 <= limit);
+    if kept {
+        draw_slots_slice(pen, Keep, points, &mut flags[..count], &ends[..contours]);
+    } else {
+        let mapping = pen.mapping;
+        draw_slots_slice(
+            pen,
+            &mapping,
+            points,
+            &mut flags[..count],
+            &ends[..contours],
+        );
+    }
+    Ok(Some(()))
+}
+
+/// [`outline_trace`] with lazy `vmtx` resolution. O(min(w, limit)) for w work units.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn outline_trace_lazy<'a, V: FnOnce() -> Option<Metrics<'a>>>(
+    source: LazySource<'a, V>,
+    glyph: u16,
+    coords: &[i32],
+    units_per_em: u16,
+    scratch: &mut Scratch,
+    trace: &mut Trace,
+    work: &mut Work,
+    number: bool,
+) -> Result<()> {
+    let mapping = super::Mapping::new(super::IDENTITY, units_per_em);
+    if source.gvar.is_none()
+        && let Ok(Some(data)) = glyf::glyph(source.glyf, &source.loca, glyph)
+        && data.contours >= 0
+        && data.body.len() <= MAX_SHIFTED
+    {
+        let mut budget = Budget::new(*work);
+        let done = try_outline_trace_stack(
+            &source.hmtx,
+            glyph,
+            &data,
+            &mapping,
+            trace,
+            &mut budget,
+            number,
+        );
+        if let Some(result) = done.transpose() {
+            *work = budget.work;
+            return result;
+        }
+    }
+    let source = source.into_source();
+    outline_trace(
+        &source,
+        glyph,
+        coords,
+        units_per_em,
+        scratch,
+        trace,
+        work,
+        number,
+    )
+}
+
 /// Makes `trace` `glyph` at `coords` in font units, as [`outline`] draws it,
 /// clamping out-of-limit coordinates via `Mapping` when needed. Simple
 /// unvaried glyphs within [`STACK_POINTS`] and [`STACK_CONTOURS`] decode on
@@ -404,8 +595,15 @@ pub(crate) fn outline_trace(
         && data.body.len() <= MAX_SHIFTED
     {
         let mut budget = Budget::new(*work);
-        let done =
-            try_outline_trace_stack(source, glyph, &data, &mapping, trace, &mut budget, number);
+        let done = try_outline_trace_stack(
+            &source.hmtx,
+            glyph,
+            &data,
+            &mapping,
+            trace,
+            &mut budget,
+            number,
+        );
         if let Some(result) = done.transpose() {
             *work = budget.work;
             return result;
@@ -796,7 +994,7 @@ pub(crate) fn try_raster_simple_small(
 /// instructions end. O(c + p) for c contours and p points.
 #[inline(always)]
 fn try_outline_trace_stack(
-    source: &Source,
+    hmtx: &Metrics<'_>,
     glyph: u16,
     data: &glyf::Glyph,
     mapping: &Mapping,
@@ -853,7 +1051,7 @@ fn try_outline_trace_stack(
     let room_flags = count.next_multiple_of(simd::GLYF_FLAGS);
     let room_pts = count.next_multiple_of(simd::GLYF_POINTS);
     let trace_room = count + 8;
-    let left = i32::from(data.bounds[0]) - i32::from(source.hmtx.bearing(glyph));
+    let left = i32::from(data.bounds[0]) - i32::from(hmtx.bearing(glyph));
     let mut raw_points = [MaybeUninit::<Point>::uninit(); STACK_POINTS + simd::GLYF_POINTS];
     let (end, largest) = simd::glyf_points(
         &flags[..room_flags],
@@ -1532,32 +1730,40 @@ impl SlotMap for &Mapping {
     }
 }
 
-/// [`Sink`] writing `glyf` commands directly into reserved [`Pen`] slots,
-/// each of which holds [`Command::Close`] before. Each command is written
-/// with zero points, then its coordinates one by one: assigning it whole
-/// costs 11 % more instructions a load on x86-64.
-struct SlotSink<'a, M: SlotMap> {
-    slots: std::slice::IterMut<'a, Command>,
+/// [`Sink`] writing `glyf` commands directly into uninitialised reserved
+/// [`Pen`] spare slots using a raw advancing pointer (avoiding both a
+/// `Command::Close` pre-fill and per-command bounds/multiply overhead).
+/// Each command is written with zero points, then its coordinates one by one:
+/// assigning it whole costs 11 % more instructions a load on x86-64.
+///
+/// Safety invariant: callers reserve `count + 2 * ends.len()` slots via
+/// [`Pen::spare`], and [`draw_contour`] emits at most `points.len() + 2`
+/// commands per non-empty contour (`1` move + `<= points.len()` segments +
+/// `1` close).
+struct SlotSink<M: SlotMap> {
+    cur: *mut MaybeUninit<Command>,
+    end: *mut MaybeUninit<Command>,
     map: M,
 }
 
-impl<'a, M: SlotMap> SlotSink<'a, M> {
+impl<M: SlotMap> SlotSink<M> {
     #[inline(always)]
-    fn new(slots: &'a mut [Command], map: M) -> Self {
-        Self {
-            slots: slots.iter_mut(),
-            map,
-        }
+    fn new(slots: &mut [MaybeUninit<Command>], map: M) -> Self {
+        let cur = slots.as_mut_ptr();
+        // SAFETY: `slots.len()` elements from `cur` is one-past-the-end.
+        let end = unsafe { cur.add(slots.len()) };
+        Self { cur, end, map }
     }
 
-    /// The slots not written. O(1).
+    /// Number of initialised commands written from `start`. O(1).
     #[inline(always)]
-    fn remaining(&self) -> usize {
-        self.slots.len()
+    fn written_since(&self, start: *mut MaybeUninit<Command>) -> usize {
+        // SAFETY: `self.cur` starts at `start` and only advances within reserved slots.
+        unsafe { self.cur.offset_from(start) as usize }
     }
 }
 
-impl<M: SlotMap> Sink for SlotSink<'_, M> {
+impl<M: SlotMap> Sink for SlotSink<M> {
     #[inline(always)]
     fn implied_mid(&self, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
         self.map.implied_mid(ax, ay, bx, by)
@@ -1566,24 +1772,30 @@ impl<M: SlotMap> Sink for SlotSink<'_, M> {
     #[inline(always)]
     fn move_to(&mut self, x: f32, y: f32) {
         let [x, y] = self.map.map([x, y]);
-        if let Some(slot) = self.slots.next() {
-            *slot = Command::Move([0.0; 2]);
+        debug_assert!(self.cur < self.end);
+        // SAFETY: caller reserved `count + 2 * ends.len()`; see `SlotSink`.
+        unsafe {
+            let slot = (*self.cur).write(Command::Move([0.0; 2]));
             if let Command::Move(to) = slot {
                 to[0] = x;
                 to[1] = y;
             }
+            self.cur = self.cur.add(1);
         }
     }
 
     #[inline(always)]
     fn line_to(&mut self, x: f32, y: f32) {
         let [x, y] = self.map.map([x, y]);
-        if let Some(slot) = self.slots.next() {
-            *slot = Command::Line([0.0; 2]);
+        debug_assert!(self.cur < self.end);
+        // SAFETY: caller reserved `count + 2 * ends.len()`; see `SlotSink`.
+        unsafe {
+            let slot = (*self.cur).write(Command::Line([0.0; 2]));
             if let Command::Line(to) = slot {
                 to[0] = x;
                 to[1] = y;
             }
+            self.cur = self.cur.add(1);
         }
     }
 
@@ -1591,14 +1803,17 @@ impl<M: SlotMap> Sink for SlotSink<'_, M> {
     fn quad_to(&mut self, cx: f32, cy: f32, px: f32, py: f32) {
         let [cx, cy] = self.map.map([cx, cy]);
         let [px, py] = self.map.map([px, py]);
-        if let Some(slot) = self.slots.next() {
-            *slot = Command::Quad([0.0; 2], [0.0; 2]);
+        debug_assert!(self.cur < self.end);
+        // SAFETY: caller reserved `count + 2 * ends.len()`; see `SlotSink`.
+        unsafe {
+            let slot = (*self.cur).write(Command::Quad([0.0; 2], [0.0; 2]));
             if let Command::Quad(to_c, to) = slot {
                 to_c[0] = cx;
                 to_c[1] = cy;
                 to[0] = px;
                 to[1] = py;
             }
+            self.cur = self.cur.add(1);
         }
     }
 
@@ -1609,7 +1824,12 @@ impl<M: SlotMap> Sink for SlotSink<'_, M> {
 
     #[inline(always)]
     fn close(&mut self) {
-        self.slots.next();
+        debug_assert!(self.cur < self.end);
+        // SAFETY: caller reserved `count + 2 * ends.len()`; see `SlotSink`.
+        unsafe {
+            (*self.cur).write(Command::Close);
+            self.cur = self.cur.add(1);
+        }
     }
 }
 
@@ -1620,15 +1840,46 @@ fn draw_slots<M: SlotMap>(pen: &mut Pen, map: M, scratch: &mut Scratch) {
     let Some(&count) = scratch.ends.last() else {
         return;
     };
-    pen.close();
-    let start = pen.len();
+    draw_slots_slice(
+        pen,
+        map,
+        &mut scratch.points[..count],
+        &mut scratch.flags[..count],
+        &scratch.ends,
+    );
+}
+
+/// Draws the contours described by `(points, flags, ends)` directly into
+/// `pen`'s uninitialised spare slots, mapped by `map`. O(p) for p points.
+#[inline(always)]
+fn draw_slots_slice<M: SlotMap>(
+    pen: &mut Pen,
+    map: M,
+    points: &mut [Point],
+    flags: &mut [u8],
+    ends: &[usize],
+) {
     // A contour draws a move, at most a command per point, and a close.
-    let slots = pen.slots(count + 2 * scratch.ends.len());
-    let reserved = slots.len();
+    let count = ends.last().copied().unwrap_or(0);
+    let slots = pen.spare(count + 2 * ends.len());
+    let start = slots.as_mut_ptr();
     let mut sink = SlotSink::new(slots, map);
-    draw_contours(scratch, &mut sink);
-    let written = reserved - sink.remaining();
-    pen.keep(start + written);
+    let mut begin = 0;
+    for &end in ends {
+        let contour_pts = &mut points[begin..end];
+        let contour_flags = &mut flags[begin..end];
+        begin = end;
+        if contour_flags[0] & ON_CURVE == 0 {
+            start_on_curve(contour_pts, contour_flags);
+        }
+        draw_contour(contour_pts, contour_flags, &mut sink);
+    }
+    let written = sink.written_since(start);
+    // SAFETY: `SlotSink` only advances `cur` immediately after initialising
+    // each slot, and nothing else touched `pen.out` before `finish_slots`.
+    unsafe {
+        pen.finish_slots(written);
+    }
 }
 
 /// Draws the contours of `scratch`'s points into `sink`. O(p) for p points.

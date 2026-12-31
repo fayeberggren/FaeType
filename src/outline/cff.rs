@@ -25,6 +25,8 @@
 //! without regions, where it leaves the stack as it was.
 
 use std::fmt;
+use std::mem::MaybeUninit;
+use std::sync::OnceLock;
 
 use super::super::tables::cff::{Cff, Index};
 use super::super::tables::var::Store;
@@ -51,6 +53,122 @@ const MAX_BLEND_REGIONS: usize = CFF2_STACK - 1;
 /// A region whose scalar is not 0, by its place in the item variation
 /// data, with its scalar.
 type ActiveRegion = (u16, f32);
+
+/// Active regions for one `vsindex` at a fixed variation location, stored
+/// inline for the common case of at most 4 active regions.
+#[derive(Debug)]
+enum ActiveList {
+    Inline { len: u8, items: [ActiveRegion; 4] },
+    Heap(Box<[ActiveRegion]>),
+}
+
+impl ActiveList {
+    /// Collects the non-zero region scalars for `regions` in order.
+    /// O(k) for k regions.
+    fn from_regions(regions: &[[u8; 2]], scalars: &[f32]) -> ActiveList {
+        let mut inline = [(0u16, 0.0f32); 4];
+        let mut len = 0usize;
+        let mut heap: Option<Vec<ActiveRegion>> = None;
+        for (at, &region) in (0u16..).zip(regions) {
+            let scalar = scalars
+                .get(usize::from(u16::from_be_bytes(region)))
+                .copied()
+                .unwrap_or(0.0);
+            if scalar != 0.0 {
+                if let Some(vec) = &mut heap {
+                    vec.push((at, scalar));
+                } else if len < 4 {
+                    inline[len] = (at, scalar);
+                    len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(8);
+                    vec.extend_from_slice(&inline);
+                    vec.push((at, scalar));
+                    heap = Some(vec);
+                }
+            }
+        }
+        match heap {
+            Some(vec) => ActiveList::Heap(vec.into_boxed_slice()),
+            None => ActiveList::Inline {
+                len: len as u8,
+                items: inline,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[ActiveRegion] {
+        match self {
+            ActiveList::Inline { len, items } => &items[..usize::from(*len)],
+            ActiveList::Heap(items) => items,
+        }
+    }
+}
+
+/// Cached region count and active regions for one `vsindex`.
+#[derive(Debug)]
+struct CachedRegions {
+    count: usize,
+    active: ActiveList,
+}
+
+/// Number of `vsindex` entries cached lock-free per instance.
+const CACHED_VSINDEX: usize = 8;
+
+/// Per-instance CFF2 variation cache: full region scalars plus lock-free
+/// active-region lists for the first [`CACHED_VSINDEX`] item variation data
+/// tables.
+#[derive(Debug)]
+pub(crate) struct Cff2Cache {
+    pub(crate) scalars: Vec<f32>,
+    by_vsindex: [OnceLock<Option<CachedRegions>>; CACHED_VSINDEX],
+}
+
+impl Cff2Cache {
+    /// Creates a cache holding `scalars` with empty `vsindex` slots. O(1).
+    pub(crate) fn new(scalars: Vec<f32>) -> Cff2Cache {
+        Cff2Cache {
+            scalars,
+            by_vsindex: [const { OnceLock::new() }; CACHED_VSINDEX],
+        }
+    }
+
+    /// Returns the cached `(region_count, active_regions)` for `vsindex`,
+    /// populating its slot on first miss when `vsindex < CACHED_VSINDEX` and
+    /// its region count fits in [`MAX_BLEND_REGIONS`]. O(1) on hit; O(k) once
+    /// on miss for k regions.
+    #[inline(always)]
+    fn regions(&self, store: Store<'_>, vsindex: u16) -> Option<(usize, &[ActiveRegion])> {
+        let slot = self.by_vsindex.get(usize::from(vsindex))?;
+        let entry = match slot.get() {
+            Some(entry) => entry,
+            None => self.init_regions(slot, store, vsindex),
+        };
+        let cached = entry.as_ref()?;
+        Some((cached.count, cached.active.as_slice()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_regions<'a>(
+        &'a self,
+        slot: &'a OnceLock<Option<CachedRegions>>,
+        store: Store<'_>,
+        vsindex: u16,
+    ) -> &'a Option<CachedRegions> {
+        slot.get_or_init(|| {
+            let regions = store.data_regions(vsindex).ok()?.as_chunks().0;
+            if regions.len() > MAX_BLEND_REGIONS {
+                return None;
+            }
+            Some(CachedRegions {
+                count: regions.len(),
+                active: ActiveList::from_regions(regions, &self.scalars),
+            })
+        })
+    }
+}
 
 /// Buffers reused across CFF and CFF2 outline loads so each load avoids
 /// zeroing the operand stack (padded by 8 slots for fixed-width 8-lane
@@ -113,7 +231,23 @@ pub(crate) fn outline_into(
     pen: &mut Pen,
     work: &mut Work,
 ) -> Result<()> {
-    outline_with(source, glyph, hints, scratch, pen, work)
+    outline_with_cached(source, None, None, glyph, hints, scratch, pen, work)
+}
+
+/// [`outline_into`], optionally reusing per-instance cached active regions
+/// and pre-validated local subroutine byte ranges. O(min(o + w, limit)).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn outline_into_cached(
+    source: &Source,
+    cache: Option<&Cff2Cache>,
+    local_subrs: Option<&[Code]>,
+    glyph: u16,
+    hints: &mut Hints,
+    scratch: &mut Scratch,
+    pen: &mut Pen,
+    work: &mut Work,
+) -> Result<()> {
+    outline_with_cached(source, cache, local_subrs, glyph, hints, scratch, pen, work)
 }
 
 /// [`outline_into`] for any sink. O(as for it, beside what the sink takes).
@@ -125,10 +259,27 @@ pub(crate) fn outline_with<S: CffSink>(
     pen: &mut S,
     work: &mut Work,
 ) -> Result<()> {
+    outline_with_cached(source, None, None, glyph, hints, scratch, pen, work)
+}
+
+/// [`outline_with`], optionally reusing per-instance cached active regions
+/// and pre-validated local subroutine byte ranges.
+/// O(as for it, beside what the sink takes).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn outline_with_cached<S: CffSink>(
+    source: &Source,
+    cache: Option<&Cff2Cache>,
+    local_subrs: Option<&[Code]>,
+    glyph: u16,
+    hints: &mut Hints,
+    scratch: &mut Scratch,
+    pen: &mut S,
+    work: &mut Work,
+) -> Result<()> {
     if source.cff.cff2 {
-        interpret_into::<true, _>(source, glyph, hints, scratch, pen, work)
+        interpret_into::<true, _>(source, cache, local_subrs, glyph, hints, scratch, pen, work)
     } else {
-        interpret_into::<false, _>(source, glyph, hints, scratch, pen, work)
+        interpret_into::<false, _>(source, cache, local_subrs, glyph, hints, scratch, pen, work)
     }
 }
 
@@ -213,6 +364,8 @@ fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &mut Work) ->
     let mut width = Width(None);
     let _ = interpret_into::<false, _>(
         source,
+        None,
+        None,
         glyph,
         &mut Hints::default(),
         scratch,
@@ -227,8 +380,11 @@ fn width(source: &Source, glyph: u16, scratch: &mut Scratch, work: &mut Work) ->
 
 /// Runs CFF (`CFF2 = false`) or CFF2 (`CFF2 = true`) decoding into `pen`,
 /// collecting stem hints into `hints`. O(min(o + w, limit)).
+#[allow(clippy::too_many_arguments)]
 fn interpret_into<const CFF2: bool, S: CffSink>(
     source: &Source,
+    cache: Option<&Cff2Cache>,
+    local_subrs: Option<&[Code]>,
     glyph: u16,
     hints: &mut Hints,
     scratch: &mut Scratch,
@@ -240,11 +396,18 @@ fn interpret_into<const CFF2: bool, S: CffSink>(
         return Err(TRUNCATED);
     }
     let cap = most_ops(work);
+    let cap_room = work
+        .limit
+        .saturating_sub(work.spent)
+        .saturating_sub(u64::from(cap));
     let mut machine = Machine {
         source,
+        cache,
+        local_subrs,
         pen,
         hints,
         hints_valid: true,
+        track_bounds: !CFF2,
         point: [0.0, 0.0],
         open: false,
         stems: 0,
@@ -253,9 +416,11 @@ fn interpret_into<const CFF2: bool, S: CffSink>(
         work: *work,
         cap,
         left: cap,
+        cap_room,
         local: Index::default(),
         vsindex: 0,
         regions: None,
+        cached_active: None,
         active: &mut scratch.active,
         transient: &mut scratch.transient,
         stored: 0,
@@ -332,6 +497,7 @@ fn start<S: Sink>(pen: &mut S, [x, y]: Point) {
 struct Path<'a, S> {
     point: Point,
     bounds: Bounds,
+    track_bounds: bool,
     open: bool,
     pen: &'a mut S,
 }
@@ -352,7 +518,9 @@ impl<S: Sink> Path<'_, S> {
         self.open();
         let [x, y] = [self.point[0] + dx, self.point[1] + dy];
         self.point = [x, y];
-        self.bounds.grow(x, y);
+        if self.track_bounds {
+            self.bounds.grow(x, y);
+        }
         self.pen.line_to(x, y);
     }
 
@@ -365,9 +533,11 @@ impl<S: Sink> Path<'_, S> {
         let [x1, y1] = [x0 + dx1, y0 + dy1];
         let [x2, y2] = [x1 + dx2, y1 + dy2];
         self.point = [x2, y2];
-        self.bounds.grow(x0, y0);
-        self.bounds.grow(x1, y1);
-        self.bounds.grow(x2, y2);
+        if self.track_bounds {
+            self.bounds.grow(x0, y0);
+            self.bounds.grow(x1, y1);
+            self.bounds.grow(x2, y2);
+        }
         self.pen.cubic_to(x0, y0, x1, y1, x2, y2);
     }
 
@@ -530,6 +700,7 @@ pub(crate) fn draw_layer(op: [u8; 2], default: &[f32], args: &[f32], points: &mu
     let mut path = Path {
         point: points.last().copied().unwrap_or_default(),
         bounds: Bounds::EMPTY,
+        track_bounds: false,
         open: !points.is_empty(),
         pen: &mut Points(points),
     };
@@ -548,28 +719,55 @@ pub(crate) fn draw_layer(op: [u8; 2], default: &[f32], args: &[f32], points: &mu
     }
 }
 
-/// The subroutines of an INDEX, which calls name by numbers its count
-/// biases.
-struct Subrs {
-    index: Index,
-    bias: i32,
+/// Most local subroutines pre-validated per single-font CFF/CFF2 table.
+const MAX_CACHED_SUBRS: u32 = 256;
+
+/// Pre-validates all subroutine ranges in `index` when `1 <= count <= MAX_CACHED_SUBRS`.
+/// Returns `None` for empty, large, or malformed tables (which fall back to
+/// per-call [`Index::range`]). O(c) for c subroutines.
+pub(crate) fn precompute_subrs(data: &[u8], index: Index) -> Option<Box<[Code]>> {
+    if index.count == 0 || index.count > MAX_CACHED_SUBRS || data.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity(index.count as usize);
+    for i in 0..index.count {
+        out.push(Code::new(index.range(data, i).ok()?));
+    }
+    Some(out.into_boxed_slice())
 }
 
-impl Subrs {
+/// The subroutines of an INDEX, which calls name by numbers its count
+/// biases.
+struct Subrs<'a> {
+    index: Index,
+    bias: i32,
+    cached: Option<&'a [Code]>,
+}
+
+impl<'a> Subrs<'a> {
     /// O(1).
-    fn new(index: Index) -> Subrs {
+    fn new(index: Index, cached: Option<&'a [Code]>) -> Subrs<'a> {
         let bias = match index.count {
             ..1240 => 107,
             1240..33_900 => 1131,
             _ => 32_768,
         };
-        Subrs { index, bias }
+        Subrs {
+            index,
+            bias,
+            cached,
+        }
     }
 
     /// The subroutine of `data` that a call names by `number`. O(1).
     #[inline(always)]
     fn code(&self, data: &[u8], number: i32) -> Result<Code> {
         let number = number.wrapping_add(self.bias) as u32;
+        if let Some(cached) = self.cached
+            && let Some(&code) = cached.get(number as usize)
+        {
+            return Ok(code);
+        }
         Ok(Code::new(self.index.range(data, number)?))
     }
 }
@@ -577,7 +775,7 @@ impl Subrs {
 /// Where in the table, of at most 2³² − 1 bytes, the part of a charstring
 /// lies that is not read yet.
 #[derive(Clone, Copy, Default)]
-struct Code {
+pub(crate) struct Code {
     at: u32,
     end: u32,
 }
@@ -609,14 +807,14 @@ impl Code {
 /// `callers`. O(1).
 #[inline(always)]
 fn enter(
-    callers: &mut [Code; MAX_SUBR_DEPTH as usize],
+    callers: &mut [MaybeUninit<Code>; MAX_SUBR_DEPTH as usize],
     depth: &mut usize,
     code: Code,
 ) -> Result<()> {
     let Some(caller) = callers.get_mut(*depth) else {
         return Err(Error::Limit("subroutine nesting"));
     };
-    *caller = code;
+    caller.write(code);
     *depth += 1;
     Ok(())
 }
@@ -624,10 +822,14 @@ fn enter(
 /// Takes the code on top of the `depth` codes in `callers`, where the
 /// caller goes on, if there is one. O(1).
 #[inline(always)]
-fn leave(callers: &[Code; MAX_SUBR_DEPTH as usize], depth: &mut usize) -> Option<Code> {
+fn leave(
+    callers: &[MaybeUninit<Code>; MAX_SUBR_DEPTH as usize],
+    depth: &mut usize,
+) -> Option<Code> {
     let caller = callers.get(depth.wrapping_sub(1))?;
     *depth -= 1;
-    Some(*caller)
+    // SAFETY: `enter` initialised every slot in `0..*depth`.
+    Some(unsafe { caller.assume_init() })
 }
 
 /// Adds to each of `values` its deltas, one for each of `regions` regions,
@@ -643,32 +845,60 @@ fn blend(values: &mut [f32], deltas: &[f32], regions: usize, active: &[ActiveReg
         [a] => add_deltas(values, deltas, regions, [a]),
         [a, b] => add_deltas(values, deltas, regions, [a, b]),
         [a, b, c] => add_deltas(values, deltas, regions, [a, b, c]),
+        [a, b, c, d] => add_deltas(values, deltas, regions, [a, b, c, d]),
         _ => add_deltas(values, deltas, regions, active),
     }
 }
 
-/// [`blend`]'s loop. O(n × a) for n values and a active regions.
+/// [`blend`]'s loop. Every `at` in `active` must be `< regions` (guaranteed
+/// by `load_active` and `ActiveList::from_regions`). Advances a raw pointer
+/// by `regions` per value to avoid the integer division emitted by
+/// `chunks_exact`. O(n × a) for n values and a active regions.
 #[inline(always)]
 fn add_deltas(
     values: &mut [f32],
-    mut deltas: &[f32],
+    deltas: &[f32],
+    regions: usize,
+    active: impl AsRef<[ActiveRegion]>,
+) {
+    let slice = active.as_ref();
+    let Some(needed) = values.len().checked_mul(regions) else {
+        return;
+    };
+    if regions == 0 || deltas.len() < needed {
+        return;
+    }
+    debug_assert!(slice.iter().all(|&(at, _)| usize::from(at) < regions));
+    // SAFETY: `load_active` and `ActiveList::from_regions` only record indices
+    // in `0..regions` (where `regions <= MAX_BLEND_REGIONS = 512`), and we
+    // verified `deltas.len() >= values.len() * regions` above.
+    unsafe { add_deltas_unchecked(values, deltas, regions, active) }
+}
+
+/// Inner loop of [`add_deltas`].
+///
+/// # Safety
+/// `regions > 0`, `deltas.len() >= values.len() * regions`, and every
+/// `(at, _)` in `active` must satisfy `usize::from(at) < regions`.
+/// O(n × a) for n values and a active regions.
+#[inline(always)]
+unsafe fn add_deltas_unchecked(
+    values: &mut [f32],
+    deltas: &[f32],
     regions: usize,
     active: impl AsRef<[ActiveRegion]>,
 ) {
     let active = active.as_ref();
-    if active.iter().any(|&(at, _)| usize::from(at) >= regions) {
-        return;
-    }
+    let mut ptr = deltas.as_ptr();
     for value in values {
-        let Some((own, rest)) = deltas.split_at_checked(regions) else {
-            return;
-        };
-        deltas = rest;
         let mut sum = *value;
         for &(at, scalar) in active {
-            sum += own[usize::from(at)] * scalar;
+            // SAFETY: caller guarantees `at < regions` and `ptr..ptr+regions` is in-bounds.
+            sum += unsafe { *ptr.add(usize::from(at)) } * scalar;
         }
         *value = sum;
+        // SAFETY: stays within or one-past `deltas`.
+        ptr = unsafe { ptr.add(regions) };
     }
 }
 
@@ -694,9 +924,13 @@ fn push(values: &mut [f32], len: usize, most: usize, value: f32) -> Result<usize
 /// The interpreter of one glyph's charstrings.
 struct Machine<'a, S: CffSink> {
     source: &'a Source<'a>,
+    cache: Option<&'a Cff2Cache>,
+    local_subrs: Option<&'a [Code]>,
     pen: &'a mut S,
     hints: &'a mut Hints,
     hints_valid: bool,
+    /// Whether `bounds` is tracked (always in CFF1; in CFF2 only after stems appear).
+    track_bounds: bool,
     point: Point,
     open: bool,
     stems: usize,
@@ -708,12 +942,17 @@ struct Machine<'a, S: CffSink> {
     /// and how many of them are left.
     cap: u32,
     left: u32,
+    /// Work headroom above `self.cap`, so `blend` skips recomputing `cap`
+    /// until `self.work.spent` actually crowds `self.work.limit`.
+    cap_room: u64,
     local: Index,
     vsindex: u16,
     /// The region count of the item variation data `vsindex` selects, once
     /// its active regions are loaded.
     regions: Option<usize>,
-    /// Its active regions.
+    /// Per-instance cached active regions for `vsindex`, when available.
+    cached_active: Option<&'a [ActiveRegion]>,
+    /// Scratch buffer for active regions when uncached.
     active: &'a mut Vec<ActiveRegion>,
     /// The array of `put` and `get`, whose element i holds what the current
     /// charstring stored where bit i of `stored` is set.
@@ -734,6 +973,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
         self.local = private.subrs;
         self.vsindex = private.vsindex;
         self.regions = None;
+        self.cached_active = None;
         Ok(())
     }
 
@@ -782,7 +1022,9 @@ impl<'a, S: CffSink> Machine<'a, S> {
     fn move_by(&mut self, dx: f32, dy: f32) {
         let [x, y] = [self.point[0] + dx, self.point[1] + dy];
         self.point = [x, y];
-        self.bounds.grow(x, y);
+        if self.track_bounds {
+            self.bounds.grow(x, y);
+        }
         self.pen.move_to(x, y);
         self.open = true;
     }
@@ -794,6 +1036,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
         let mut path = Path {
             point: self.point,
             bounds: self.bounds,
+            track_bounds: self.track_bounds,
             open: self.open,
             pen: self.pen,
         };
@@ -816,6 +1059,9 @@ impl<'a, S: CffSink> Machine<'a, S> {
         let len = self.width(values, len, 0, true);
         let pairs = values[..len].as_chunks().0;
         self.stems += pairs.len();
+        if self.stems > 0 {
+            self.track_bounds = true;
+        }
         self.mask_len = self.stems.div_ceil(8);
         let mut edge = 0.0;
         for &[from, width] in pairs {
@@ -852,6 +1098,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
         if regions.len() > MAX_BLEND_REGIONS {
             return Err(Error::Malformed("blend operands"));
         }
+        self.cached_active = None;
         self.active.clear();
         for (at, &region) in (0..).zip(regions) {
             let region = usize::from(u16::from_be_bytes(region));
@@ -871,26 +1118,52 @@ impl<'a, S: CffSink> Machine<'a, S> {
     fn blend(&mut self, values: &mut [f32], len: usize, n: usize) -> Result<usize> {
         let k = match self.regions {
             Some(k) => k,
-            None => self.load_active(n)?,
+            None => {
+                if n > 0
+                    && let (Some(cache), Some(store)) = (self.cache, self.source.store)
+                    && let Some((k, active)) = cache.regions(store, self.vsindex)
+                {
+                    self.regions = Some(k);
+                    self.cached_active = Some(active);
+                    k
+                } else {
+                    self.load_active(n)?
+                }
+            }
         };
         let total = n.saturating_mul(k + 1);
         let Some(base) = len.checked_sub(total) else {
             return Err(Error::Malformed("blend operands"));
         };
         // Without regions a blend costs n but leaves the stack as it was.
-        self.work.spent = self.work.spent.saturating_add(total as u64);
-        let cap = most_ops(&self.work);
-        let left = cap.checked_sub(self.cap - self.left);
-        self.left = left.ok_or(Error::Limit("outline work"))?;
-        self.cap = cap;
+        let total_u64 = total as u64;
+        self.work.spent = self.work.spent.saturating_add(total_u64);
+        if total_u64 > self.cap_room {
+            self.charge_blend_slow()?;
+        } else {
+            self.cap_room -= total_u64;
+        }
         let (values, deltas) = values[base..len].split_at_mut(n);
         if S::LAYERS {
             self.pen.blend(base, n, deltas, self.vsindex);
         }
         if n > 0 {
-            blend(values, deltas, k, self.active);
+            let active = self.cached_active.unwrap_or(self.active.as_slice());
+            blend(values, deltas, k, active);
         }
         Ok(base + n)
+    }
+
+    /// Recomputes `cap`/`left` once `blend` deltas eat into `cap_room`. O(1).
+    #[cold]
+    #[inline(never)]
+    fn charge_blend_slow(&mut self) -> Result<()> {
+        let cap = most_ops(&self.work);
+        let left = cap.checked_sub(self.cap - self.left);
+        self.left = left.ok_or(Error::Limit("outline work"))?;
+        self.cap = cap;
+        self.cap_room = 0;
+        Ok(())
     }
 
     /// [`Path::operator`] on the open contour. O(as for it).
@@ -1048,10 +1321,10 @@ impl<'a, S: CffSink> Machine<'a, S> {
         let data = self.source.data;
         let mut code = Code::new(range);
         let most = if CFF2 { CFF2_STACK } else { CFF_STACK };
-        let local = Subrs::new(self.local);
-        let global = Subrs::new(self.source.cff.global_subrs);
+        let local = Subrs::new(self.local, self.local_subrs);
+        let global = Subrs::new(self.source.cff.global_subrs, None);
         // Where the callers of the current subroutine go on.
-        let mut callers = [Code::default(); MAX_SUBR_DEPTH as usize];
+        let mut callers = [const { MaybeUninit::<Code>::uninit() }; MAX_SUBR_DEPTH as usize];
         let mut depth = 0usize;
         // The operands on the stack.
         let mut len = 0;
@@ -1235,6 +1508,7 @@ impl<'a, S: CffSink> Machine<'a, S> {
                     };
                     self.vsindex = (outer as i32).clamp(0, 0xffff) as u16;
                     self.regions = None;
+                    self.cached_active = None;
                     0
                 }
                 12 => match code.take(data)? {

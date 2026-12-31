@@ -12,6 +12,7 @@ pub mod cff;
 pub mod glyf;
 pub mod variation;
 
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -102,6 +103,8 @@ pub struct Mapping {
     /// coordinate maps to itself plus 0, as `apply` computes it.
     identity: bool,
     limit: f32,
+    /// `limit.to_bits()`, used for single-branch identity range checks.
+    limit_bits: u32,
     /// A shift in font units, which `seac` applies to its accent.
     pub offset: Point,
 }
@@ -110,10 +113,12 @@ impl Mapping {
     /// `transform` for the coordinates of a font of `units_per_em`, moved by
     /// nothing. O(1).
     fn new(transform: Transform, units_per_em: u16) -> Mapping {
+        let limit = limit(units_per_em);
         Mapping {
             identity: transform.map(f32::to_bits) == IDENTITY.map(f32::to_bits),
             transform,
-            limit: limit(units_per_em),
+            limit,
+            limit_bits: limit.to_bits(),
             offset: [0.0, 0.0],
         }
     }
@@ -128,6 +133,29 @@ impl Mapping {
     /// Each of `points` moved, clamped, and transformed. O(p) for p points.
     #[inline(always)]
     fn map_each<const N: usize>(&self, mut points: [Point; N]) -> [Point; N] {
+        // Under the identity with zero offset, any finite coordinate within
+        // ±limit maps to `v + 0.0` (canonicalising −0.0 to +0.0); NaN and
+        // ±infinity have magnitude bits above `limit_bits` and take the slow path.
+        if self.identity && (self.offset[0].to_bits() | self.offset[1].to_bits()) == 0 {
+            let mut max_bits = 0u32;
+            for &value in points.as_flattened() {
+                max_bits = max_bits.max(value.to_bits() & 0x7fff_ffff);
+            }
+            if max_bits <= self.limit_bits {
+                for value in points.as_flattened_mut() {
+                    *value += 0.0;
+                }
+                return points;
+            }
+        }
+        self.map_each_slow(points)
+    }
+
+    /// General offset, clamping, and transform path for [`Mapping::map_each`].
+    /// O(p) for p points.
+    #[cold]
+    #[inline(never)]
+    fn map_each_slow<const N: usize>(&self, mut points: [Point; N]) -> [Point; N] {
         // Under the identity, `apply`'s `(1 x + 0 y) + 0` of a finite x is
         // `x + 0`: x itself, or +0 for either zero, and its y likewise.
         // Adding −0 instead leaves every value as it is.
@@ -243,21 +271,30 @@ impl<'a> Pen<'a> {
         }
     }
 
-    /// `count` slots after the commands, each [`Command::Close`], for a
-    /// decoder that bounds its commands beforehand and closes the pen's
-    /// open contour first, to write whole contours of mapped points into,
-    /// each a store into a slice where a push checks for room; [`Pen::keep`]
-    /// then keeps those it wrote. O(count).
-    #[inline]
-    pub(crate) fn slots(&mut self, count: usize) -> &mut [Command] {
-        let start = self.out.len();
-        self.out.resize(start + count, Command::Close);
-        &mut self.out[start..]
+    /// Reserves `count` uninitialised slots after the commands (closing any
+    /// open contour first) for a decoder that bounds its commands beforehand,
+    /// avoiding a redundant sentinel pre-fill; [`Pen::finish_slots`] then
+    /// publishes the `written` commands written from the front. O(1) amortised.
+    #[inline(always)]
+    pub(crate) fn spare(&mut self, count: usize) -> &mut [MaybeUninit<Command>] {
+        self.close();
+        self.out.reserve(count);
+        &mut self.out.spare_capacity_mut()[..count]
     }
 
-    /// Keeps the buffer's first `len` commands. O(1).
-    pub(crate) fn keep(&mut self, len: usize) {
-        self.out.truncate(len);
+    /// Publishes `written` commands initialised at the start of the slice
+    /// returned by [`Pen::spare`].
+    ///
+    /// # Safety
+    /// The caller must have initialised the first `written` elements of the
+    /// slice returned by the immediately preceding [`Pen::spare`] call, with
+    /// no intervening mutation of the underlying buffer.
+    #[inline(always)]
+    pub(crate) unsafe fn finish_slots(&mut self, written: usize) {
+        // SAFETY: caller guarantees the first `written` spare slots are initialised.
+        unsafe {
+            self.out.set_len(self.out.len() + written);
+        }
     }
 }
 
@@ -394,12 +431,12 @@ pub(crate) struct Scratch {
 
 /// Where an outline is read in a face's variation space, away from the
 /// default location: its normalised coordinates and the lazily computed
-/// region scalars of `gvar` and `CFF2`.
+/// region scalars of `gvar` and `CFF2` (plus per-`vsindex` active regions).
 #[derive(Default)]
 pub(crate) struct At {
     pub(crate) coords: Vec<i32>,
     gvar: OnceLock<Vec<f32>>,
-    cff2: OnceLock<Vec<f32>>,
+    cff2: OnceLock<cff::Cff2Cache>,
 }
 
 impl At {
@@ -417,25 +454,60 @@ impl At {
         self.gvar.get_or_init(|| gvar.scalars(&self.coords))
     }
 
-    /// Computes and caches `CFF2`'s region scalars. O(r × a) for r regions
-    /// and a axes.
+    /// Computes and caches `CFF2`'s region scalars and active-region cache.
+    /// O(r × a) for r regions and a axes.
     #[cold]
-    fn init_cff2(&self, store: Store<'_>) -> &[f32] {
-        self.cff2.get_or_init(|| store.scalars(&self.coords))
+    fn init_cff2(&self, store: Store<'_>) -> &cff::Cff2Cache {
+        self.cff2
+            .get_or_init(|| cff::Cff2Cache::new(store.scalars(&self.coords)))
     }
+}
+
+/// A parsed CFF/CFF2 table together with the validated start offset of its
+/// variation store and (for single-font tables with small local subrs)
+/// pre-validated local subroutine byte ranges.
+struct ParsedCff {
+    cff: Cff,
+    store_start: Option<usize>,
+    local_subrs: Option<Box<[cff::Code]>>,
+}
+
+/// A parsed CFF/CFF2 source bundled with its optional per-instance variation
+/// cache and pre-validated local subroutine ranges.
+struct CffSource<'a> {
+    source: cff::Source<'a>,
+    cache: Option<&'a cff::Cff2Cache>,
+    local_subrs: Option<&'a [cff::Code]>,
 }
 
 /// Parses and caches a face's CFF table on first use, logging a malformed one.
 /// O(as for [`Cff::parse`]).
 #[cold]
 fn parse_cff<'a>(
-    read: &'a OnceLock<Option<Box<Cff>>>,
+    read: &'a OnceLock<Option<Box<ParsedCff>>>,
     table: &[u8],
     second: bool,
     id: u64,
-) -> &'a Option<Box<Cff>> {
+) -> &'a Option<Box<ParsedCff>> {
     read.get_or_init(|| match Cff::parse(table, second) {
-        Ok(cff) => Some(Box::new(cff)),
+        Ok(cff) => {
+            let store_start = cff
+                .variation_store(table)
+                .filter(|store| Store::new(store).is_ok())
+                .map(|store| table.len() - store.len());
+            let local_subrs = if cff.fonts() == 1 {
+                cff.private(table, 0)
+                    .ok()
+                    .and_then(|private| cff::precompute_subrs(table, private.subrs))
+            } else {
+                None
+            };
+            Some(Box::new(ParsedCff {
+                cff,
+                store_start,
+                local_subrs,
+            }))
+        }
         Err(error) => {
             crate::log::line(format_args!("face {id} has no outlines: {error}"));
             None
@@ -476,7 +548,7 @@ enum Kind {
         id: u64,
         second: bool,
         /// Its structure, `None` for a malformed one, read for the first glyph.
-        read: OnceLock<Option<Box<Cff>>>,
+        read: OnceLock<Option<Box<ParsedCff>>>,
     },
     None,
 }
@@ -532,11 +604,10 @@ impl Outlines {
         matches!(self.kind, Kind::Glyf(_))
     }
 
-    /// The structure of its CFF table of either version, and the table. A
-    /// malformed one is logged once and yields `None`. O(as for [`Cff::parse`])
-    /// on the first call, then O(1).
+    /// The parsed CFF table entry and its bytes. O(as for [`Cff::parse`]) on
+    /// the first call, then O(1).
     #[inline(always)]
-    fn charstrings<'a>(&'a self, data: &'a [u8]) -> Option<(&'a Cff, &'a [u8])> {
+    fn parsed_cff<'a>(&'a self, data: &'a [u8]) -> Option<(&'a ParsedCff, &'a [u8])> {
         let Kind::Cff {
             table,
             id,
@@ -547,11 +618,20 @@ impl Outlines {
             return None;
         };
         let table = &data[table.clone()];
-        let cff = match read.get() {
-            Some(cff) => cff,
+        let parsed = match read.get() {
+            Some(parsed) => parsed,
             None => parse_cff(read, table, *second, *id),
         };
-        Some((cff.as_deref()?, table))
+        Some((parsed.as_deref()?, table))
+    }
+
+    /// The structure of its CFF table of either version, and the table. A
+    /// malformed one is logged once and yields `None`. O(as for [`Cff::parse`])
+    /// on the first call, then O(1).
+    #[inline(always)]
+    fn charstrings<'a>(&'a self, data: &'a [u8]) -> Option<(&'a Cff, &'a [u8])> {
+        let (parsed, table) = self.parsed_cff(data)?;
+        Some((&parsed.cff, table))
     }
 
     /// The structure of `CFF ` (not `CFF2`) and its bytes. O(1) after the
@@ -593,27 +673,66 @@ impl Outlines {
         })
     }
 
-    /// The charstrings source and lazily computed `CFF2` region scalars.
+    /// Builds a lazy `glyf` source whose `vmtx` is resolved only when needed
+    /// (composites, varied glyphs, or phantom queries). O(r × a) once when
+    /// varied for r shared tuples and a axes, else O(1).
+    #[inline(always)]
+    fn glyf_source_lazy<'a>(
+        &self,
+        data: &'a [u8],
+        at: Option<&'a At>,
+        vmtx: impl FnOnce(&'a [u8]) -> Option<Metrics<'a>>,
+        gvar: impl FnOnce(&'a [u8]) -> Option<Gvar<'a>>,
+    ) -> Option<glyf::LazySource<'a, impl FnOnce() -> Option<Metrics<'a>>>> {
+        let Kind::Glyf(g) = &self.kind else {
+            return None;
+        };
+        Some(glyf::LazySource {
+            glyf: &data[g.glyf.clone()],
+            loca: g.loca(data),
+            hmtx: Metrics::checked(&data[g.hmtx.clone()], g.hhea_metrics),
+            vmtx: Some(move || vmtx(data)),
+            vertical: g.vertical,
+            gvar: at.and_then(|at| {
+                let table = gvar(data)?;
+                let scalars = match at.gvar.get() {
+                    Some(scalars) => scalars,
+                    None => at.init_gvar(table),
+                };
+                Some(table.at(scalars))
+            }),
+        })
+    }
+
+    /// The charstrings source, lazily computed `CFF2` region cache, and
+    /// pre-validated local subroutine table when available.
     /// O(r × a) once when varied for r regions and a axes, else O(1) after
     /// the first parse.
     #[inline(always)]
-    fn cff_source<'a>(&'a self, data: &'a [u8], at: Option<&'a At>) -> Option<cff::Source<'a>> {
-        let (cff, data) = self.charstrings(data)?;
-        let store = cff
-            .variation_store(data)
-            .and_then(|store| Store::new(store).ok());
-        let scalars = match (store, at) {
-            (Some(store), Some(at)) => match at.cff2.get() {
-                Some(scalars) => scalars,
-                None => at.init_cff2(store),
-            },
-            _ => &[],
+    fn cff_source<'a>(&'a self, data: &'a [u8], at: Option<&'a At>) -> Option<CffSource<'a>> {
+        let (parsed, data) = self.parsed_cff(data)?;
+        let store = parsed
+            .store_start
+            .map(|start| Store::checked(&data[start..]));
+        let (scalars, cache) = match (store, at) {
+            (Some(store), Some(at)) => {
+                let cache = match at.cff2.get() {
+                    Some(cache) => cache,
+                    None => at.init_cff2(store),
+                };
+                (cache.scalars.as_slice(), Some(cache))
+            }
+            _ => (&[][..], None),
         };
-        Some(cff::Source {
-            data,
-            cff,
-            store,
-            scalars,
+        Some(CffSource {
+            source: cff::Source {
+                data,
+                cff: &parsed.cff,
+                store,
+                scalars,
+            },
+            cache,
+            local_subrs: parsed.local_subrs.as_deref(),
         })
     }
 
@@ -678,7 +797,7 @@ impl Outlines {
         at: Option<&At>,
         mut build: impl FnMut(Option<&HintValues>) -> T,
     ) -> Vec<T> {
-        let Some(s) = self.cff_source(data, at) else {
+        let Some(CffSource { source: s, .. }) = self.cff_source(data, at) else {
             return Vec::new();
         };
         let one = |font| build(s.cff.hint_values(s.data, font, s.scalars).ok().as_ref());
@@ -727,12 +846,26 @@ impl Outlines {
         out: &mut Vec<Command>,
     ) -> Result<()> {
         let mut pen = Pen::new(out, transform, self.units_per_em);
-        if let Some(source) = self.glyf_source(data, at, vmtx, gvar) {
+        if let Some(source) = self.glyf_source_lazy(data, at, vmtx, gvar) {
             let coords = at.map_or(&[][..], |at| &at.coords);
-            glyf::outline(&source, glyph, coords, &mut scratch.glyf, &mut pen, work)
-        } else if let Some(source) = self.cff_source(data, at) {
+            glyf::outline_lazy(source, glyph, coords, &mut scratch.glyf, &mut pen, work)
+        } else if let Some(CffSource {
+            source,
+            cache,
+            local_subrs,
+        }) = self.cff_source(data, at)
+        {
             let (hints, cff) = (&mut scratch.hints, &mut scratch.cff);
-            cff::outline_into(&source, glyph, hints, cff, &mut pen, work)
+            cff::outline_into_cached(
+                &source,
+                cache,
+                local_subrs,
+                glyph,
+                hints,
+                cff,
+                &mut pen,
+                work,
+            )
         } else {
             Ok(())
         }
@@ -755,10 +888,10 @@ impl Outlines {
         trace: &mut Trace,
         number: bool,
     ) -> Result<()> {
-        if let Some(source) = self.glyf_source(data, at, vmtx, gvar) {
+        if let Some(source) = self.glyf_source_lazy(data, at, vmtx, gvar) {
             let coords = at.map_or(&[][..], |at| &at.coords);
-            glyf::outline_trace(
-                &source,
+            glyf::outline_trace_lazy(
+                source,
                 glyph,
                 coords,
                 self.units_per_em,
@@ -767,10 +900,25 @@ impl Outlines {
                 work,
                 number,
             )
-        } else if let Some(source) = self.cff_source(data, at) {
+        } else if let Some(CffSource {
+            source,
+            cache,
+            local_subrs,
+        }) = self.cff_source(data, at)
+        {
             let (hints, cff) = (&mut scratch.hints, &mut scratch.cff);
             let mut pen = ClampedTrace::new(trace.pen(), self.units_per_em);
-            cff::outline_with(&source, glyph, hints, cff, &mut pen, work).map(|()| {
+            cff::outline_with_cached(
+                &source,
+                cache,
+                local_subrs,
+                glyph,
+                hints,
+                cff,
+                &mut pen,
+                work,
+            )
+            .map(|()| {
                 if number {
                     pen.pen.finish();
                 } else {
