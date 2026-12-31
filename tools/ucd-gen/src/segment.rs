@@ -311,7 +311,7 @@ pub(super) const COMPLEX: u8 = 4;
             let mut emit = |name: &str, sample: usize| -> Result<(), String> {
                 let src = table_classes[sample] as usize;
                 let dst = next_free;
-                if dst >= END as usize {
+                if dst >= END {
                     return Err(format!("WORD has no free column for {name}"));
                 }
                 next_free += 1;
@@ -336,7 +336,7 @@ pub(super) const COMPLEX: u8 = 4;
             }
             let src = table_classes[0x1000] as usize;
             let dst = end;
-            if dst >= END as usize {
+            if dst >= END {
                 return Err("LINE has no free column for LINE_COMPLEX_AL".into());
             }
             classes[dst] = classes[src].iter().map(|&c| c | COMPLEX).collect();
