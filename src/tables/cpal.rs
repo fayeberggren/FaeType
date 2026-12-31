@@ -5,7 +5,7 @@
 //! `colorRecordIndices[p] + e`. Version 1 adds each palette's type flags
 //! and `name` IDs labelling palettes and entries.
 
-use super::{Error, Reader, Result, slice, u16_at, u32_at};
+use super::{Error, Reader, Result, slice};
 
 /// Palette type flag: appropriate on a light background.
 pub const USABLE_WITH_LIGHT_BACKGROUND: u32 = 0x0001;
@@ -29,6 +29,7 @@ pub struct Cpal<'a> {
 impl<'a> Cpal<'a> {
     /// The table; one without a palette or an entry, or whose colour
     /// records or version 1 arrays lie past its end, is rejected. O(1).
+    #[inline]
     pub fn new(data: &'a [u8]) -> Result<Cpal<'a>> {
         let mut reader = Reader::new(data);
         let version = reader.u16()?;
@@ -39,21 +40,31 @@ impl<'a> Cpal<'a> {
         if palettes == 0 || entries == 0 {
             return Err(Error::Malformed("empty CPAL"));
         }
-        reader.skip(2 * usize::from(palettes))?;
-        slice(data, records_at, 4 * usize::from(records))?;
+        let len = data.len();
+        let idx_end = 12usize
+            .checked_add(2 * usize::from(palettes))
+            .filter(|&end| end <= len)
+            .ok_or(super::TRUNCATED)?;
+        if records_at
+            .checked_add(4 * usize::from(records))
+            .is_none_or(|end| end > len)
+        {
+            return Err(super::TRUNCATED);
+        }
         let (mut types_at, mut labels_at, mut entry_labels_at) = (0, 0, 0);
         if version >= 1 {
-            types_at = reader.u32()? as usize;
-            labels_at = reader.u32()? as usize;
-            entry_labels_at = reader.u32()? as usize;
-            for (at, size) in [
-                (types_at, 4 * usize::from(palettes)),
-                (labels_at, 2 * usize::from(palettes)),
-                (entry_labels_at, 2 * usize::from(entries)),
-            ] {
-                if at != 0 {
-                    slice(data, at, size)?;
-                }
+            let v1 = slice(data, idx_end, 12)?;
+            types_at = u32::from_be_bytes([v1[0], v1[1], v1[2], v1[3]]) as usize;
+            labels_at = u32::from_be_bytes([v1[4], v1[5], v1[6], v1[7]]) as usize;
+            entry_labels_at = u32::from_be_bytes([v1[8], v1[9], v1[10], v1[11]]) as usize;
+            let fits = |at: usize, size: usize| {
+                at == 0 || at.checked_add(size).is_some_and(|end| end <= len)
+            };
+            if !fits(types_at, 4 * usize::from(palettes))
+                || !fits(labels_at, 2 * usize::from(palettes))
+                || !fits(entry_labels_at, 2 * usize::from(entries))
+            {
+                return Err(super::TRUNCATED);
             }
         }
         Ok(Cpal {
@@ -68,11 +79,13 @@ impl<'a> Cpal<'a> {
         })
     }
 
+    #[inline]
     pub fn palettes(&self) -> u16 {
         self.palettes
     }
 
     /// The entries of each palette.
+    #[inline]
     pub fn entries(&self) -> u16 {
         self.entries
     }
@@ -80,35 +93,44 @@ impl<'a> Cpal<'a> {
     /// Entry `entry` of `palette` as RGBA bytes, straight sRGB-encoded;
     /// `None` for a palette or entry past the table's counts or a colour
     /// record past its records. O(1).
+    #[inline]
     pub fn color(&self, palette: u16, entry: u16) -> Option<[u8; 4]> {
         if palette >= self.palettes || entry >= self.entries {
             return None;
         }
-        let first = u16_at(self.data, 12 + 2 * usize::from(palette)).ok()?;
-        let record = u32::from(first) + u32::from(entry);
+        let idx_at = 12 + 2 * usize::from(palette);
+        let &[hi, lo] = self.data.get(idx_at..)?.first_chunk::<2>()?;
+        let record = u32::from(u16::from_be_bytes([hi, lo])) + u32::from(entry);
         if record >= u32::from(self.records) {
             return None;
         }
         let at = self.records_at + 4 * record as usize;
-        let [b, g, r, a] = slice(self.data, at, 4).ok()?.try_into().ok()?;
+        let &[b, g, r, a] = self.data.get(at..)?.first_chunk::<4>()?;
         Some([r, g, b, a])
     }
 
     /// The type flags of `palette`, 0 without version 1's array. O(1).
+    #[inline]
     pub fn palette_type(&self, palette: u16) -> u32 {
         if self.types_at == 0 || palette >= self.palettes {
             return 0;
         }
-        u32_at(self.data, self.types_at + 4 * usize::from(palette)).unwrap_or(0)
+        let at = self.types_at + 4 * usize::from(palette);
+        self.data
+            .get(at..)
+            .and_then(|s| s.first_chunk::<4>())
+            .map_or(0, |&b| u32::from_be_bytes(b))
     }
 
     /// The `name` ID labelling `palette`, `None` without one. O(1).
+    #[inline]
     pub fn palette_label(&self, palette: u16) -> Option<u16> {
         label(self.data, self.labels_at, palette, self.palettes)
     }
 
     /// The `name` ID labelling entry `entry` in every palette, `None`
     /// without one. O(1).
+    #[inline]
     pub fn entry_label(&self, entry: u16) -> Option<u16> {
         label(self.data, self.entry_labels_at, entry, self.entries)
     }
@@ -116,13 +138,15 @@ impl<'a> Cpal<'a> {
 
 /// Item `index` of a labels array at `at`, of `count` items, where 0xFFFF
 /// is no label. O(1).
+#[inline]
 fn label(data: &[u8], at: usize, index: u16, count: u16) -> Option<u16> {
     if at == 0 || index >= count {
         return None;
     }
-    u16_at(data, at + 2 * usize::from(index))
-        .ok()
-        .filter(|&id| id != 0xFFFF)
+    let at = at + 2 * usize::from(index);
+    let &[hi, lo] = data.get(at..)?.first_chunk::<2>()?;
+    let id = u16::from_be_bytes([hi, lo]);
+    (id != 0xFFFF).then_some(id)
 }
 
 #[cfg(test)]

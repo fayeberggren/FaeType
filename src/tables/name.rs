@@ -96,26 +96,33 @@ fn readable(platform: u16, encoding: u16) -> bool {
 pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
     let mut reader = Reader::new(data);
     let _version = reader.u16()?;
-    let count = reader.u16()?;
+    let count = usize::from(reader.u16()?);
     let storage = usize::from(reader.u16()?);
+    let available = (data.len() - 6) / 12;
+    if count > available {
+        return Err(super::TRUNCATED);
+    }
+    let records = data[6..6 + 12 * count].as_chunks::<12>().0;
     // The best record so far: its rank, lower first, its platform and
     // language, and its bytes.
     let mut best: Option<(u8, [u16; 2], usize, usize)> = None;
-    for _ in 0..count {
-        let platform = reader.u16()?;
-        let encoding = reader.u16()?;
-        let language = reader.u16()?;
-        let name_id = reader.u16()?;
-        let length = usize::from(reader.u16()?);
-        let offset = usize::from(reader.u16()?);
-        if name_id != id {
+    for rec in records {
+        if rec_u16(rec, 6) != id {
             continue;
         }
+        let platform = rec_u16(rec, 0);
+        let encoding = rec_u16(rec, 2);
+        let language = rec_u16(rec, 4);
         let Some(rank) = rank(platform, encoding, language) else {
             continue;
         };
         if best.is_none_or(|(rank_so_far, ..)| rank < rank_so_far) {
+            let length = usize::from(rec_u16(rec, 8));
+            let offset = usize::from(rec_u16(rec, 10));
             best = Some((rank, [platform, language], storage + offset, length));
+            if rank == 0 {
+                break;
+            }
         }
     }
     let Some((_, [platform, language], start, length)) = best else {
@@ -126,126 +133,130 @@ pub fn name(data: &[u8], id: u16) -> Result<Option<String>> {
         .map(|bytes| decode(platform, language, bytes)))
 }
 
-/// A `name` table's readable records grouped by name ID, so that many
-/// names are found in one pass over the records.
+/// A `name` table's readable records, kept zero-copy over the raw record array.
 pub struct Names<'a> {
     data: &'a [u8],
-    /// The readable records before the first that does not fit the table,
-    /// sorted by name ID and within one ID in record order.
-    records: Vec<Record>,
-    /// Whether a record does not fit the table.
+    storage: usize,
+    /// Complete 12-byte records before any truncation.
+    records: &'a [[u8; 12]],
+    /// Whether the header claims more records than fit in `data`.
     truncated: bool,
 }
 
-/// A readable `name` record: its name ID, its [`rank`] (`u8::MAX` for
-/// none), its platform and language, and where its string lies.
-#[derive(Clone, Copy)]
-struct Record {
-    id: u16,
-    rank: u8,
-    platform: u16,
-    language: u16,
-    start: usize,
-    length: usize,
+/// Reads a big-endian `u16` from bytes `at..at + 2` of a 12-byte record. O(1).
+#[inline(always)]
+fn rec_u16(rec: &[u8; 12], at: usize) -> u16 {
+    u16::from_be_bytes([rec[at], rec[at + 1]])
 }
 
 impl<'a> Names<'a> {
     /// The records of the `name` table `data`; an error when its header
-    /// does not fit. O(r log r) for r records.
+    /// does not fit. O(1), zero heap allocations.
     pub fn parse(data: &'a [u8]) -> Result<Names<'a>> {
         let mut reader = Reader::new(data);
         let _version = reader.u16()?;
-        let count = reader.u16()?;
+        let count = usize::from(reader.u16()?);
         let storage = usize::from(reader.u16()?);
-        let mut records = Vec::with_capacity(usize::from(count).min(data.len() / 12));
-        let mut truncated = false;
-        let mut next = || -> Result<[u16; 6]> {
-            Ok([
-                reader.u16()?,
-                reader.u16()?,
-                reader.u16()?,
-                reader.u16()?,
-                reader.u16()?,
-                reader.u16()?,
-            ])
-        };
-        for _ in 0..count {
-            let Ok([platform, encoding, language, id, length, offset]) = next() else {
-                truncated = true;
-                break;
-            };
-            if readable(platform, encoding) {
-                records.push(Record {
-                    id,
-                    rank: rank(platform, encoding, language).unwrap_or(u8::MAX),
-                    platform,
-                    language,
-                    start: storage + usize::from(offset),
-                    length: usize::from(length),
-                });
-            }
-        }
-        records.sort_by_key(|record| record.id);
+        let available = (data.len() - 6) / 12;
+        let truncated = count > available;
+        let valid = count.min(available);
+        let records = data[6..6 + 12 * valid].as_chunks::<12>().0;
         Ok(Names {
             data,
+            storage,
             records,
             truncated,
         })
     }
 
-    /// The readable records of name ID `id`, in record order. O(log r).
-    fn of(&self, id: u16) -> &[Record] {
-        let start = self.records.partition_point(|record| record.id < id);
-        let length = self.records[start..].partition_point(|record| record.id == id);
-        &self.records[start..start + length]
-    }
-
     /// The bytes of the readable records of name ID `id` and of their strings,
     /// in the measure of which [`name`](Self::name) and [`all`](Self::all) read
-    /// them. O(log r + k) for k records of the ID.
+    /// them. O(r) for r records.
     pub fn size(&self, id: u16) -> u64 {
-        let records = self.of(id).iter();
-        records.map(|record| 12 + record.length as u64).sum()
+        let mut total = 0u64;
+        for rec in self.records {
+            if rec_u16(rec, 6) == id && readable(rec_u16(rec, 0), rec_u16(rec, 2)) {
+                total += 12 + u64::from(rec_u16(rec, 8));
+            }
+        }
+        total
     }
 
     /// [`name`]'s string of `id`, `None` also when a record does not fit
-    /// the table. O(log r + k + l) for k records of the ID and the
-    /// string's l bytes.
+    /// the table. O(r + l) for r records and the string's l bytes.
     pub fn name(&self, id: u16) -> Option<String> {
         if self.truncated {
             return None;
         }
-        let mut best: Option<&Record> = None;
-        for record in self.of(id) {
-            if record.rank != u8::MAX && best.is_none_or(|best| record.rank < best.rank) {
-                best = Some(record);
+        let mut best: Option<(u8, u16, u16, usize, usize)> = None;
+        for rec in self.records {
+            if rec_u16(rec, 6) != id {
+                continue;
+            }
+            let platform = rec_u16(rec, 0);
+            let encoding = rec_u16(rec, 2);
+            let language = rec_u16(rec, 4);
+            let Some(rank) = rank(platform, encoding, language) else {
+                continue;
+            };
+            if best.is_none_or(|(r, ..)| rank < r) {
+                let length = usize::from(rec_u16(rec, 8));
+                let start = self.storage + usize::from(rec_u16(rec, 10));
+                best = Some((rank, platform, language, start, length));
+                if rank == 0 {
+                    break;
+                }
             }
         }
-        let best = best?;
+        let (_, platform, language, start, length) = best?;
         self.data
-            .get(best.start..best.start + best.length)
-            .map(|bytes| decode(best.platform, best.language, bytes))
+            .get(start..start + length)
+            .map(|bytes| decode(platform, language, bytes))
     }
 
     /// The first `max` distinct strings of name ID `id` in readable records,
     /// in record order. A record past the table or longer than `max_bytes`
     /// is skipped, so a table of many long overlapping records costs at
     /// most k × `max_bytes`; none when a record that does not fit the table
-    /// comes before the `max`th string. O(log r + k × b × max) for k
-    /// records of the ID of at most b bytes.
+    /// comes before the `max`th string. O(r + k × b × max) for r records and
+    /// k records of the ID of at most b bytes.
     pub fn all(&self, id: u16, max: usize, max_bytes: usize) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for record in self.of(id) {
-            if record.length > max_bytes {
+        let mut seen_raw: Vec<(u8, &[u8])> = Vec::new();
+        for rec in self.records {
+            if rec_u16(rec, 6) != id {
                 continue;
             }
-            if let Some(bytes) = self.data.get(record.start..record.start + record.length) {
-                let string = decode(record.platform, record.language, bytes);
-                if !out.contains(&string) {
-                    out.push(string);
-                    if out.len() >= max {
-                        return out;
-                    }
+            let platform = rec_u16(rec, 0);
+            let encoding = rec_u16(rec, 2);
+            if !readable(platform, encoding) {
+                continue;
+            }
+            let length = usize::from(rec_u16(rec, 8));
+            if length > max_bytes {
+                continue;
+            }
+            let start = self.storage + usize::from(rec_u16(rec, 10));
+            let Some(bytes) = self.data.get(start..start + length) else {
+                continue;
+            };
+            let language = rec_u16(rec, 4);
+            let bucket = match (platform, language) {
+                (1, TURKISH) => 2,
+                (1, _) => 1,
+                _ => 0,
+            };
+            if seen_raw.contains(&(bucket, bytes)) {
+                continue;
+            }
+            if seen_raw.len() < 64 {
+                seen_raw.push((bucket, bytes));
+            }
+            let string = decode(platform, language, bytes);
+            if !out.contains(&string) {
+                out.push(string);
+                if out.len() >= max {
+                    return out;
                 }
             }
         }
@@ -261,18 +272,45 @@ impl<'a> Names<'a> {
 /// an unpaired surrogate or Turkish's 0xF5, replaced. O(l).
 fn decode(platform: u16, language: u16, bytes: &[u8]) -> String {
     match (platform, language) {
-        (1, TURKISH) => bytes
-            .iter()
-            .map(|&byte| from_mac_turkish(byte).unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect(),
-        (1, _) => bytes.iter().map(|&byte| from_mac_roman(byte)).collect(),
+        (1, TURKISH) => {
+            if bytes.is_ascii() {
+                return std::str::from_utf8(bytes).expect("ASCII").to_owned();
+            }
+            let mut out = String::with_capacity(bytes.len());
+            for &byte in bytes {
+                out.push(from_mac_turkish(byte).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            out
+        }
+        (1, _) => {
+            if bytes.is_ascii() {
+                return std::str::from_utf8(bytes).expect("ASCII").to_owned();
+            }
+            let mut out = String::with_capacity(bytes.len());
+            for &byte in bytes {
+                out.push(from_mac_roman(byte));
+            }
+            out
+        }
         _ => {
-            let units = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
-            char::decode_utf16(units)
-                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect()
+            let pairs = bytes.as_chunks::<2>().0;
+            // Single-pass optimistic ASCII UTF-16BE decode; fall back to full
+            // UTF-16 decoding on the first non-ASCII code unit.
+            let mut ascii = Vec::with_capacity(pairs.len());
+            for (i, &[hi, lo]) in pairs.iter().enumerate() {
+                if hi == 0 && lo < 0x80 {
+                    ascii.push(lo);
+                } else {
+                    let mut out = String::from_utf8(ascii).expect("ASCII");
+                    out.reserve(pairs.len() - i);
+                    let units = pairs[i..].iter().map(|&pair| u16::from_be_bytes(pair));
+                    for c in char::decode_utf16(units) {
+                        out.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+                    }
+                    return out;
+                }
+            }
+            String::from_utf8(ascii).expect("ASCII")
         }
     }
 }
