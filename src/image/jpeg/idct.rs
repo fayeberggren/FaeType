@@ -174,71 +174,20 @@ impl Job for Transform<'_> {
     fn run<W: Wide>(self, wide: W) {
         let (quant, stride) = (self.quant, self.stride);
         match self.size {
-            [8, 8] => {
-                let Grid {
-                    every,
-                    first,
-                    across,
-                    down,
-                    ..
-                } = self.grid;
-                let mut pending: Option<(&Block, usize)> = None;
-                for (mcu, blocks) in self.blocks.chunks_exact(every).enumerate() {
-                    let mut iter = blocks[first..].iter();
-                    for y in 0..down {
-                        let mut at = y * 8 * stride + mcu * across * 8;
-                        for block in iter.by_ref().take(across) {
-                            match block.last() {
-                                0 => write_dc::<8, 8>(
-                                    average(block.coefficients[0], quant[0]),
-                                    &mut self.samples[at..],
-                                    stride,
-                                ),
-                                1..10 => {
-                                    let rows =
-                                        transform::<W, 4>(wide, &block.coefficients, quant, [8, 8]);
-                                    write::<8, 8>(rows, &mut self.samples[at..], stride);
-                                }
-                                _ => {
-                                    if let Some((b0, at0)) = pending.take() {
-                                        if !wide.idct_2blk_djpeg(
-                                            &b0.coefficients,
-                                            &block.coefficients,
-                                            quant,
-                                            self.samples,
-                                            at0,
-                                            at,
-                                            stride,
-                                        ) {
-                                            let r0 = transform::<W, 8>(
-                                                wide,
-                                                &b0.coefficients,
-                                                quant,
-                                                [8, 8],
-                                            );
-                                            write::<8, 8>(r0, &mut self.samples[at0..], stride);
-                                            let r1 = transform::<W, 8>(
-                                                wide,
-                                                &block.coefficients,
-                                                quant,
-                                                [8, 8],
-                                            );
-                                            write::<8, 8>(r1, &mut self.samples[at..], stride);
-                                        }
-                                    } else {
-                                        pending = Some((block, at));
-                                    }
-                                }
-                            }
-                            at += 8;
-                        }
+            [8, 8] => self.each(
+                #[inline(always)]
+                |block, out| match block.last() {
+                    0 => write_dc::<8, 8>(average(block.coefficients[0], quant[0]), out, stride),
+                    1..10 => {
+                        let rows = transform::<W, 4>(wide, &block.coefficients, quant, [8, 8]);
+                        write::<8, 8>(rows, out, stride);
                     }
-                }
-                if let Some((b0, at0)) = pending {
-                    let r0 = transform::<W, 8>(wide, &b0.coefficients, quant, [8, 8]);
-                    write::<8, 8>(r0, &mut self.samples[at0..], stride);
-                }
-            }
+                    _ => {
+                        let rows = transform::<W, 8>(wide, &block.coefficients, quant, [8, 8]);
+                        write::<8, 8>(rows, out, stride);
+                    }
+                },
+            ),
             [4, 4] => self.each(
                 #[inline(always)]
                 |block, out| {
@@ -699,54 +648,6 @@ mod tests {
                         (f64::from(sample) - average).abs() <= 1.0,
                         "{size:?} {sample} vs {average}"
                     );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fast_2blk_djpeg_matches_reference_bit_exact() {
-        let mut seed = 0xdead_beef_u32;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed
-        };
-        let quant: [u16; 64] = std::array::from_fn(|i| 1 + (i % 24) as u16);
-        for _ in 0..128 {
-            let mut b0 = [0i16; 64];
-            let mut b1 = [0i16; 64];
-            for k in 0..64 {
-                let mag = 128 / (1 + k as i32);
-                b0[usize::from(ZIGZAG[k])] = ((next() as i32).rem_euclid(2 * mag + 1) - mag) as i16;
-                b1[usize::from(ZIGZAG[k])] = ((next() as i32).rem_euclid(2 * mag + 1) - mag) as i16;
-            }
-            let grid = Grid {
-                every: 2,
-                first: 0,
-                across: 2,
-                down: 1,
-                from: [0, 0],
-            };
-            let blocks = [
-                Block {
-                    coefficients: b0,
-                    nonzero: 1 << 63,
-                },
-                Block {
-                    coefficients: b1,
-                    nonzero: 1 << 63,
-                },
-            ];
-            let mut got = [0u8; 16 * 8];
-            idct(&blocks, grid, &quant, [8, 8], &mut got, 16);
-            for (bi, b) in [b0, b1].iter().enumerate() {
-                let mut ref_out = [0u8; 64];
-                let r = transform::<[Lanes; 2], 8>([Lanes::of([0; 4]); 2], b, &quant, [8, 8]);
-                write::<8, 8>(r, &mut ref_out, 8);
-                for y in 0..8 {
-                    assert_eq!(&got[y * 16 + bi * 8..][..8], &ref_out[y * 8..][..8]);
                 }
             }
         }
