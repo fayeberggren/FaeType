@@ -11,7 +11,7 @@ use crate::lookup::Seed;
 const REACH: usize = 32;
 
 /// The places of a ledger's first size.
-const FIRST: usize = 64;
+const FIRST: usize = 16;
 
 /// Answers of 4 bytes by keys of 4 bytes, by open addressing with linear
 /// probing. Key 0 stands for a free place and is never kept, so store a key
@@ -89,16 +89,20 @@ impl Ledger {
     /// as neighbouring glyphs, which a single one crowds for some
     /// multipliers. O(REACH).
     fn seek(&self, key: u32) -> Option<usize> {
+        let len = self.places.len();
+        if len == 0 {
+            return None;
+        }
         let product = u64::from(key).wrapping_mul(self.multiplier);
         let hash = (product ^ product >> 32).wrapping_mul(self.multiplier) >> 32;
-        let mut at = ((hash * self.places.len() as u64) >> 32) as usize;
-        for _ in 0..REACH {
-            let found = self.places.get(at)?[0];
+        let mut at = ((hash * len as u64) >> 32) as usize;
+        for _ in 0..REACH.min(len) {
+            let found = self.places[at][0];
             if found == key || found == 0 {
                 return Some(at);
             }
             at += 1;
-            if at == self.places.len() {
+            if at == len {
                 at = 0;
             }
         }
@@ -146,7 +150,7 @@ impl Sets {
         Sets {
             seed,
             numbers: Ledger::new(seed),
-            starts: vec![0],
+            starts: Vec::new(),
             words: Vec::new(),
         }
     }
@@ -174,6 +178,9 @@ impl Sets {
         let number = u16::try_from(self.numbers.held).ok()?;
         if !self.numbers.put(hash, number.into()) {
             return None;
+        }
+        if self.starts.is_empty() {
+            self.starts.push(0);
         }
         make_room(&mut self.words, set.len());
         self.words.extend_from_slice(set);
@@ -280,7 +287,7 @@ mod tests {
         assert_eq!(ledger.get(7), None);
         assert!(ledger.put(7, 1));
         assert!(ledger.put(u32::MAX, 0));
-        assert_eq!(ledger.bytes(), 64 * 8);
+        assert_eq!(ledger.bytes(), 16 * 8);
         assert_eq!(ledger.get(u32::MAX), Some(0));
         ledger.change(7, 2);
         assert_eq!(ledger.get(7), Some(2));
@@ -304,7 +311,7 @@ mod tests {
                 sizes.push(ledger.places.len());
             }
         }
-        assert_eq!(sizes[..5], [64, 96, 144, 216, 324]);
+        assert_eq!(sizes[..5], [16, 24, 36, 54, 81]);
         assert!(sizes.windows(2).all(|pair| pair[1] == pair[0] * 3 / 2));
         assert!((1..=2000).all(|key| ledger.get(key << 16) == Some(key)));
         assert_eq!(ledger.get(2001 << 16), None);
@@ -340,7 +347,7 @@ mod tests {
         assert_eq!(kept.iter().filter(|&&kept| kept).count(), REACH);
         assert!(crowd.iter().all(|&key| read(&ledger, key) <= REACH));
         // It stops growing below a quarter full.
-        assert_eq!(ledger.places.len(), 144);
+        assert_eq!(ledger.places.len(), 181);
         for (&key, kept) in crowd.iter().zip(kept) {
             assert_eq!(ledger.get(key), kept.then_some(!key));
         }

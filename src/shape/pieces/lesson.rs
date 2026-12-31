@@ -1,7 +1,6 @@
 //! Lessons: runs that are shaped to see which pieces they fall into, and how these
 //! stand side by side.
 
-use std::iter::once;
 use std::ops::Range;
 
 use super::{EDGE, Keys, Link, Number, Pieces, begins_well, has_forms};
@@ -13,19 +12,45 @@ use crate::shape::read::{before, behind, read};
 use crate::shape::recipe::FRACTION_SLASH;
 use crate::shape::run::{Asked, Learnt, close, tables};
 use crate::shape::work::Work;
-use crate::shape::{Direction, Job, Run};
+use crate::shape::{Direction, Job, Run, ShapedGlyph};
 use crate::unicode::props::{self, GraphemeBreak, JoiningType};
+
+/// Outcome of shaping and learning a lesson.
+pub(super) enum Learned {
+    Failed,
+    Partial,
+    /// The lesson covered the entire run from byte 0, returning page-order glyphs directly
+    /// so the caller need not re-run `Steps::put`.
+    Whole(Vec<ShapedGlyph>),
+}
 
 /// Shapes a lesson, the `parts` of the run's text one behind the other, by `work`, and
 /// keeps the pieces that it falls into. What a run shows of these is so whatever run
 /// it is. False if there is nothing to learn from it, or no room or work left.
 /// O(glyphs) but for the lookups and [`Lesson`].
+#[cfg(test)]
 pub(super) fn learn(
     asked: &Asked,
     parts: &[Range<usize>],
     work: &Work,
     learnt: &mut Learnt,
 ) -> bool {
+    !matches!(
+        learn_with_glyphs(asked, parts, work, learnt, false),
+        Learned::Failed
+    )
+}
+
+/// Shapes a lesson and optionally returns the shaped page-order glyphs directly when
+/// `want_whole` is true and the lesson succeeded cleanly over the whole run.
+/// O(glyphs) but for the lookups and [`Lesson`].
+pub(super) fn learn_with_glyphs(
+    asked: &Asked,
+    parts: &[Range<usize>],
+    work: &Work,
+    learnt: &mut Learnt,
+    want_whole: bool,
+) -> Learned {
     let run = asked.run;
     let whole = &run.text[run.range.clone()];
     let mut text = String::new();
@@ -43,7 +68,7 @@ pub(super) fn learn(
     }
     // It sets how the digits on both sides of it read, however many they are.
     if text[start..end].contains(FRACTION_SLASH) {
-        return false;
+        return Learned::Failed;
     }
     let run = &Run {
         text: &text,
@@ -52,29 +77,28 @@ pub(super) fn learn(
     };
     let asked = Asked { run, ..*asked };
     let Some(mut pieces) = learnt.pieces.take() else {
-        return false;
+        return Learned::Failed;
     };
     // To fill a box costs more than it gives back for a short text, so the first lesson
     // goes without one.
     if !pieces.is_empty() {
         learnt.hold(asked.recipe);
     }
-    let known = asked.with_job(&[], work, learnt, |job| {
+    let outcome = asked.with_job(&[], work, learnt, |job| {
         job.row.notes = Some(Notes::new(end - start).into());
         read(job);
         tables(job);
-        take_apart(job, Keys::new(&asked, 0, work), &mut pieces)
+        take_apart(job, Keys::new(&asked, 0, work), &mut pieces, want_whole)
     });
     learnt.pieces = Some(pieces);
-    known.is_some()
+    outcome
 }
 
 /// Ends the run at work, whose tables are done, and keeps its pieces and how they stand
-/// side by side in `pieces`. These are its `letters`. `None` if there is nothing to
-/// learn from the run, or no room. O(glyphs) but for [`Lesson`].
-fn take_apart(job: &mut Job, letters: Keys, pieces: &mut Pieces) -> Option<()> {
+/// side by side in `pieces`. These are its `letters`. O(glyphs) but for [`Lesson`].
+fn take_apart(job: &mut Job, letters: Keys, pieces: &mut Pieces, want_whole: bool) -> Learned {
     if pieces.is_full() {
-        return None;
+        return Learned::Failed;
     }
     // What stands beside a letter is placed by where that one has come to.
     if job.recipe.beside {
@@ -82,20 +106,66 @@ fn take_apart(job: &mut Job, letters: Keys, pieces: &mut Pieces) -> Option<()> {
         beside(job);
     }
     stand(job, u16::MAX);
-    let mut lesson = Lesson::new(job, letters, pieces)?;
-    lesson.join(job, pieces)?;
+    let Some(mut lesson) = Lesson::new(job, letters, pieces) else {
+        return Learned::Failed;
+    };
+    if lesson.join(job, pieces).is_none() {
+        return Learned::Failed;
+    }
     lesson.add_up(job);
-    let parts = lesson.parts(pieces)?;
-    lesson.keep(&parts, pieces)?;
+    let Some(parts) = lesson.parts(pieces) else {
+        return Learned::Failed;
+    };
+    if lesson.keep(&parts, pieces).is_none() {
+        return Learned::Failed;
+    }
     if !job.recipe.beside {
         settle(job);
     }
     let mut glyphs = close(job);
-    if job.recipe.shaped == Direction::RightToLeft {
+    let rtl = job.recipe.shaped == Direction::RightToLeft;
+    if rtl {
         glyphs.reverse();
     }
     let down = job.recipe.shaped.is_vertical();
-    pieces.keep(&parts, &glyphs, down)
+    if pieces.keep(&parts, &glyphs, down).is_none() {
+        return Learned::Failed;
+    }
+    if want_whole && glyphs.first().is_none_or(|first| first.cluster == 0) {
+        // `lesson.add_up` held cross-piece sums in `lesson.sums` for `Pieces`;
+        // apply them (and their unsafe-break flags) directly before returning.
+        let mut cursor = 0usize;
+        for pair in parts.windows(2) {
+            let [_, next] = pair else { continue };
+            let start = next.start;
+            let (added, sum) = lesson.sums[next.letter];
+            let next_at = glyphs[cursor..]
+                .iter()
+                .position(|glyph| glyph.cluster >= start)
+                .map_or(glyphs.len(), |off| cursor + off);
+            if added {
+                if sum != 0 && next_at > 0 {
+                    let last = &mut glyphs[next_at - 1];
+                    match down {
+                        true => last.y_advance = last.y_advance.wrapping_sub(sum),
+                        false => last.x_advance = last.x_advance.wrapping_add(sum),
+                    }
+                }
+                for glyph in &mut glyphs[next_at..] {
+                    if glyph.cluster != start {
+                        break;
+                    }
+                    glyph.unsafe_to_break = true;
+                }
+            }
+            cursor = next_at;
+        }
+        if rtl {
+            glyphs.reverse();
+        }
+        return Learned::Whole(glyphs);
+    }
+    Learned::Partial
 }
 
 /// Whether a hidden glyph of the run will hand its cluster on to the next one. In a font
@@ -149,7 +219,19 @@ impl Lesson {
     /// the run, or no room. O(glyphs + sums × log letters).
     fn new(job: &mut Job, letters: Keys, pieces: &mut Pieces) -> Option<Lesson> {
         let notes = *job.row.notes.take()?;
-        let most = job.run.range.len() + 1;
+        let range_len = job.run.range.len();
+        let most = if range_len == 0 {
+            1
+        } else {
+            let first = job.run.text.as_bytes()[job.run.range.start];
+            if first < 0x80 {
+                range_len + 1
+            } else if first < 0xE0 {
+                range_len / 2 + 2
+            } else {
+                range_len / 3 + 2
+            }
+        };
         let [mut keys, mut starts] = [(); 2].map(|()| Vec::with_capacity(most));
         let mut numbers = Vec::with_capacity(most);
         for (at, key) in letters {
@@ -225,8 +307,9 @@ impl Lesson {
     fn join(&mut self, job: &Job, pieces: &Pieces) -> Option<()> {
         // A look costs about a third of a unit in each round.
         let round = (self.keys.len() + 5 * self.notes.looks.len()) as u64;
+        let mut begun = Vec::with_capacity(self.apart.len());
         while job.work.pass(round) {
-            if !self.joins_more(pieces) {
+            if !self.joins_more(pieces, &mut begun) {
                 // What the notes on each side cost.
                 let left = job.work.pass((self.notes.rows() * self.keys.len()) as u64);
                 return left.then_some(());
@@ -236,11 +319,11 @@ impl Lesson {
     }
 
     /// A round of that. Whether it joined any.
-    fn joins_more(&mut self, pieces: &Pieces) -> bool {
+    fn joins_more(&mut self, pieces: &Pieces, begun: &mut Vec<usize>) -> bool {
         let mut more = false;
         let mut own = self.start();
         // For each letter how many pieces begin up to it.
-        let mut begun = Vec::with_capacity(self.apart.len());
+        begun.clear();
         for (apart, &number) in self.apart.iter_mut().zip(&self.numbers) {
             let joined = pieces.known_to_join(own, number);
             more |= *apart && joined != 0;
@@ -314,6 +397,8 @@ impl Lesson {
     fn keep(&self, parts: &[Part], pieces: &mut Pieces) -> Option<()> {
         let is_letter = |part: &Part| part.number == self.numbers[part.letter];
         let last = self.starts[self.keys.len()];
+        let mut side_bytes = Vec::new();
+        let mut side_words = Vec::new();
         for (place, pair) in parts.windows(2).enumerate() {
             let [own, next] = pair else { continue };
             let (start, (added, sum)) = (next.start, self.sums[next.letter]);
@@ -326,16 +411,36 @@ impl Lesson {
             let letters = (own.number == EDGE || is_letter(own)) && is_letter(next);
             let end = parts.get(place + 2).map_or(last, |behind| behind.start);
             if own.number > EDGE {
-                let side = || self.side(next.letter, own.start..start, its[0], true);
-                let side = (!letters && shut != [true; 2]).then_some(side);
-                pieces.tell(own.number, 1, shut[0], side);
+                let side = (!letters && shut != [true; 2]).then_some(
+                    |told: &mut Vec<u8>, out: &mut Vec<u32>| {
+                        self.side(next.letter, own.start..start, its[0], true, told, out)
+                    },
+                );
+                pieces.tell(
+                    own.number,
+                    1,
+                    shut[0],
+                    side,
+                    &mut side_bytes,
+                    &mut side_words,
+                );
             }
             // Behind a run's start it doesn't show whether the first letter would go on
             // from another.
             if next.number > EDGE && own.number > EDGE {
-                let side = || self.side(next.letter, start..end, its[1], false);
-                let side = (!letters && shut != [true; 2]).then_some(side);
-                pieces.tell(next.number, 0, shut[1], side);
+                let side = (!letters && shut != [true; 2]).then_some(
+                    |told: &mut Vec<u8>, out: &mut Vec<u32>| {
+                        self.side(next.letter, start..end, its[1], false, told, out)
+                    },
+                );
+                pieces.tell(
+                    next.number,
+                    0,
+                    shut[1],
+                    side,
+                    &mut side_bytes,
+                    &mut side_words,
+                );
             }
             if own.number != 0 && next.number != 0 {
                 let link = Link::Apart {
@@ -374,20 +479,28 @@ impl Lesson {
     /// that a try may see. `None` if some could do something with others that doesn't
     /// show here.
     /// O(bytes + letters that joining passes over, and [`Notes::stood`]).
-    fn side(&self, letter: usize, bytes: Range<u32>, count: u32, last: bool) -> Option<Vec<u32>> {
+    fn side(
+        &self,
+        letter: usize,
+        bytes: Range<u32>,
+        count: u32,
+        last: bool,
+        told: &mut Vec<u8>,
+        out: &mut Vec<u32>,
+    ) -> bool {
         let reach = count.max(1);
         // Among glyphs taken or made at once, the same place is another number of glyphs
         // from the break before and behind the try.
         let count = reach.saturating_add(self.notes.grown(bytes.clone()));
         if count == u32::MAX || last && self.hangs(letter) {
-            return None;
+            return false;
         }
-        let mut told = Vec::with_capacity(256);
-        write(&mut told, count);
+        told.clear();
+        write(told, count);
         told.push(last.into());
         if last {
             for letter in (0..letter).rev() {
-                write(&mut told, self.keys[letter] + 1);
+                write(told, self.keys[letter] + 1);
                 let joining = props::get(self.character(letter)).joining_type;
                 if !self.forms || joining != JoiningType::T {
                     break;
@@ -399,15 +512,18 @@ impl Lesson {
             told.extend(syllable.checked_sub(1).map(|at| cuts[at].1));
             told.push(self.sits[letter].into());
         } else {
-            write(&mut told, self.keys[letter]);
+            write(told, self.keys[letter]);
         }
-        self.notes.stood(bytes, last, count as usize, &mut told);
+        self.notes.stood(bytes, last, count as usize, told);
         // Marks the end before zero-padding, as what is told can end with a 0.
         told.push(1);
         told.resize(told.len().next_multiple_of(4), 0);
         let (words, _) = told.as_chunks();
-        let words = words.iter().map(|&word| u32::from_le_bytes(word));
-        Some(once(reach).chain(words).collect())
+        out.clear();
+        out.reserve(1 + words.len());
+        out.push(reach);
+        out.extend(words.iter().map(|&word| u32::from_le_bytes(word)));
+        true
     }
 }
 

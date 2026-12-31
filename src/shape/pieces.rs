@@ -36,7 +36,7 @@ use std::mem::{MaybeUninit, replace};
 use std::ops::Range;
 use std::str::Chars;
 
-use self::lesson::{Part, learn};
+use self::lesson::{Learned, Part, learn_with_glyphs};
 use super::ledger::{Ledger, Sets, make_room};
 use super::read::before;
 use super::run::{Asked, Learnt};
@@ -381,9 +381,19 @@ pub(super) fn put_together(
             *part = widened(asked, part.clone(), around, learning);
         }
         end = unknown.last()?.end;
+        let want_whole = walk.at == 0
+            && walk.before == EDGE
+            && unknown.len() == 1
+            && unknown[0].start == 0
+            && unknown[0].end == text.len();
         taught = true;
-        if !learn(asked, &unknown, learning, learnt) {
-            return None;
+        match learn_with_glyphs(asked, &unknown, learning, learnt, want_whole) {
+            Learned::Failed => return None,
+            Learned::Partial => {}
+            Learned::Whole(direct) => {
+                learnt.quiet = 0;
+                return Some(direct);
+            }
         }
     }
     // Once runs need no lessons, the box for lookups is no longer kept.
@@ -629,21 +639,24 @@ fn emit_piece(
 /// The number of each letter, by its key, in blocks of 16 keys.
 #[derive(Debug)]
 struct Numbers {
-    /// The place of a block, by the bits of its keys above the lowest 4: of those
-    /// below [`NEAR`] here, and of the others in `far`.
+    /// First block index covered by the flat `near` window (`near[i]` holds block `near_base + i`).
+    near_base: usize,
+    /// Script-windowed flat array of up to [`NEAR_WINDOW`] blocks (at most 512 B);
+    /// keys outside this window live in `far`.
     near: Vec<u16>,
     far: Ledger,
     /// The first one is empty, and stands for those that aren't there.
     blocks: Vec<[Number; 16]>,
 }
 
-/// The blocks kept in a flat array (`U+0000..U+7FFF` for plain keys, and
-/// `U+0000..U+07FF` for formed keys).
-const NEAR: usize = 2048;
+/// Maximum number of 16-key blocks kept in the flat `near` window (`256 * 2 = 512 B`).
+/// Covers 4.096 plain code points or 256 formed base characters in one script.
+const NEAR_WINDOW: usize = 256;
 
 impl Numbers {
     fn new(seed: Seed) -> Numbers {
         Numbers {
+            near_base: 0,
             near: Vec::new(),
             far: Ledger::new(seed),
             blocks: vec![[0; 16]],
@@ -659,7 +672,8 @@ impl Numbers {
     /// The number of the letter with the key `key`, 0 if it has none. O(1).
     #[inline(always)]
     fn get(&self, key: u32) -> Number {
-        let block = match self.near.get(key as usize >> 4) {
+        let idx = (key as usize >> 4).wrapping_sub(self.near_base);
+        let block = match self.near.get(idx) {
             Some(&block) => block.into(),
             None => self.far.get(key >> 4).unwrap_or(0) as usize,
         };
@@ -670,18 +684,23 @@ impl Numbers {
     /// blocks before a new one.
     fn put(&mut self, key: u32, number: Number) -> bool {
         let at = key as usize >> 4;
-        let known = match self.near.get(at) {
+        let idx = at.wrapping_sub(self.near_base);
+        let known = match self.near.get(idx) {
             Some(&block) => block.into(),
             None => self.far.get(at as u32).unwrap_or(0) as usize,
         };
         let block = if known == 0 { self.blocks.len() } else { known };
         if known == 0 {
-            if at < NEAR {
-                if at >= self.near.len() {
-                    self.near.reserve_exact(at + 1 - self.near.len());
-                    self.near.resize(at + 1, 0);
+            if self.near.is_empty() {
+                self.near_base = at & !0x7F;
+            }
+            let idx = at.wrapping_sub(self.near_base);
+            if idx < NEAR_WINDOW {
+                if idx >= self.near.len() {
+                    self.near.reserve_exact(idx + 1 - self.near.len());
+                    self.near.resize(idx + 1, 0);
                 }
-                self.near[at] = block as u16;
+                self.near[idx] = block as u16;
             } else if !self.far.put(at as u32, block as u32) {
                 return false;
             }
@@ -1074,7 +1093,9 @@ impl Pieces {
         number: Number,
         at: usize,
         shut: bool,
-        side: Option<impl FnOnce() -> Option<Vec<u32>>>,
+        side: Option<impl FnOnce(&mut Vec<u8>, &mut Vec<u32>) -> bool>,
+        side_bytes: &mut Vec<u8>,
+        side_words: &mut Vec<u32>,
     ) {
         let piece = &mut self.list[usize::from(number & !SHUT)];
         if piece.sides[at] & !SHUT != 0 {
@@ -1084,9 +1105,10 @@ impl Pieces {
             piece.sides[at] = SHUT;
             self.invalidate_fast();
         }
-        let told = side.and_then(|side| side());
-        if let Some(told) = told.filter(|_| !self.is_full())
-            && let Some(side) = self.sides.keep(&told)
+        let has_side = side.is_some_and(|fill| fill(side_bytes, side_words));
+        if has_side
+            && !self.is_full()
+            && let Some(side) = self.sides.keep(side_words)
             && side < SHUT - EDGE - 1
         {
             self.list[usize::from(number & !SHUT)].sides[at] |= side + EDGE + 1;
