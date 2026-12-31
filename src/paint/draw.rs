@@ -279,14 +279,47 @@ impl<'a> Drawing<'a, '_, '_, '_> {
                         });
                         let Filtering { images, content } = &mut **filter;
                         let whole = filtered.content.whole;
-                        // Its images hold few rows at a time.
-                        for part in region.bands(false) {
-                            let draw =
-                                |image: &mut Tiles<'a>, part| self.draw(content, part, image);
-                            let result =
-                                images.run(&filtered.flow, part.y0..part.y1, whole, draw)?;
-                            let onto = top(&mut layers, surface);
-                            self.blend(composite, result, mask.as_mut(), part, onto);
+                        // Direct whole-pixel `feOffset` fast path: draw source once
+                        // and shift-read directly in `BlendMoved`, skipping the copy layer.
+                        if let Some((_, moved_window)) = filtered.flow.direct_move() {
+                            for part in region.bands(false) {
+                                let draw =
+                                    |image: &mut Tiles<'a>, part| self.draw(content, part, image);
+                                let Some((src, by, _)) = images.run_direct_move(
+                                    &filtered.flow,
+                                    part.y0..part.y1,
+                                    whole,
+                                    draw,
+                                )?
+                                else {
+                                    unreachable!("checked direct_move");
+                                };
+                                let onto = top(&mut layers, surface);
+                                let clip_win = if composite.group.mode == Mode::SourceOver {
+                                    part.intersect(&moved_window)
+                                } else {
+                                    part
+                                };
+                                self.blend_moved(
+                                    composite,
+                                    src,
+                                    mask.as_mut(),
+                                    clip_win,
+                                    onto,
+                                    by,
+                                    moved_window,
+                                );
+                            }
+                        } else {
+                            // Its images hold few rows at a time.
+                            for part in region.bands(false) {
+                                let draw =
+                                    |image: &mut Tiles<'a>, part| self.draw(content, part, image);
+                                let result =
+                                    images.run(&filtered.flow, part.y0..part.y1, whole, draw)?;
+                                let onto = top(&mut layers, surface);
+                                self.blend(composite, result, mask.as_mut(), part, onto);
+                            }
                         }
                         if composite.region.y1 <= band.y1 {
                             rows.filters[filtered.at] = None;
@@ -330,6 +363,31 @@ impl<'a> Drawing<'a, '_, '_, '_> {
             opacity: fraction(composite.group.opacity),
             content,
             mask: mask.map(|(kind, mask)| (*kind, mask)),
+        };
+        onto.draw(blend, self.cover);
+    }
+
+    /// Like [`Self::blend`], shifting `content` by whole pixels `by` and masking
+    /// outside `moved_window` without materialising an intermediate copy layer.
+    #[allow(clippy::too_many_arguments)]
+    fn blend_moved(
+        &mut self,
+        composite: &Composite,
+        content: &mut Tiles<'a>,
+        mask: Option<&mut (MaskKind, Tiles<'a>)>,
+        region: Bounds,
+        onto: &mut Tiles<'a>,
+        by: [i32; 2],
+        moved_window: Bounds,
+    ) {
+        self.cover(composite.clip, region);
+        let blend = BlendMoved {
+            mode: composite.group.mode,
+            opacity: fraction(composite.group.opacity),
+            content,
+            mask: mask.map(|(kind, mask)| (*kind, mask)),
+            by,
+            moved_window,
         };
         onto.draw(blend, self.cover);
     }
@@ -416,7 +474,6 @@ impl<'b> Brush<'b> for Blend<'_, 'b> {
 
     #[inline(always)]
     fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
-        let over = self.mode == Mode::SourceOver;
         let mut color = [CLEAR; 2];
         let (color, white) = color.split_at_mut(1);
         let content = self.content.read(place, &mut color[0]);
@@ -424,33 +481,126 @@ impl<'b> Brush<'b> for Blend<'_, 'b> {
             .mask
             .as_mut()
             .map(|(kind, mask)| (*kind, mask.read(place, &mut white[0])));
-        if over && mask.is_none() && self.opacity == 1.0 {
-            for i in 0..covers.len() {
-                let source = &content[i & (content.len() - 1)];
-                if covers[i] != [0; LANES] && !source.is_clear() {
-                    onto[i].cover(source, &covers[i]);
-                }
-            }
-            return;
-        }
+        blend_blocks(self.mode, self.opacity, content, mask, covers, onto);
+    }
+}
+
+/// Composites a block slice `content` with optional `mask` onto `onto`. O(1).
+#[inline(always)]
+fn blend_blocks(
+    mode: Mode,
+    opacity: f32,
+    content: &[Block],
+    mask: Option<(MaskKind, &[Block])>,
+    covers: &Covers,
+    onto: &mut Pixels,
+) {
+    let over = mode == Mode::SourceOver;
+    if over && mask.is_none() && opacity == 1.0 {
         for i in 0..covers.len() {
             let source = &content[i & (content.len() - 1)];
-            if covers[i] == [0; LANES] || over && source.is_clear() {
-                continue;
-            }
-            let mut effect = weights(&covers[i]);
-            if let Some((kind, mask)) = &mask {
-                let mask = &mask[i & (mask.len() - 1)];
-                let mask = kind.of_block(mask);
-                effect = lanes(|i| effect[i] * mask[i]);
-            }
-            if over {
-                onto[i].over(source, &lanes(|i| effect[i] * self.opacity));
-            } else {
-                let source = Block::of(|c| lanes(|i| source.0[c][i] * self.opacity));
-                onto[i].composite(self.mode, source, &effect);
+            if covers[i] != [0; LANES] && !source.is_clear() {
+                onto[i].cover(source, &covers[i]);
             }
         }
+        return;
+    }
+    for i in 0..covers.len() {
+        let source = &content[i & (content.len() - 1)];
+        if covers[i] == [0; LANES] || over && source.is_clear() {
+            continue;
+        }
+        let mut effect = weights(&covers[i]);
+        if let Some((kind, mask)) = &mask {
+            let mask = &mask[i & (mask.len() - 1)];
+            let mask = kind.of_block(mask);
+            effect = lanes(|i| effect[i] * mask[i]);
+        }
+        if over {
+            onto[i].over(source, &lanes(|i| effect[i] * opacity));
+        } else {
+            let source = Block::of(|c| lanes(|i| source.0[c][i] * opacity));
+            onto[i].composite(mode, source, &effect);
+        }
+    }
+}
+
+/// Composites a group's content shifted by whole pixels `by` and clipped to
+/// `moved_window`, skipping an intermediate copy layer.
+struct BlendMoved<'a, 'b> {
+    mode: Mode,
+    opacity: f32,
+    content: &'a mut Tiles<'b>,
+    mask: Option<(MaskKind, &'a mut Tiles<'b>)>,
+    by: [i32; 2],
+    moved_window: Bounds,
+}
+
+impl<'b> Brush<'b> for BlendMoved<'_, 'b> {
+    #[inline(always)]
+    fn tile(&mut self, place: Place, below: Option<Tile<'b>>) -> Drawn<'b> {
+        if self.mode != Mode::SourceOver || !super::tiles::holds(&self.moved_window, place) {
+            return Drawn::Pixels;
+        }
+        let Some(below) = below else {
+            return Drawn::Pixels;
+        };
+        let mut shifted = [CLEAR; super::tiles::COLUMNS * super::tiles::ROWS];
+        let count = self.content.moved(place, self.by, &mut shifted);
+        if count != 1 {
+            return Drawn::Pixels;
+        }
+        if shifted[0].is_clear() {
+            return Drawn::Nothing;
+        }
+        let px = shifted[0].get(0);
+        let mut effect = 1.0;
+        if let Some((kind, mask)) = &self.mask {
+            let Tile::One(mask) = mask.tile(place) else {
+                return Drawn::Pixels;
+            };
+            effect = kind.of(mask);
+        }
+        effect *= self.opacity;
+        if effect == 1.0 && (px[3] == 1.0 || below.is_clear()) {
+            return Drawn::Tile(Tile::One(px));
+        }
+        if let Tile::One(below) = below {
+            let mut below = Block::splat(below);
+            below.over(&shifted[0], &[effect; LANES]);
+            return Drawn::Tile(Tile::One(below.get(0)));
+        }
+        Drawn::Pixels
+    }
+
+    #[inline(always)]
+    fn pixels(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
+        let mut white = CLEAR;
+        let mut shifted = [CLEAR; super::tiles::COLUMNS * super::tiles::ROWS];
+        let mut count = self.content.moved(place, self.by, &mut shifted);
+        if !super::tiles::holds(&self.moved_window, place) {
+            if count == 1 {
+                shifted = [shifted[0]; super::tiles::COLUMNS * super::tiles::ROWS];
+            }
+            let mut win_covers = super::tiles::WHOLE;
+            super::tiles::within(&self.moved_window, place, &mut win_covers);
+            for (block, cover) in shifted.iter_mut().zip(&win_covers) {
+                block.keep(cover);
+            }
+            count = shifted.len();
+        }
+        let mask = self
+            .mask
+            .as_mut()
+            .map(|(kind, mask)| (*kind, mask.read(place, &mut white)));
+        blend_blocks(
+            self.mode,
+            self.opacity,
+            &shifted[..count],
+            mask,
+            covers,
+            onto,
+        );
     }
 }
 

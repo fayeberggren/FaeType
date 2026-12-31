@@ -3483,3 +3483,141 @@ fn stream_fill_matches_plan_work_for_shaped_fills() {
         assert_eq!(stream_work.spent, expected_fill_work);
     }
 }
+
+#[test]
+fn simd_offset_colormatrix_and_arithmetic_match_exact_semantics() {
+    use filter::{Input, Kind, Operator};
+
+    // 1. Flat-row integer offset: normal, negative, huge offsets, 0×0 and 1×1.
+    let src: Vec<u8> = (0..(4 * 3 * 4)).map(|i| i as u8).collect();
+    let mut dst = vec![99u8; src.len()];
+    filter::offset_flat_rgba(&src, &mut dst, 4, 3, 2, 1);
+    assert_eq!(&dst[..16], &[0; 16]);
+    assert_eq!(&dst[16..24], &[0; 8]);
+    assert_eq!(&dst[24..32], &src[0..8]);
+    filter::offset_flat_rgba(&src, &mut dst, 4, 3, -2, -1);
+    assert_eq!(&dst[0..8], &src[24..32]);
+    assert_eq!(&dst[8..16], &[0; 8]);
+    filter::offset_flat_rgba(&src, &mut dst, 4, 3, i32::MAX, i32::MIN);
+    assert!(dst.iter().all(|&b| b == 0));
+    let mut empty = Vec::new();
+    filter::offset_flat_rgba(&[], &mut empty, 0, 0, 5, -5);
+    let mut one = [0u8; 4];
+    filter::offset_flat_rgba(&[1, 2, 3, 4], &mut one, 1, 1, 0, 0);
+    assert_eq!(one, [1, 2, 3, 4]);
+
+    // 2. ColorMatrix across AlphaScale (including >1), Commutes, General, and non-finite entries.
+    let alpha_scale_hi = {
+        let mut m = [0.0f32; 20];
+        m[18] = 127.0;
+        m
+    };
+    let alpha_scale_lo = {
+        let mut m = [0.0f32; 20];
+        m[18] = 0.25;
+        m
+    };
+    let saturate = [
+        0.513, 0.431, 0.056, 0.0, 0.0, 0.130, 0.814, 0.056, 0.0, 0.0, 0.130, 0.431, 0.439, 0.0,
+        0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
+    let general_bias = [
+        0.6, 0.2, 0.1, 0.1, 0.05, 0.1, 0.7, 0.1, 0.0, -0.02, 0.1, 0.1, 0.8, 0.2, 0.01, 0.0, 0.0,
+        0.0, 0.9, 0.1,
+    ];
+    let non_finite = {
+        let mut m = saturate;
+        m[4] = f32::NAN;
+        m[19] = f32::NEG_INFINITY;
+        m
+    };
+    for space in [Space::Srgb, Space::Linear] {
+        for (is_non_finite, matrix) in [
+            (false, alpha_scale_hi),
+            (false, alpha_scale_lo),
+            (false, saturate),
+            (false, general_bias),
+            (true, non_finite),
+        ] {
+            let mut f = square_filter(
+                32,
+                vec![Kind::ColorMatrix {
+                    input: Input::Source,
+                    matrix,
+                }],
+            );
+            f.primitives[0].space = space;
+            let ops = [
+                Op::Push(Group {
+                    filter: Some(Arc::new(f)),
+                    ..Group::new(Mode::SourceOver)
+                }),
+                Op::Fill {
+                    shape: Some(rectangle(2.0, 2.0, 26.0, 26.0)),
+                    paint: Paint::Solid([0.8, 0.3, 0.2, 0.6]),
+                },
+                Op::Pop,
+            ];
+            let pic = run(&ops, 32, 32, space);
+            assert_eq!((pic.width, pic.height), (32, 32));
+            if is_non_finite {
+                assert!(pic.pixels.iter().all(|&b| b == 0));
+            } else {
+                assert!(pic.pixels.chunks_exact(4).any(|px| px[3] > 0));
+            }
+        }
+    }
+
+    // 3. Composite(Arithmetic) preserves alpha >= premultiplied RGB (in sRGB-encoded
+    // atlas form, rgb <= srgb_encode(alpha)) and matches the exact formula.
+    let mut f_arith = square_filter(
+        32,
+        vec![
+            Kind::Flood {
+                color: [0.9, 0.2, 0.1, 0.8],
+            },
+            Kind::Composite {
+                input: Input::Source,
+                input2: Input::Result(0),
+                operator: Operator::Arithmetic([0.5, 0.7, 0.6, 0.1]),
+            },
+        ],
+    );
+    f_arith.primitives[1].space = Space::Srgb;
+    let ops = [
+        Op::Push(Group {
+            filter: Some(Arc::new(f_arith)),
+            ..Group::new(Mode::SourceOver)
+        }),
+        Op::Fill {
+            shape: Some(rectangle(4.0, 4.0, 28.0, 28.0)),
+            paint: Paint::Solid([0.2, 0.7, 0.9, 0.5]),
+        },
+        Op::Pop,
+    ];
+    let pic = run(&ops, 32, 32, Space::Srgb);
+    let exp_a = (0.5f32 * 0.5 * 0.8 + 0.7 * 0.5 + 0.6 * 0.8 + 0.1).clamp(0.0, 1.0);
+    let exp_r = (0.5f32 * 0.1 * 0.72 + 0.7 * 0.1 + 0.6 * 0.72 + 0.1).clamp(0.0, exp_a);
+    let enc = |c: f32, a: f32| {
+        let s = crate::image::color::srgb_decode(f64::from(c / a)) * f64::from(a);
+        (crate::image::color::srgb_encode(s) * 255.0).round() as u8
+    };
+    let center = &pic.pixels[(16 * 32 + 16) * 4..][..4];
+    assert!(
+        center[3].abs_diff((exp_a * 255.0).round() as u8) <= 1,
+        "center={center:?}"
+    );
+    assert!(
+        center[0].abs_diff(enc(exp_r, exp_a)) <= 1,
+        "center={center:?}"
+    );
+    for px in pic.pixels.chunks_exact(4) {
+        let a_lin = f64::from(px[3]) / 255.0;
+        let max_enc = ((crate::image::color::srgb_encode(a_lin) * 255.0).ceil() as u8)
+            .saturating_add(1);
+        assert!(
+            px[0] <= max_enc && px[1] <= max_enc && px[2] <= max_enc,
+            "px={px:?} max_enc={max_enc}"
+        );
+    }
+}

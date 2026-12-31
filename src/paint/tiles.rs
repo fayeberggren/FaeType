@@ -157,7 +157,7 @@ pub(super) fn holds(bounds: &Bounds, [x, y]: Place) -> bool {
 /// Has `covers` be 255 for each pixel of a tile that lies in `bounds`, 0 for the
 /// others. O(1).
 #[inline(always)]
-fn within(bounds: &Bounds, [x, y]: Place, covers: &mut Covers) {
+pub(super) fn within(bounds: &Bounds, [x, y]: Place, covers: &mut Covers) {
     let (left, top) = (x * ACROSS, y * ROWS as i32);
     let mut own = [[0; LANES]; COLUMNS];
     for (i, cover) in own.as_flattened_mut().iter_mut().enumerate() {
@@ -958,16 +958,12 @@ fn level(out: &mut [u8], pixel: [u8; 4], form: Form) {
 /// The eight values from `skip` of `a` into `b` (1 to 7). O(1).
 #[inline(always)]
 fn join(a: &[f32; LANES], b: &[f32; LANES], skip: usize) -> [f32; LANES] {
-    match skip {
-        1 => [a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0]],
-        2 => [a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1]],
-        3 => [a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2]],
-        4 => [a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3]],
-        5 => [a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4]],
-        6 => [a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5]],
-        7 => [a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6]],
-        _ => *a,
-    }
+    let mut both = [0.0f32; 2 * LANES];
+    both[..LANES].copy_from_slice(a);
+    both[LANES..].copy_from_slice(b);
+    let mut out = [0.0f32; LANES];
+    out.copy_from_slice(&both[skip & (LANES - 1)..][..LANES]);
+    out
 }
 
 /// What [`Tiles::settle`] does.

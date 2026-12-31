@@ -45,6 +45,8 @@ use super::pixels::{Block, CLEAR, LANES, lanes, worked};
 use super::plan::painted;
 use super::tiles::{COLUMNS, Pixels, Place, ROWS, Tiles, places};
 use super::{BAND, Bounds, Color, Error, Pixel, Space, fraction, premultiply};
+#[cfg(target_arch = "x86_64")]
+use crate::simd::Level;
 use crate::simd::{Kernel, Task};
 
 /// A filter in device pixels.
@@ -336,6 +338,8 @@ enum Does<'a> {
     Tint(Pixel),
     /// The first onto the second.
     Onto(Mode),
+    /// A single read copied/shifted without blending or clamping.
+    Move,
     /// `feComposite`'s arithmetic operator of both.
     Arithmetic([f32; 4]),
     Matrix(&'a [f32; 20]),
@@ -435,6 +439,27 @@ impl<'a> Flow<'a> {
         } else {
             source.window
         }
+    }
+
+    /// If this flow is solely a whole-pixel move of its source (same space,
+    /// full colour, no blur or other primitives), returns `(offset, window)`.
+    /// O(1).
+    pub(super) fn direct_move(&self) -> Option<([i32; 2], Bounds)> {
+        if self.nodes.len() != 2 {
+            return None;
+        }
+        let (src, dst) = (&self.nodes[0], &self.nodes[1]);
+        if !matches!(src.does, Does::Source) || !matches!(dst.does, Does::Move) {
+            return None;
+        }
+        if dst.space != src.space || dst.reads.len() != 1 {
+            return None;
+        }
+        let read = self.reads[dst.reads.start];
+        if read.image != Some(0) || read.alpha {
+            return None;
+        }
+        Some((read.by, dst.window))
     }
 
     /// The most bytes that its images take, and its blurs work in, with all rows of the
@@ -655,7 +680,7 @@ impl<'a> Making<'a> {
             return None;
         }
         if let Some(by) = whole(offset) {
-            return Some(self.node(target, space, Does::Merge, &[Read { by, ..read }]));
+            return Some(self.node(target, space, Does::Move, &[Read { by, ..read }]));
         }
         let reads: Vec<Read> = steps(offset).map(|(by, _)| Read { by, ..read }).collect();
         let shares = steps(offset).map(|(_, share)| share).collect();
@@ -731,6 +756,47 @@ impl<'a> Running<'a> {
         }
     }
 
+    /// Draws the source image of a pure whole-pixel move flow for `rows`,
+    /// returning `(source_tiles, by, moved_window)`. Skips allocating and
+    /// populating the intermediate offset tile layer. O(p) for the p pixels drawn.
+    pub(super) fn run_direct_move(
+        &mut self,
+        flow: &Flow<'a>,
+        rows: Range<i32>,
+        whole: bool,
+        mut draw: impl FnMut(&mut Tiles<'a>, Bounds) -> Result<(), Error>,
+    ) -> Result<Option<(&mut Tiles<'a>, [i32; 2], Bounds)>, Error> {
+        let Some((by, moved_window)) = flow.direct_move() else {
+            return Ok(None);
+        };
+        let src = &flow.nodes[0];
+        let side = super::tiles::ROWS as i64;
+        let start_y = (i64::from(rows.start) - i64::from(by[1]))
+            .div_euclid(side)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let end_y = if whole {
+            i32::MAX
+        } else {
+            (i64::from(rows.end) - i64::from(by[1])).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32
+        };
+        let new = self.images[0].flow(start_y, end_y);
+        self.ends[0] = self.images[0].down_end();
+        if !new.is_empty() {
+            let part = Bounds {
+                y0: src.window.y0.max(new.start * super::tiles::ROWS as i32),
+                y1: src
+                    .window
+                    .y1
+                    .min(new.end.saturating_mul(super::tiles::ROWS as i32)),
+                ..src.window
+            };
+            draw(&mut self.images[0], part)?;
+            self.images[0].settle(new);
+        }
+        Ok(Some((&mut self.images[0], by, moved_window)))
+    }
+
     /// The result of `flow` in `rows`, past those it was asked for before. `draw` draws
     /// the group's content on its image in the rows it is given, all of them at once if
     /// `whole`. O(p) for the p pixels that the images make on the way there, and for the
@@ -795,7 +861,9 @@ impl<'a> Running<'a> {
                         draw(image, part)?;
                         image.settle(new);
                     } else {
-                        Kernel::chosen().run(Points {
+                        let kernel = Kernel::chosen();
+                        kernel.run(Points {
+                            kernel,
                             node,
                             reads,
                             before,
@@ -842,6 +910,7 @@ impl<'a> Running<'a> {
 /// Makes the tiles of an image that has its pixels of those of others alone. O(p r)
 /// for their p pixels and r reads.
 struct Points<'r, 'a> {
+    kernel: Kernel,
     node: &'r Node<'a>,
     reads: &'r [Read],
     before: &'r [Tiles<'a>],
@@ -906,21 +975,23 @@ impl Points<'_, '_> {
                     own[i] = above[i & (above.len() - 1)].onto(below, *mode);
                 }
             }
+            Does::Move => {
+                let from = self.reads[0].look(self.before, place, first);
+                own[..from.len()].copy_from_slice(from);
+                return from.len();
+            }
             Does::Arithmetic(k) => {
                 let above = self.reads[0].look(self.before, place, first);
                 let below = self.reads[1].look(self.before, place, second);
                 count = above.len().max(below.len());
-                for i in 0..count {
-                    let below = &below[i & (below.len() - 1)];
-                    own[i] = above[i & (above.len() - 1)].zip(below, |s, d| arithmetic(*k, s, d));
-                }
+                arithmetic_tile(self.kernel, above, below, own, count, *k);
+                return count;
             }
             Does::Matrix(matrix) => {
                 let from = self.reads[0].look(self.before, place, first);
                 count = from.len();
-                for i in 0..count {
-                    own[i] = from[i].map(|p| color_matrix(matrix, p));
-                }
+                color_matrix_tile(self.kernel, from, own, count, matrix);
+                return count;
             }
             Does::Tint(color) => {
                 let from = self.reads[0].look(self.before, place, first);
@@ -1044,6 +1115,684 @@ fn arithmetic(k: [f32; 4], i1: [f32; 4], i2: [f32; 4]) -> [f32; 4] {
         out[c] = out[c].min(out[3]);
     }
     out
+}
+
+/// Whether AVX-512F, AVX-512BW, and AVX-512VL are available on this CPU. O(1).
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[inline(always)]
+fn has_avx512() -> bool {
+    static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+    })
+}
+
+/// Whether `kernel` may dispatch to AVX-512F/BW/VL fast paths (respects
+/// `Kernel::choose` so lower-kernel tests never jump to AVX-512, and compiles
+/// out on Rust 1.88 where AVX-512 intrinsics are unstable). O(1).
+#[inline(always)]
+pub(super) fn use_avx512_for(kernel: Kernel) -> bool {
+    #[cfg(all(target_arch = "x86_64", has_avx512))]
+    {
+        matches!(kernel.level(), Level::Avx2) && has_avx512()
+    }
+    #[cfg(not(all(target_arch = "x86_64", has_avx512)))]
+    {
+        let _ = kernel;
+        false
+    }
+}
+
+/// Algebraic classification of a 4×5 `feColorMatrix` for zero-divide fast paths.
+#[derive(Clone, Copy, Debug)]
+enum MatrixKind {
+    /// RGB rows are all 0 and alpha row is `m[18] * a`. Zero divides, zero RGB work.
+    AlphaScale(f32),
+    /// RGB rows depend only on RGB and `a_out = m[18] * a_in` with `0 <= m[18] <= 1`:
+    /// `M_rgb * (a * C) * m[18] = (m[18] * a) * (M_rgb * C)`. Zero divides.
+    Commutes { rgb: [f32; 9], a_scale: f32 },
+    /// General 4×5 unpremultiplied colour matrix.
+    General,
+}
+
+impl MatrixKind {
+    /// Classifies `m` in O(1), guarding against non-finite entries so `0 * Inf`
+    /// and `NaN` semantics match the scalar reference.
+    #[inline(always)]
+    fn classify(m: &[f32; 20]) -> Self {
+        if !m.iter().all(|v| v.is_finite()) {
+            return MatrixKind::General;
+        }
+        let alpha_only = m[15] == 0.0 && m[16] == 0.0 && m[17] == 0.0 && m[19] == 0.0;
+        let rgb_no_ab = m[3] == 0.0
+            && m[4] == 0.0
+            && m[8] == 0.0
+            && m[9] == 0.0
+            && m[13] == 0.0
+            && m[14] == 0.0;
+        if !(alpha_only && rgb_no_ab) {
+            return MatrixKind::General;
+        }
+        if m[0] == 0.0
+            && m[1] == 0.0
+            && m[2] == 0.0
+            && m[5] == 0.0
+            && m[6] == 0.0
+            && m[7] == 0.0
+            && m[10] == 0.0
+            && m[11] == 0.0
+            && m[12] == 0.0
+        {
+            return MatrixKind::AlphaScale(m[18]);
+        }
+        if m[18] == 0.0 {
+            return MatrixKind::AlphaScale(0.0);
+        }
+        if m[18] > 0.0 && m[18] <= 1.0 {
+            let s = m[18];
+            return MatrixKind::Commutes {
+                rgb: [
+                    m[0] * s,
+                    m[1] * s,
+                    m[2] * s,
+                    m[5] * s,
+                    m[6] * s,
+                    m[7] * s,
+                    m[10] * s,
+                    m[11] * s,
+                    m[12] * s,
+                ],
+                a_scale: s,
+            };
+        }
+        MatrixKind::General
+    }
+}
+
+/// Applies `feComposite` arithmetic across `count` blocks of a tile,
+/// dispatching to AVX-512, AVX2, or the inline lane fallback. O(count × LANES).
+#[inline(always)]
+fn arithmetic_tile(
+    kernel: Kernel,
+    above: &[Block],
+    below: &[Block],
+    own: &mut Pixels,
+    count: usize,
+    k: [f32; 4],
+) {
+    #[cfg(all(target_arch = "x86_64", has_avx512))]
+    if use_avx512_for(kernel) {
+        // SAFETY: `use_avx512_for` verified AVX-512F/BW/VL and AVX2 kernel selection.
+        unsafe { arithmetic_tile_avx512(above, below, own, count, k) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(kernel.level(), Level::Avx2) {
+        // SAFETY: `Level::Avx2` is constructed only when AVX2 is detected.
+        unsafe { arithmetic_tile_avx2(above, below, own, count, k) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernel;
+    let (amask, bmask) = (above.len() - 1, below.len() - 1);
+    for i in 0..count {
+        let s = &above[i & amask].0;
+        let d = &below[i & bmask].0;
+        let a =
+            lanes(|l| fraction(k[0] * s[3][l] * d[3][l] + k[1] * s[3][l] + k[2] * d[3][l] + k[3]));
+        let r = lanes(|l| {
+            fraction(k[0] * s[0][l] * d[0][l] + k[1] * s[0][l] + k[2] * d[0][l] + k[3]).min(a[l])
+        });
+        let g = lanes(|l| {
+            fraction(k[0] * s[1][l] * d[1][l] + k[1] * s[1][l] + k[2] * d[1][l] + k[3]).min(a[l])
+        });
+        let b = lanes(|l| {
+            fraction(k[0] * s[2][l] * d[2][l] + k[1] * s[2][l] + k[2] * d[2][l] + k[3]).min(a[l])
+        });
+        own[i] = Block([r, g, b, a]);
+    }
+}
+
+/// AVX-512 16-wide `feComposite` arithmetic over 2 blocks per ZMM. O(count × LANES).
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+unsafe fn arithmetic_tile_avx512(
+    above: &[Block],
+    below: &[Block],
+    own: &mut Pixels,
+    count: usize,
+    k: [f32; 4],
+) {
+    use std::arch::x86_64::*;
+    let vk0 = _mm512_set1_ps(k[0]);
+    let vk1 = _mm512_set1_ps(k[1]);
+    let vk2 = _mm512_set1_ps(k[2]);
+    let vk3 = _mm512_set1_ps(k[3]);
+    let zero = _mm512_setzero_ps();
+    let one = _mm512_set1_ps(1.0);
+    let (amask, bmask) = (above.len() - 1, below.len() - 1);
+    let mut i = 0usize;
+    while i + 2 <= count {
+        // SAFETY: `i + 1 < count <= own.len()`, masked indices stay in bounds of `above`/`below`.
+        unsafe {
+            let s0 = &above[i & amask].0;
+            let s1 = &above[(i + 1) & amask].0;
+            let d0 = &below[i & bmask].0;
+            let d1 = &below[(i + 1) & bmask].0;
+            let sa = _mm512_insertf32x8::<1>(
+                _mm512_castps256_ps512(_mm256_loadu_ps(s0[3].as_ptr())),
+                _mm256_loadu_ps(s1[3].as_ptr()),
+            );
+            let da = _mm512_insertf32x8::<1>(
+                _mm512_castps256_ps512(_mm256_loadu_ps(d0[3].as_ptr())),
+                _mm256_loadu_ps(d1[3].as_ptr()),
+            );
+            let oa = _mm512_min_ps(
+                _mm512_max_ps(
+                    _mm512_add_ps(
+                        _mm512_add_ps(
+                            _mm512_mul_ps(vk0, _mm512_mul_ps(sa, da)),
+                            _mm512_mul_ps(vk1, sa),
+                        ),
+                        _mm512_add_ps(_mm512_mul_ps(vk2, da), vk3),
+                    ),
+                    zero,
+                ),
+                one,
+            );
+            _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), _mm512_castps512_ps256(oa));
+            _mm256_storeu_ps(
+                own[i + 1].0[3].as_mut_ptr(),
+                _mm512_extractf32x8_ps::<1>(oa),
+            );
+            for c in 0..3 {
+                let sc = _mm512_insertf32x8::<1>(
+                    _mm512_castps256_ps512(_mm256_loadu_ps(s0[c].as_ptr())),
+                    _mm256_loadu_ps(s1[c].as_ptr()),
+                );
+                let dc = _mm512_insertf32x8::<1>(
+                    _mm512_castps256_ps512(_mm256_loadu_ps(d0[c].as_ptr())),
+                    _mm256_loadu_ps(d1[c].as_ptr()),
+                );
+                let oc = _mm512_min_ps(
+                    _mm512_max_ps(
+                        _mm512_add_ps(
+                            _mm512_add_ps(
+                                _mm512_mul_ps(vk0, _mm512_mul_ps(sc, dc)),
+                                _mm512_mul_ps(vk1, sc),
+                            ),
+                            _mm512_add_ps(_mm512_mul_ps(vk2, dc), vk3),
+                        ),
+                        zero,
+                    ),
+                    oa,
+                );
+                _mm256_storeu_ps(own[i].0[c].as_mut_ptr(), _mm512_castps512_ps256(oc));
+                _mm256_storeu_ps(
+                    own[i + 1].0[c].as_mut_ptr(),
+                    _mm512_extractf32x8_ps::<1>(oc),
+                );
+            }
+        }
+        i += 2;
+    }
+    if i < count {
+        // SAFETY: `count == 1` tail uses AVX2 on the single remaining block.
+        unsafe {
+            arithmetic_tile_avx2(
+                &above[i & amask..=i & amask],
+                &below[i & bmask..=i & bmask],
+                &mut own[i..i + 1],
+                1,
+                k,
+            );
+        }
+    }
+}
+
+/// AVX2 8-wide `feComposite` arithmetic over 1 block per YMM. O(count × LANES).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn arithmetic_tile_avx2(
+    above: &[Block],
+    below: &[Block],
+    own: &mut [Block],
+    count: usize,
+    k: [f32; 4],
+) {
+    use std::arch::x86_64::*;
+    let vk0 = _mm256_set1_ps(k[0]);
+    let vk1 = _mm256_set1_ps(k[1]);
+    let vk2 = _mm256_set1_ps(k[2]);
+    let vk3 = _mm256_set1_ps(k[3]);
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let (amask, bmask) = (above.len() - 1, below.len() - 1);
+    for i in 0..count {
+        // SAFETY: `i < count <= own.len()`, masked indices stay in bounds of `above`/`below`.
+        unsafe {
+            let s = &above[i & amask].0;
+            let d = &below[i & bmask].0;
+            let sa = _mm256_loadu_ps(s[3].as_ptr());
+            let da = _mm256_loadu_ps(d[3].as_ptr());
+            let oa = _mm256_min_ps(
+                _mm256_max_ps(
+                    _mm256_add_ps(
+                        _mm256_add_ps(
+                            _mm256_mul_ps(vk0, _mm256_mul_ps(sa, da)),
+                            _mm256_mul_ps(vk1, sa),
+                        ),
+                        _mm256_add_ps(_mm256_mul_ps(vk2, da), vk3),
+                    ),
+                    zero,
+                ),
+                one,
+            );
+            _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), oa);
+            for c in 0..3 {
+                let sc = _mm256_loadu_ps(s[c].as_ptr());
+                let dc = _mm256_loadu_ps(d[c].as_ptr());
+                let oc = _mm256_min_ps(
+                    _mm256_max_ps(
+                        _mm256_add_ps(
+                            _mm256_add_ps(
+                                _mm256_mul_ps(vk0, _mm256_mul_ps(sc, dc)),
+                                _mm256_mul_ps(vk1, sc),
+                            ),
+                            _mm256_add_ps(_mm256_mul_ps(vk2, dc), vk3),
+                        ),
+                        zero,
+                    ),
+                    oa,
+                );
+                _mm256_storeu_ps(own[i].0[c].as_mut_ptr(), oc);
+            }
+        }
+    }
+}
+
+/// Applies `feColorMatrix` across `count` blocks of a tile, dispatching to
+/// zero-divide linear-commuting/alpha-scale fast paths and AVX-512 / AVX2 /
+/// scalar kernels. O(count × LANES).
+#[inline(always)]
+fn color_matrix_tile(
+    kernel: Kernel,
+    from: &[Block],
+    own: &mut Pixels,
+    count: usize,
+    m: &[f32; 20],
+) {
+    let kind = MatrixKind::classify(m);
+    #[cfg(all(target_arch = "x86_64", has_avx512))]
+    if use_avx512_for(kernel) {
+        // SAFETY: `use_avx512_for` verified AVX-512F/BW/VL and AVX2 kernel selection.
+        unsafe { color_matrix_tile_avx512(from, own, count, m, kind) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(kernel.level(), Level::Avx2) {
+        // SAFETY: `Level::Avx2` is constructed only when AVX2 is detected.
+        unsafe { color_matrix_tile_avx2(from, own, count, m, kind) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernel;
+    match kind {
+        MatrixKind::AlphaScale(s) => {
+            for i in 0..count {
+                let a = lanes(|l| fraction(from[i].0[3][l] * s));
+                own[i] = Block([[0.0; LANES], [0.0; LANES], [0.0; LANES], a]);
+            }
+        }
+        MatrixKind::Commutes { rgb, a_scale } => {
+            for i in 0..count {
+                let [r, g, b, a] = &from[i].0;
+                let oa = lanes(|l| fraction(a[l] * a_scale));
+                let or = lanes(|l| {
+                    (rgb[0] * r[l] + rgb[1] * g[l] + rgb[2] * b[l])
+                        .max(0.0)
+                        .min(oa[l])
+                });
+                let og = lanes(|l| {
+                    (rgb[3] * r[l] + rgb[4] * g[l] + rgb[5] * b[l])
+                        .max(0.0)
+                        .min(oa[l])
+                });
+                let ob = lanes(|l| {
+                    (rgb[6] * r[l] + rgb[7] * g[l] + rgb[8] * b[l])
+                        .max(0.0)
+                        .min(oa[l])
+                });
+                own[i] = Block([or, og, ob, oa]);
+            }
+        }
+        MatrixKind::General => {
+            for i in 0..count {
+                own[i] = from[i].map(|p| color_matrix(m, p));
+            }
+        }
+    }
+}
+
+/// AVX-512 16-wide `feColorMatrix` over 2 blocks per ZMM with zero-divide
+/// linear-commuting and alpha-scale fast paths. O(count × LANES).
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+unsafe fn color_matrix_tile_avx512(
+    from: &[Block],
+    own: &mut Pixels,
+    count: usize,
+    m: &[f32; 20],
+    kind: MatrixKind,
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_ps();
+    let one = _mm512_set1_ps(1.0);
+    let mut i = 0usize;
+    match kind {
+        MatrixKind::AlphaScale(s) => {
+            let vs = _mm512_set1_ps(s);
+            while i + 2 <= count {
+                // SAFETY: `i + 1 < count <= from.len().min(own.len())`.
+                unsafe {
+                    let a = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[3].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[3].as_ptr()),
+                    );
+                    let oa = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(a, vs), zero), one);
+                    for c in 0..3 {
+                        _mm256_storeu_ps(own[i].0[c].as_mut_ptr(), _mm256_setzero_ps());
+                        _mm256_storeu_ps(own[i + 1].0[c].as_mut_ptr(), _mm256_setzero_ps());
+                    }
+                    _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), _mm512_castps512_ps256(oa));
+                    _mm256_storeu_ps(
+                        own[i + 1].0[3].as_mut_ptr(),
+                        _mm512_extractf32x8_ps::<1>(oa),
+                    );
+                }
+                i += 2;
+            }
+        }
+        MatrixKind::Commutes { rgb, a_scale } => {
+            let v: [__m512; 9] = std::array::from_fn(|k| _mm512_set1_ps(rgb[k]));
+            let vs = _mm512_set1_ps(a_scale);
+            while i + 2 <= count {
+                // SAFETY: `i + 1 < count <= from.len().min(own.len())`.
+                unsafe {
+                    let r = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[0].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[0].as_ptr()),
+                    );
+                    let g = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[1].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[1].as_ptr()),
+                    );
+                    let b = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[2].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[2].as_ptr()),
+                    );
+                    let a = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[3].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[3].as_ptr()),
+                    );
+                    let oa = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(a, vs), zero), one);
+                    for row in 0..3 {
+                        let base = row * 3;
+                        let oc = _mm512_min_ps(
+                            _mm512_max_ps(
+                                _mm512_add_ps(
+                                    _mm512_add_ps(
+                                        _mm512_mul_ps(v[base], r),
+                                        _mm512_mul_ps(v[base + 1], g),
+                                    ),
+                                    _mm512_mul_ps(v[base + 2], b),
+                                ),
+                                zero,
+                            ),
+                            oa,
+                        );
+                        _mm256_storeu_ps(own[i].0[row].as_mut_ptr(), _mm512_castps512_ps256(oc));
+                        _mm256_storeu_ps(
+                            own[i + 1].0[row].as_mut_ptr(),
+                            _mm512_extractf32x8_ps::<1>(oc),
+                        );
+                    }
+                    _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), _mm512_castps512_ps256(oa));
+                    _mm256_storeu_ps(
+                        own[i + 1].0[3].as_mut_ptr(),
+                        _mm512_extractf32x8_ps::<1>(oa),
+                    );
+                }
+                i += 2;
+            }
+        }
+        MatrixKind::General => {
+            let vm: [__m512; 20] = std::array::from_fn(|k| _mm512_set1_ps(m[k]));
+            while i + 2 <= count {
+                // SAFETY: `i + 1 < count <= from.len().min(own.len())`.
+                unsafe {
+                    let pr = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[0].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[0].as_ptr()),
+                    );
+                    let pg = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[1].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[1].as_ptr()),
+                    );
+                    let pb = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[2].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[2].as_ptr()),
+                    );
+                    let a = _mm512_insertf32x8::<1>(
+                        _mm512_castps256_ps512(_mm256_loadu_ps(from[i].0[3].as_ptr())),
+                        _mm256_loadu_ps(from[i + 1].0[3].as_ptr()),
+                    );
+                    let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, zero);
+                    let inv_a = _mm512_maskz_div_ps(pos, one, a);
+                    let r = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(pr, inv_a), zero), one);
+                    let g = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(pg, inv_a), zero), one);
+                    let b = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(pb, inv_a), zero), one);
+                    let ca = _mm512_min_ps(_mm512_max_ps(a, zero), one);
+                    let oa = _mm512_min_ps(
+                        _mm512_max_ps(
+                            _mm512_add_ps(
+                                _mm512_add_ps(
+                                    _mm512_add_ps(
+                                        _mm512_mul_ps(vm[15], r),
+                                        _mm512_mul_ps(vm[16], g),
+                                    ),
+                                    _mm512_add_ps(
+                                        _mm512_mul_ps(vm[17], b),
+                                        _mm512_mul_ps(vm[18], ca),
+                                    ),
+                                ),
+                                vm[19],
+                            ),
+                            zero,
+                        ),
+                        one,
+                    );
+                    for row in 0..3 {
+                        let base = row * 5;
+                        let v = _mm512_add_ps(
+                            _mm512_add_ps(
+                                _mm512_add_ps(
+                                    _mm512_mul_ps(vm[base], r),
+                                    _mm512_mul_ps(vm[base + 1], g),
+                                ),
+                                _mm512_add_ps(
+                                    _mm512_mul_ps(vm[base + 2], b),
+                                    _mm512_mul_ps(vm[base + 3], ca),
+                                ),
+                            ),
+                            vm[base + 4],
+                        );
+                        let oc = _mm512_mul_ps(_mm512_min_ps(_mm512_max_ps(v, zero), one), oa);
+                        _mm256_storeu_ps(own[i].0[row].as_mut_ptr(), _mm512_castps512_ps256(oc));
+                        _mm256_storeu_ps(
+                            own[i + 1].0[row].as_mut_ptr(),
+                            _mm512_extractf32x8_ps::<1>(oc),
+                        );
+                    }
+                    _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), _mm512_castps512_ps256(oa));
+                    _mm256_storeu_ps(
+                        own[i + 1].0[3].as_mut_ptr(),
+                        _mm512_extractf32x8_ps::<1>(oa),
+                    );
+                }
+                i += 2;
+            }
+        }
+    }
+    if i < count {
+        // SAFETY: `count == 1` tail uses AVX2 on the single remaining block.
+        unsafe { color_matrix_tile_avx2(&from[i..i + 1], &mut own[i..i + 1], 1, m, kind) };
+    }
+}
+
+/// AVX2 8-wide `feColorMatrix` over 1 block per YMM with zero-divide
+/// linear-commuting and alpha-scale fast paths. O(count × LANES).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn color_matrix_tile_avx2(
+    from: &[Block],
+    own: &mut [Block],
+    count: usize,
+    m: &[f32; 20],
+    kind: MatrixKind,
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    match kind {
+        MatrixKind::AlphaScale(s) => {
+            let vs = _mm256_set1_ps(s);
+            for i in 0..count {
+                // SAFETY: `i < count <= from.len().min(own.len())`.
+                unsafe {
+                    let a = _mm256_loadu_ps(from[i].0[3].as_ptr());
+                    let oa = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(a, vs), zero), one);
+                    for c in 0..3 {
+                        _mm256_storeu_ps(own[i].0[c].as_mut_ptr(), zero);
+                    }
+                    _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), oa);
+                }
+            }
+        }
+        MatrixKind::Commutes { rgb, a_scale } => {
+            let v: [__m256; 9] = std::array::from_fn(|k| _mm256_set1_ps(rgb[k]));
+            let vs = _mm256_set1_ps(a_scale);
+            for i in 0..count {
+                // SAFETY: `i < count <= from.len().min(own.len())`.
+                unsafe {
+                    let r = _mm256_loadu_ps(from[i].0[0].as_ptr());
+                    let g = _mm256_loadu_ps(from[i].0[1].as_ptr());
+                    let b = _mm256_loadu_ps(from[i].0[2].as_ptr());
+                    let a = _mm256_loadu_ps(from[i].0[3].as_ptr());
+                    let oa = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(a, vs), zero), one);
+                    for row in 0..3 {
+                        let base = row * 3;
+                        let oc = _mm256_min_ps(
+                            _mm256_max_ps(
+                                _mm256_add_ps(
+                                    _mm256_add_ps(
+                                        _mm256_mul_ps(v[base], r),
+                                        _mm256_mul_ps(v[base + 1], g),
+                                    ),
+                                    _mm256_mul_ps(v[base + 2], b),
+                                ),
+                                zero,
+                            ),
+                            oa,
+                        );
+                        _mm256_storeu_ps(own[i].0[row].as_mut_ptr(), oc);
+                    }
+                    _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), oa);
+                }
+            }
+        }
+        MatrixKind::General => {
+            let vm: [__m256; 20] = std::array::from_fn(|k| _mm256_set1_ps(m[k]));
+            for i in 0..count {
+                // SAFETY: `i < count <= from.len().min(own.len())`.
+                unsafe {
+                    let pr = _mm256_loadu_ps(from[i].0[0].as_ptr());
+                    let pg = _mm256_loadu_ps(from[i].0[1].as_ptr());
+                    let pb = _mm256_loadu_ps(from[i].0[2].as_ptr());
+                    let a = _mm256_loadu_ps(from[i].0[3].as_ptr());
+                    let pos = _mm256_cmp_ps::<_CMP_GT_OQ>(a, zero);
+                    let inv_a = _mm256_and_ps(pos, _mm256_div_ps(one, a));
+                    let r = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(pr, inv_a), zero), one);
+                    let g = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(pg, inv_a), zero), one);
+                    let b = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(pb, inv_a), zero), one);
+                    let ca = _mm256_min_ps(_mm256_max_ps(a, zero), one);
+                    let oa = _mm256_min_ps(
+                        _mm256_max_ps(
+                            _mm256_add_ps(
+                                _mm256_add_ps(
+                                    _mm256_add_ps(
+                                        _mm256_mul_ps(vm[15], r),
+                                        _mm256_mul_ps(vm[16], g),
+                                    ),
+                                    _mm256_add_ps(
+                                        _mm256_mul_ps(vm[17], b),
+                                        _mm256_mul_ps(vm[18], ca),
+                                    ),
+                                ),
+                                vm[19],
+                            ),
+                            zero,
+                        ),
+                        one,
+                    );
+                    for row in 0..3 {
+                        let base = row * 5;
+                        let v = _mm256_add_ps(
+                            _mm256_add_ps(
+                                _mm256_add_ps(
+                                    _mm256_mul_ps(vm[base], r),
+                                    _mm256_mul_ps(vm[base + 1], g),
+                                ),
+                                _mm256_add_ps(
+                                    _mm256_mul_ps(vm[base + 2], b),
+                                    _mm256_mul_ps(vm[base + 3], ca),
+                                ),
+                            ),
+                            vm[base + 4],
+                        );
+                        let oc = _mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(v, zero), one), oa);
+                        _mm256_storeu_ps(own[i].0[row].as_mut_ptr(), oc);
+                    }
+                    _mm256_storeu_ps(own[i].0[3].as_mut_ptr(), oa);
+                }
+            }
+        }
+    }
+}
+
+/// Flat-row integer `feOffset` over RGBA8 rows: single row `memcpy` with zero
+/// tile shifts or blending. O(w × h).
+#[cfg(test)]
+pub(super) fn offset_flat_rgba(src: &[u8], dst: &mut [u8], w: usize, h: usize, dx: i32, dy: i32) {
+    dst.fill(0);
+    let rb = w * 4;
+    let x_dst0 = dx.max(0) as usize;
+    let x_src0 = (-dx).max(0) as usize;
+    let copy_px = w.saturating_sub(dx.unsigned_abs() as usize);
+    if copy_px == 0 {
+        return;
+    }
+    let copy_bytes = copy_px * 4;
+    let y_dst0 = dy.max(0) as usize;
+    let y_src0 = (-dy).max(0) as usize;
+    let copy_rows = h.saturating_sub(dy.unsigned_abs() as usize);
+    for r in 0..copy_rows {
+        let s = (y_src0 + r) * rb + x_src0 * 4;
+        let d = (y_dst0 + r) * rb + x_dst0 * 4;
+        dst[d..d + copy_bytes].copy_from_slice(&src[s..s + copy_bytes]);
+    }
 }
 
 /// `matrix` applied to the unpremultiplied colour of `p`, each component
