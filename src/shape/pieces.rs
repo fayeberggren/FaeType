@@ -102,30 +102,44 @@ fn unpack_fast_apart(v: u16) -> (bool, i16) {
     (flag, sum)
 }
 
-/// Resolves the link between unmasked pieces `prev` and `b` for read-only assembly, consulting
-/// `fast_links` when in bounds and falling back to `links` / `link_of_sides` otherwise. O(1).
+/// Resolves a non-`Apart` (`>= 0x8000`) `fast_links` slot. Kept inline because `Joined`
+/// ligatures/conjuncts/ZWJ sequences are frequent in Devanagari, Thai, and Emoji. O(1).
 #[inline(always)]
-fn resolve_link_read(pieces: &Pieces, prev: usize, b: usize) -> Option<Link> {
-    let dim = usize::from(pieces.fast_dim);
-    if prev < dim && b < dim {
-        let v = pieces.fast_links[prev * dim + b];
-        return match v {
-            0x0000..=0x7FFF => {
+fn resolve_fast_slow(pieces: &Pieces, prev_raw: Number, b_raw: Number, v: u16) -> Option<Link> {
+    match v {
+        FAST_SIDE => Some(APART),
+        FAST_UNKNOWN => pieces.link_of_sides(prev_raw, b_raw),
+        FAST_SPILL => pieces.links.get(key(prev_raw, b_raw)).map(Link::read),
+        v => Some(Link::Joined(v & 0x7FFF)),
+    }
+}
+
+/// Resolves the link between pieces `prev_raw` and `b_raw` for read-only assembly, checking
+/// `fast_links` via power-of-two shift when in bounds and `SHUT` before `links` otherwise. O(1).
+#[inline(always)]
+fn resolve_link_read(pieces: &Pieces, prev_raw: Number, b_raw: Number) -> Option<Link> {
+    let shift = pieces.fast_shift;
+    if shift != 0 {
+        let dim = 1usize << shift;
+        let prev = usize::from(prev_raw & !SHUT);
+        let b = usize::from(b_raw & !SHUT);
+        if (prev | b) < dim {
+            let v = pieces.fast_links[(prev << shift) | b];
+            if v < 0x8000 {
                 let (flag, sum) = unpack_fast_apart(v);
-                Some(Link::Apart { flag, sum })
+                return Some(Link::Apart { flag, sum });
             }
-            FAST_SIDE => Some(APART),
-            FAST_UNKNOWN => pieces.link_of_sides(prev as Number, b as Number),
-            FAST_SPILL => pieces
-                .links
-                .get(key(prev as Number, b as Number))
-                .map(Link::read),
-            v => Some(Link::Joined(v & 0x7FFF)),
-        };
+            return resolve_fast_slow(pieces, prev_raw, b_raw, v);
+        }
+    }
+    if prev_raw & b_raw & SHUT != 0 {
+        return Some(APART);
     }
     pieces
-        .link_ledger(prev as Number, b as Number)
-        .or_else(|| pieces.link_of_sides(prev as Number, b as Number))
+        .links
+        .get(key(prev_raw, b_raw))
+        .map(Link::read)
+        .or_else(|| pieces.link_of_sides(prev_raw, b_raw))
 }
 
 /// Fast read-only assembly of `asked` from already-known `pieces`. Returns `None` if any piece
@@ -148,7 +162,7 @@ pub(super) fn put_together_read(
     let rtl = dir == Direction::RightToLeft;
     let down = dir.is_vertical();
     let ends = asked.recipe.kern && rtl;
-    if pieces.fast_dim != 0 && !down && !has_forms(asked.recipe, run) {
+    if pieces.fast_shift != 0 && !down && !has_forms(asked.recipe, run) {
         if rtl && text.len() <= 64 {
             match put_read_rtl_stack(text, pieces, ends) {
                 FastRead::Done(glyphs) => return Some(glyphs),
@@ -198,11 +212,13 @@ fn estimate_glyphs(len: usize, first: u8) -> usize {
 /// indirection for inline pieces, and the post-loop `glyphs.reverse()`. O(characters).
 fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
     const CAP: usize = 32;
-    let dim = usize::from(pieces.fast_dim);
+    let shift = pieces.fast_shift;
+    let dim = 1usize << shift;
     let fast = &pieces.fast_links;
     let list = &pieces.list;
     let mut buf: [MaybeUninit<ShapedGlyph>; CAP] = [const { MaybeUninit::uninit() }; CAP];
     let mut cursor = CAP;
+    let mut prev_raw = EDGE;
     let mut prev = usize::from(EDGE);
     let mut first_glyph = true;
 
@@ -212,28 +228,18 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         if b == 0 {
             return FastRead::Miss;
         }
-        let link = if prev < dim && b < dim {
-            match fast[prev * dim + b] {
-                0x0000..=0x7FFF => {
-                    let (flag, sum) = unpack_fast_apart(fast[prev * dim + b]);
-                    Link::Apart { flag, sum }
-                }
-                FAST_SIDE => APART,
-                FAST_UNKNOWN => match pieces.link_of_sides(prev as Number, b as Number) {
-                    Some(link) => link,
-                    None => return FastRead::Miss,
-                },
-                FAST_SPILL => match pieces.links.get(key(prev as Number, b as Number)) {
-                    Some(value) => Link::read(value),
-                    None => return FastRead::Miss,
-                },
-                _ => return FastRead::Fallback,
-            }
+        if (prev | b) >= dim {
+            return FastRead::Fallback;
+        }
+        let v = fast[(prev << shift) | b];
+        let (flag, sum) = if v < 0x8000 {
+            unpack_fast_apart(v)
         } else {
-            return FastRead::Fallback;
-        };
-        let Link::Apart { flag, sum } = link else {
-            return FastRead::Fallback;
+            match resolve_fast_slow(pieces, prev_raw, b_raw, v) {
+                Some(Link::Apart { flag, sum }) => (flag, sum),
+                Some(Link::Joined(_)) => return FastRead::Fallback,
+                None => return FastRead::Miss,
+            }
         };
         let piece = list[b];
         if !piece.is_known() {
@@ -263,13 +269,13 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
             unsafe_to_break: flag,
         });
         first_glyph = false;
+        prev_raw = b_raw;
         prev = b;
     }
 
     // Always check `(prev, EDGE)` for `Link::Joined` at run end (e.g. `Row::note`, `shrink-last`,
     // USE `fina`); apply end kerning only when `ends` is true.
-    let end_edge = usize::from(EDGE);
-    match resolve_link_read(pieces, prev, end_edge) {
+    match resolve_link_read(pieces, prev_raw, EDGE) {
         Some(Link::Joined(_)) => return FastRead::Fallback,
         None if ends => return FastRead::Miss,
         Some(Link::Apart { sum, .. }) if ends && sum != 0 && !first_glyph => {
@@ -303,86 +309,166 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
     FastRead::Done(out)
 }
 
-/// 1-piece delayed-emit fast path for LTR settled non-joining horizontal runs.
-/// Handles `fast_links` hits in one 16-bit L1d load, out-of-bounds indices via `links`/sides,
-/// `Link::Joined` ligatures inline without discarding `out`, and `(cur, EDGE)` at run end.
-/// O(characters + glyphs).
+/// Branch-minimal 1-piece delayed-emit fast path for LTR settled non-joining horizontal runs.
+/// Straight-line `Apart` hits in `fast_links` take one shift + one 16-bit L1d load with zero
+/// `Option`/`leads`/`EDGE` checks; `Joined`, out-of-bounds, and side links stay inline without
+/// discarding `out`. O(characters + glyphs).
 fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
+    let shift = pieces.fast_shift;
+    let dim = 1usize << shift;
+    let fast = &pieces.fast_links;
     let list = &pieces.list;
+
+    let mut chars = text.char_indices();
+    let Some((mut cur_at, first_ch)) = chars.next() else {
+        return Some(Vec::new());
+    };
+    let mut cur_raw = pieces.letters.get(u32::from(first_ch));
+    let mut cur = usize::from(cur_raw & !SHUT);
+    if cur == 0 {
+        return None;
+    }
+    let mut before_raw = EDGE;
+    let mut cur_grown = false;
+    let mut cur_entry: u16 = match resolve_link_read(pieces, EDGE, cur_raw) {
+        Some(Link::Apart { flag, sum }) => pack_fast(Link::Apart { flag, sum }.value()),
+        Some(Link::Joined(joined)) => {
+            before_raw = 0;
+            cur_raw = joined;
+            cur = usize::from(joined & !SHUT);
+            cur_grown = true;
+            0
+        }
+        // `(EDGE, first_ch)` may be unknown until `first_ch` joins with following letters
+        // (e.g., Devanagari conjuncts, Emoji ZWJ sequences).
+        None => FAST_UNKNOWN,
+    };
     let first = text.as_bytes()[0];
     let mut out: Vec<ShapedGlyph> = Vec::with_capacity(estimate_glyphs(text.len(), first));
-    let mut before = 0usize;
-    let mut cur = usize::from(EDGE);
-    let mut cur_at = 0usize;
-    let mut cur_grown = false;
-    let mut cur_link = Some(APART);
 
-    for (at, ch) in text.char_indices() {
+    for (at, ch) in chars {
         let b_raw = pieces.letters.get(u32::from(ch));
         let b = usize::from(b_raw & !SHUT);
         if b == 0 {
             return None;
         }
-        let ahead = if !cur_grown || list[cur].leads() {
-            resolve_link_read(pieces, cur, b)
-        } else {
-            None
-        };
+        // Hot straight-line path: un-grown `cur` and direct `Apart` hit in `fast_links`.
+        let mut ahead = None;
+        let mut resolved = false;
+        if !cur_grown && (cur | b) < dim {
+            let v = fast[(cur << shift) | b];
+            if v < 0x8000 && cur_entry < 0x8000 {
+                let piece = list[cur];
+                if !piece.is_known() {
+                    return None;
+                }
+                let (flag, sum) = unpack_fast_apart(cur_entry);
+                if sum != 0
+                    && let Some(last) = out.last_mut()
+                {
+                    last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
+                }
+                emit_piece(pieces, piece, cur_at as u32, flag, false, &mut out);
+                before_raw = cur_raw;
+                cur_raw = b_raw;
+                cur = b;
+                cur_at = at;
+                cur_entry = v;
+                continue;
+            }
+            ahead = if v < 0x8000 {
+                let (flag, sum) = unpack_fast_apart(v);
+                Some(Link::Apart { flag, sum })
+            } else {
+                resolve_fast_slow(pieces, cur_raw, b_raw, v)
+            };
+            resolved = true;
+        }
+        // General path: `cur_grown`, out-of-bounds `(cur | b) >= dim`, `Joined`, `FAST_SIDE`,
+        // `FAST_UNKNOWN`, or `FAST_SPILL` — handled inline without discarding `out`.
+        if !resolved && (!cur_grown || list[cur].leads()) {
+            ahead = resolve_link_read(pieces, cur_raw, b_raw);
+        }
         if let Some(Link::Joined(joined)) = ahead {
-            cur = usize::from(joined);
+            cur_raw = joined;
+            cur = usize::from(joined & !SHUT);
             cur_grown = true;
             continue;
         }
-        if cur != usize::from(EDGE) {
-            let piece = list[cur];
-            if !piece.is_known() {
-                return None;
-            }
-            let link = if cur_grown && before != 0 {
-                pieces
-                    .link_of_sides(before as Number, cur as Number)
-                    .or_else(|| resolve_link_read(pieces, before, cur))
-            } else {
-                cur_link.or_else(|| pieces.link_of_sides(before as Number, cur as Number))
-            };
-            let Some(Link::Apart { flag, sum }) = link else {
-                return None;
-            };
-            if sum != 0
-                && let Some(last) = out.last_mut()
-            {
-                last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
-            }
-            emit_piece(pieces, piece, cur_at as u32, flag, false, &mut out);
+        let piece = list[cur];
+        if !piece.is_known() {
+            return None;
         }
-        before = cur;
+        let (flag, sum) = if cur_grown {
+            if before_raw == 0 {
+                (false, 0)
+            } else {
+                match pieces
+                    .link_of_sides(before_raw, cur_raw)
+                    .or_else(|| resolve_link_read(pieces, before_raw, cur_raw))
+                {
+                    Some(Link::Apart { flag, sum }) => (flag, sum),
+                    _ => return None,
+                }
+            }
+        } else if cur_entry < 0x8000 {
+            unpack_fast_apart(cur_entry)
+        } else {
+            // Includes `cur_entry == FAST_UNKNOWN` set when the previous piece was `cur_grown && !leads()`.
+            match resolve_link_read(pieces, before_raw, cur_raw) {
+                Some(Link::Apart { flag, sum }) => (flag, sum),
+                _ => return None,
+            }
+        };
+        if sum != 0
+            && let Some(last) = out.last_mut()
+        {
+            last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
+        }
+        emit_piece(pieces, piece, cur_at as u32, flag, false, &mut out);
+        before_raw = cur_raw;
+        cur_raw = b_raw;
         cur = b;
         cur_at = at;
         cur_grown = false;
-        cur_link = ahead;
+        cur_entry = match ahead {
+            Some(Link::Apart { flag, sum }) => pack_fast(Link::Apart { flag, sum }.value()),
+            None => FAST_UNKNOWN,
+            Some(Link::Joined(_)) => unreachable!(),
+        };
     }
 
     // End of run: check `(cur, EDGE)` for `Link::Joined`.
-    let end_edge = usize::from(EDGE);
     if (!cur_grown || list[cur].leads())
-        && let Some(Link::Joined(joined)) = resolve_link_read(pieces, cur, end_edge)
+        && let Some(Link::Joined(joined)) = resolve_link_read(pieces, cur_raw, EDGE)
     {
-        cur = usize::from(joined);
+        cur_raw = joined;
+        cur = usize::from(joined & !SHUT);
         cur_grown = true;
     }
     let piece = list[cur];
     if !piece.is_known() {
         return None;
     }
-    let link = if cur_grown && before != 0 {
-        pieces
-            .link_of_sides(before as Number, cur as Number)
-            .or_else(|| resolve_link_read(pieces, before, cur))
+    let (flag, sum) = if cur_grown {
+        if before_raw == 0 {
+            (false, 0)
+        } else {
+            match pieces
+                .link_of_sides(before_raw, cur_raw)
+                .or_else(|| resolve_link_read(pieces, before_raw, cur_raw))
+            {
+                Some(Link::Apart { flag, sum }) => (flag, sum),
+                _ => return None,
+            }
+        }
+    } else if cur_entry < 0x8000 {
+        unpack_fast_apart(cur_entry)
     } else {
-        cur_link.or_else(|| pieces.link_of_sides(before as Number, cur as Number))
-    };
-    let Some(Link::Apart { flag, sum }) = link else {
-        return None;
+        match resolve_link_read(pieces, before_raw, cur_raw) {
+            Some(Link::Apart { flag, sum }) => (flag, sum),
+            _ => return None,
+        }
     };
     if sum != 0
         && let Some(last) = out.last_mut()
@@ -509,9 +595,8 @@ pub(super) fn put_together(
         if learnt.quiet >= 4 {
             if let Some(pieces) = learnt.pieces.as_deref_mut()
                 && (pieces.fast_dirty
-                    || pieces.fast_dim == 0
-                    || (pieces.fast_dim < 64 && pieces.list.len() > usize::from(pieces.fast_dim))
-                    || pieces.fast_built_len < pieces.list.len().min(usize::from(pieces.fast_dim)))
+                    || pieces.fast_shift == 0
+                    || (pieces.fast_shift < 6 && pieces.list.len() > (1usize << pieces.fast_shift)))
             {
                 pieces.rebuild_fast_links();
             }
@@ -858,16 +943,13 @@ pub(super) struct Pieces {
     letters: Numbers,
     /// The [`Link`] of two pieces, by their numbers or by those of their sides.
     links: Ledger,
-    /// L1d-resident 2D transition matrix of `fast_dim × fast_dim` `u16` slots
-    /// (`fast_dim` in multiples of 8 up to 64).
+    /// L1d-resident 2D transition matrix of `(1 << fast_shift)²` `u16` slots
+    /// (`16×16`, `32×32`, or `64×64`, at most 8 KiB).
     fast_links: Box<[u16]>,
-    /// Side dimension of `fast_links` (`8, 16, 24, 32, 40, 48, 56, 64`), or `0` when inactive.
-    fast_dim: u8,
+    /// Log2 side dimension of `fast_links` (`4`, `5`, or `6`), or `0` when inactive.
+    fast_shift: u8,
     /// True after any mutation that invalidates `fast_links` until rebuilt.
     fast_dirty: bool,
-    /// `self.list.len().min(fast_dim)` when `fast_links` was last built, so newly added pieces
-    /// inside `old_n..fast_dim` trigger a shut-pair rebuild at `quiet >= 4`.
-    fast_built_len: usize,
     /// What a lesson tells of each side, from the number behind [`EDGE`] on.
     sides: Sets,
     list: Vec<Piece>,
@@ -1009,9 +1091,8 @@ impl Pieces {
             letters: Numbers::new(seed),
             links: Ledger::with_first(seed, 64),
             fast_links: Box::new([]),
-            fast_dim: 0,
+            fast_shift: 0,
             fast_dirty: false,
-            fast_built_len: 0,
             sides: Sets::new(seed),
             list: vec![Piece::default(), edge],
             glyphs: Vec::new(),
@@ -1031,34 +1112,42 @@ impl Pieces {
     /// Marks the 2D `fast_links` matrix inactive after any mutation to `links` or `sides`. O(1).
     #[inline(always)]
     fn invalidate_fast(&mut self) {
-        self.fast_dim = 0;
+        self.fast_shift = 0;
         self.fast_dirty = true;
     }
 
     /// Writes a direct link into `fast_links` in O(1) when active and in bounds.
     #[inline(always)]
     fn fast_set_direct(&mut self, first: Number, second: Number, value: u32) {
-        let dim = usize::from(self.fast_dim);
-        if dim == 0 {
+        let shift = self.fast_shift;
+        if shift == 0 {
             return;
         }
+        let dim = 1usize << shift;
         let a = usize::from(first & !SHUT);
         let b = usize::from(second & !SHUT);
-        if a < dim && b < dim {
-            self.fast_links[a * dim + b] = pack_fast(value);
+        if (a | b) < dim {
+            self.fast_links[(a << shift) | b] = pack_fast(value);
         }
     }
 
-    /// Populates the L1d-resident 2D `fast_links` matrix (`dim × dim` `u16` slots, `dim` rounded
-    /// up to a multiple of 8 up to 64). Populates shut-pair links (pure bit checks, zero hashes)
-    /// and scatters direct links from `self.links` so rebuilds stay O(n² bit checks + |links|).
+    /// Populates the L1d-resident 2D `fast_links` matrix (`dim × dim` `u16` slots, `dim` in
+    /// `{16, 32, 64}`). Populates shut-pair links (pure bit checks, zero hashes) and scatters
+    /// direct links from `self.links` so rebuilds stay O(n² bit checks + |links|).
     /// Side-keyed links remain [`FAST_UNKNOWN`] and fall through to `link_of_sides`.
     pub(super) fn rebuild_fast_links(&mut self) {
         let n = self.list.len().min(64);
         if n <= 2 {
             return;
         }
-        let dim = ((n + 7) & !7).clamp(8, 64);
+        let shift: u8 = if n <= 16 {
+            4
+        } else if n <= 32 {
+            5
+        } else {
+            6
+        };
+        let dim = 1usize << shift;
         let slots = dim * dim;
         if self.fast_links.len() != slots {
             let needed =
@@ -1077,12 +1166,12 @@ impl Pieces {
                 continue;
             }
             let a_shut_both = self.list[a].sides[0] & SHUT != 0;
-            let row = a * dim;
+            let row = a << shift;
             for b in 1..n {
                 let b_s0 = self.list[b].sides[0];
                 if b_s0 & SHUT != 0 {
                     let both_shut = a_shut_both && self.list[b].sides[1] & SHUT != 0;
-                    self.fast_links[row + b] = if both_shut { 0 } else { FAST_SIDE };
+                    self.fast_links[row | b] = if both_shut { 0 } else { FAST_SIDE };
                 }
             }
         }
@@ -1091,27 +1180,27 @@ impl Pieces {
             if k & SIDES == 0 {
                 let a = (k >> 16) as usize;
                 let b = (k as u16) as usize;
-                if a < dim && b < dim {
-                    self.fast_links[a * dim + b] = pack_fast(value);
+                if (a | b) < dim {
+                    self.fast_links[(a << shift) | b] = pack_fast(value);
                 }
             }
         }
-        self.fast_dim = dim as u8;
+        self.fast_shift = shift;
         self.fast_dirty = false;
-        self.fast_built_len = n;
     }
 
     /// Raw entry from `fast_links` when active and in range, else `None`. O(1).
     #[inline(always)]
     fn fast_get(&self, first: Number, second: Number) -> Option<u16> {
-        let dim = usize::from(self.fast_dim);
-        if dim == 0 {
+        let shift = self.fast_shift;
+        if shift == 0 {
             return None;
         }
+        let dim = 1usize << shift;
         let a = usize::from(first & !SHUT);
         let b = usize::from(second & !SHUT);
-        if a < dim && b < dim {
-            self.fast_links.get(a * dim + b).copied()
+        if (a | b) < dim {
+            self.fast_links.get((a << shift) | b).copied()
         } else {
             None
         }
@@ -1133,14 +1222,14 @@ impl Pieces {
             return Some(APART);
         }
         if let Some(v) = self.fast_get(first, second) {
+            if v < 0x8000 {
+                let (flag, sum) = unpack_fast_apart(v);
+                return Some(Link::Apart { flag, sum });
+            }
             return match v {
                 FAST_UNKNOWN | FAST_SIDE => None,
                 FAST_SPILL => self.links.get(key(first, second)).map(Link::read),
-                v if v >= 0x8000 => Some(Link::Joined(v & 0x7FFF)),
-                v => {
-                    let (flag, sum) = unpack_fast_apart(v);
-                    Some(Link::Apart { flag, sum })
-                }
+                v => Some(Link::Joined(v & 0x7FFF)),
             };
         }
         self.links.get(key(first, second)).map(Link::read)
@@ -1229,8 +1318,8 @@ impl Pieces {
             had_shut
         };
         if cleared_shut
-            && self.fast_dim != 0
-            && usize::from(first & !SHUT) < usize::from(self.fast_dim)
+            && self.fast_shift != 0
+            && usize::from(first & !SHUT) < (1usize << self.fast_shift)
         {
             self.invalidate_fast();
         }
@@ -1481,7 +1570,7 @@ impl<'a> Steps<'a> {
         out: &mut Vec<ShapedGlyph>,
         doubt: &mut Option<Point>,
     ) -> Result<(), Stop> {
-        if self.pieces.fast_dim != 0 {
+        if self.pieces.fast_shift != 0 {
             self.put_with::<true>(down, walk, out, doubt)
         } else {
             self.put_with::<false>(down, walk, out, doubt)
