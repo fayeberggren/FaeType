@@ -2480,7 +2480,7 @@ fn split_literals_fast(
         for &b in &used[..nu] {
             own_tally.add(0, own[usize::from(b)]);
         }
-        let own_price = own_tally.price_with_header(split_hdr, 5);
+        let own_price = own_tally.price();
         let n_st = stretch_lens.len();
         let merged = if n_st > 0 {
             let base = (n_st - 1) * 256;
@@ -2490,7 +2490,7 @@ fn split_literals_fast(
                 let idx = usize::from(b);
                 both_tally.add(before[idx], own[idx]);
             }
-            let both_price = both_tally.price_with_header(split_hdr, 5);
+            let both_price = both_tally.price();
             if both_price <= stretch_prices[n_st - 1] + own_price {
                 for &b in &used[..nu] {
                     let idx = usize::from(b);
@@ -3011,7 +3011,7 @@ fn split_symbols(symbols: &[u16], alphabet: usize, split_hdr: u32) -> Vec<u8> {
         for &sym in &used {
             own_tally.add(0, own[usize::from(sym)]);
         }
-        let own_price = own_tally.price_with_header(split_hdr, 5);
+        let own_price = own_tally.price();
         let merged = if let (Some(before), Some(&before_tally), Some(&before_price)) = (
             stretches.last_mut(),
             stretch_tallies.last(),
@@ -3022,7 +3022,7 @@ fn split_symbols(symbols: &[u16], alphabet: usize, split_hdr: u32) -> Vec<u8> {
                 let idx = usize::from(sym);
                 both_tally.add(before[idx], own[idx]);
             }
-            let both_price = both_tally.price_with_header(split_hdr, 5);
+            let both_price = both_tally.price();
             if both_price <= before_price + own_price {
                 for &sym in &used {
                     let idx = usize::from(sym);
