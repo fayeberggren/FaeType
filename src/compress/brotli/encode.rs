@@ -1,12 +1,14 @@
 //! The Brotli encoder.
 //!
-//! Splits input into meta-blocks of 1 MiB. Each meta-block is parsed in a
-//! single pass with an epoch-free 4-byte hash chain, recent-distance short-code
-//! matching, and 1-step lazy lookahead scored against the meta-block's average
-//! literal entropy. Literals, commands, and distances are split into blocks
-//! where statistics change, literal and distance contexts are clustered into
-//! shared prefix codes, and codes are written with stack-allocated length-limited
-//! Huffman coding (`docs/codecs.md`, Compression).
+//! Splits input into meta-blocks of 1 MiB. Each meta-block is parsed with
+//! `SingleDpBigFast`: a cache-line-aligned `BigPacked` SIMD matcher
+//! (`32k × 16-way` 4-byte + `64k × 8-way` 6-byte packed buckets, with scalar
+//! fallback) populates a 2-match cache and an O(1) prefix-scored greedy pass
+//! whose actual unmatched literals, exact `Distance::new(d, postfix, direct)`
+//! symbols, and factored+empirical commands calibrate one L1d-resident forward
+//! DP pass over `recent[0..4]`. Literals, commands, and distances are split
+//! into blocks, contexts are clustered into shared prefix codes, and trees use
+//! exact-MDL Kraft-bridged RLE Huffman coding (`docs/codecs.md`, Compression).
 
 use std::ops::Range;
 
@@ -23,27 +25,26 @@ const LITERAL: usize = 0;
 const COMMAND: usize = 1;
 const DISTANCE: usize = 2;
 
-/// Maximum hash-chain links inspected per position.
-const MAX_CHAIN: usize = 16;
+/// Stop probing once a match reaches at least this length.
+const NICE_LEN: usize = 64;
 
-/// Hash-chain links inspected during 1-step lazy lookahead.
-const LAZY_CHAIN: usize = 8;
+/// Maximum distance searched in the 3-byte hash table.
+const MAX_DIST_3: usize = 4_096;
 
-/// Stop searching once a match reaches at least this length.
-const NICE_LEN: usize = 48;
+/// Maximum match span whose interior positions are all inserted.
+const INSERT_ALL_MAX: usize = 12;
 
-/// Skip lazy lookahead when the current match is at least this long.
-const LAZY_MAX: usize = 20;
+/// Super-block size for Pass-1 cache + calibration and Pass-2 DP.
+const SUPER_BLOCK: usize = 65_536;
 
-/// Insert every position of a match up to this length; longer matches insert
-/// only boundary positions.
-const INSERT_LIMIT: usize = 24;
+/// Chunk size for the L1d-resident `dp_cost` array (4097 × 4 B ≈ 16 KiB).
+const DP_CHUNK: usize = 4_096;
 
-/// Maximum chain window size (2 MiB -> 8 MiB `prev` on large inputs).
-const MAX_CHAIN_WIN: usize = 1 << 21;
-
-/// Sentinel for an empty hash slot.
+/// Sentinel for an empty packed bucket or 3-byte table slot.
 const NONE: u32 = u32::MAX;
+
+/// Candidate `(postfix, direct_steps)` distance-coding presets.
+const DIST_PARAMS: [(u32, u32); 4] = [(0, 0), (0, 15), (1, 0), (2, 0)];
 
 /// Maximum number of literal Huffman trees clustered per meta-block.
 const MAX_LIT_TREES: usize = 160;
@@ -266,27 +267,46 @@ struct Distance {
 }
 
 impl Distance {
-    /// `distance` as no short code, with `postfix` postfix bits (section 4).
-    /// O(1).
+    /// `distance` as no short code, with `postfix` postfix bits and `direct`
+    /// direct distance codes (section 4). O(1).
     #[inline(always)]
-    fn new(distance: u32, postfix: u32) -> Distance {
-        let low = (distance - 1) & ((1 << postfix) - 1);
-        let high = ((distance - 1) >> postfix) + 4;
+    fn new(distance: u32, postfix: u32, direct: u32) -> Distance {
+        if distance <= direct {
+            return Distance {
+                symbol: 15 + distance,
+                extra: 0,
+                bits: 0,
+            };
+        }
+        let d = distance - direct - 1;
+        let low = d & ((1 << postfix) - 1);
+        let high = (d >> postfix) + 4;
         // The highest bit follows from the symbol, as does the next one.
         let bits = high.ilog2() - 1;
-        let code = (bits - 1) << 1 | high >> bits & 1;
+        let code = (bits - 1) << 1 | (high >> bits & 1);
         Distance {
-            symbol: 16 + (code << postfix | low),
+            symbol: 16 + direct + (code << postfix | low),
             extra: high & ((1 << bits) - 1),
             bits,
         }
     }
 
-    /// The distance symbols with `postfix` postfix bits.
-    #[inline]
-    fn symbols(postfix: u32) -> usize {
-        16 + (48 << postfix)
+    /// The distance symbols with `postfix` postfix bits and `direct` direct
+    /// distance codes. O(1).
+    #[inline(always)]
+    fn symbols(postfix: u32, direct: u32) -> usize {
+        16 + direct as usize + (48 << postfix)
     }
+}
+
+/// Reads a little-endian `u64` at `ptr.add(at)`.
+///
+/// # Safety
+/// `at + 8` must lie within the backing allocation of `ptr`.
+#[inline(always)]
+unsafe fn read_u64_unchecked(ptr: *const u8, at: usize) -> u64 {
+    // SAFETY: caller guarantees `at + 8` lies within `ptr`'s allocation.
+    unsafe { ptr.add(at).cast::<u64>().read_unaligned().to_le() }
 }
 
 /// Reads a little-endian `u32` at `ptr.add(at)`.
@@ -334,482 +354,1790 @@ unsafe fn common_unchecked(a: *const u8, b: *const u8, max_len: usize) -> usize 
     len
 }
 
-/// Multiplicative hash of four bytes into `32 - shift` bits. O(1).
+/// Returns the short distance code `0..16` for `dist` relative to `recent`,
+/// or `16` when no short code applies. O(1).
 #[inline(always)]
-fn hash4(v: u32, shift: u32) -> usize {
-    (v.wrapping_mul(0x1e35_a7bd) >> shift) as usize
-}
-
-/// Estimates the average literal bit cost of `block` in 1/16th-bits (clamped
-/// to `16..=128`, i.e. 1,0 to 8,0 bits/byte) so the matcher avoids taking far
-/// matches that cost more than literals on low-entropy data. O(n) for n bytes.
-fn avg_literal_cost(block: &[u8]) -> i32 {
-    if block.len() < 64 {
-        return 112;
+fn find_short_code(recent: &[u32; 4], dist: u32) -> u8 {
+    let r0 = recent[0];
+    if dist == r0 {
+        return 0;
     }
-    let mut counts = [0u32; 256];
-    let step = if block.len() > 8192 { 4 } else { 1 };
-    let mut i = 0;
-    let mut total = 0u32;
-    while i < block.len() {
-        counts[usize::from(block[i])] += 1;
-        total += 1;
-        i += step;
+    let r1 = recent[1];
+    if dist == r1 {
+        return 1;
     }
-    // `price` returns entropy + header in `BIT` (1 << 16) units.
-    let entropy_bits = price(&counts);
-    // Subtract approximate header cost (~60 bits) to keep average per symbol.
-    // Clamp at 16 (1,0 bit/byte, Huffman's minimum) up to 128 (8,0 bits/byte).
-    let avg_16 = (entropy_bits.saturating_sub(60 * u64::from(BIT)) * 16)
-        / (u64::from(total) * u64::from(BIT));
-    (avg_16 as i32).clamp(16, 128)
-}
-
-/// The short codes (other than 0), as bits, of the distances up to `reach` at
-/// which the two bytes at `at` occur, found eight bytes at a time. O(1).
-#[inline]
-fn short_codes(data: &[u8], at: usize, recent: &[u32; 4], reach: usize) -> u32 {
-    const CODES: [[u32; 8]; 4] = [
-        [9, 7, 5, 0, 4, 6, 8, 16],
-        [15, 13, 11, 1, 10, 12, 14, 16],
-        [16, 16, 16, 2, 16, 16, 16, 16],
-        [16, 16, 16, 3, 16, 16, 16, 16],
-    ];
-    const ONES: u64 = u64::MAX / 255;
-    let mut found = 0;
-    let Some(&[first, second]) = data[at..].first_chunk() else {
-        return found;
-    };
-    for (&last, codes) in recent.iter().zip(&CODES) {
-        let most = last as usize + 3;
-        if most > reach || at < most {
-            continue;
-        }
-        let Some(there) = data[at - most..].first_chunk::<8>() else {
-            continue;
+    if dist == recent[2] {
+        return 2;
+    }
+    if dist == recent[3] {
+        return 3;
+    }
+    let d0 = i64::from(dist) - i64::from(r0);
+    if (-3..=3).contains(&d0) {
+        return match d0 {
+            -1 => 4,
+            1 => 5,
+            -2 => 6,
+            2 => 7,
+            -3 => 8,
+            _ => 9,
         };
-        let there = u64::from_le_bytes(*there);
-        let differ =
-            (there ^ (ONES * u64::from(first))) | ((there >> 8) ^ (ONES * u64::from(second)));
-        let mut alike = differ.wrapping_sub(ONES) & !differ & (ONES << 7);
-        while alike > 0 {
-            found |= 1 << codes[alike.trailing_zeros() as usize / 8];
-            alike &= alike - 1;
-        }
     }
-    found & 0xffff
+    let d1 = i64::from(dist) - i64::from(r1);
+    if (-3..=3).contains(&d1) {
+        return match d1 {
+            -1 => 10,
+            1 => 11,
+            -2 => 12,
+            2 => 13,
+            -3 => 14,
+            _ => 15,
+        };
+    }
+    16
 }
 
-/// Single-pass hash-chain and recent-distance lazy matcher for Brotli.
+/// Pushes `dist` into `recent` when it is an explicit valid window distance.
+/// O(1).
+#[inline(always)]
+fn push_recent_if_needed(mut recent: [u32; 4], dist: u32, sc: u8, reach: usize) -> [u32; 4] {
+    if sc != 0 && (dist as usize) <= reach {
+        recent.rotate_right(1);
+        recent[0] = dist;
+    }
+    recent
+}
+
+/// Returns `(symbol, extra_bits)` for an explicit Brotli distance under
+/// `(postfix, direct)`. O(1).
+#[inline(always)]
+fn brotli_dist_sym(distance: u32, postfix: u32, direct: u32) -> (usize, u32) {
+    let d = Distance::new(distance, postfix, direct);
+    (d.symbol as usize, d.bits)
+}
+
+/// Multiplicative hash and tag bits for a 4-byte key. O(1).
+#[inline(always)]
+fn hash4_and_tag(v: u32, h_shift: u32, pos_bits: u32) -> (usize, u32) {
+    let prod = v.wrapping_mul(0x1e35_a7bd);
+    let idx = (prod >> h_shift) as usize;
+    let tag_mask = !((1u32 << pos_bits) - 1);
+    let tag = prod.rotate_left(13) & tag_mask;
+    (idx, tag)
+}
+
+/// Multiplicative hash and tag bits for a 6-byte key (low 48 bits of `v`). O(1).
+#[inline(always)]
+fn hash6_and_tag(v: u64, h_shift: u32, pos_bits: u32) -> (usize, u32) {
+    let prod = (v & 0x0000_ffff_ffff_ffff).wrapping_mul(0xcf1b_bcdc_b7a5_6463);
+    let idx = (prod >> h_shift) as usize;
+    let tag_mask = !((1u32 << pos_bits) - 1);
+    let tag = ((prod >> 20) as u32) & tag_mask;
+    (idx, tag)
+}
+
+/// Resolves a packed bucket slot's distance from `at`, returning `None`
+/// when stale or out of reach. O(1).
+#[inline(always)]
+fn resolve_dist(at: usize, entry: u32, pos_mask: u32, reach: usize) -> Option<usize> {
+    let delta = (at as u32).wrapping_sub(entry & pos_mask) & pos_mask;
+    if delta == 0 || delta as usize > reach {
+        None
+    } else {
+        Some(delta as usize)
+    }
+}
+
+/// Multiplicative hash for a 3-byte key (low 24 bits of `v`). O(1).
+#[inline(always)]
+fn hash3(v: u32, shift: u32) -> usize {
+    ((v & 0x00ff_ffff).wrapping_mul(0x1e35_a7bd) >> shift) as usize
+}
+
+/// 32-byte-aligned 8-way packed `(tag | pos)` bucket.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct PackedBucket8 {
+    entries: [u32; 8],
+}
+
+impl PackedBucket8 {
+    const EMPTY: Self = PackedBucket8 { entries: [NONE; 8] };
+
+    #[inline(always)]
+    fn insert(&mut self, entry: u32) {
+        self.entries.copy_within(0..7, 1);
+        self.entries[0] = entry;
+    }
+}
+
+/// 64-byte-aligned 16-way packed `(tag | pos)` bucket (one Zen/x86 cache line).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct PackedBucket16 {
+    entries: [u32; 16],
+}
+
+impl PackedBucket16 {
+    const EMPTY: Self = PackedBucket16 {
+        entries: [NONE; 16],
+    };
+
+    #[inline(always)]
+    fn insert(&mut self, entry: u32) {
+        self.entries.copy_within(0..15, 1);
+        self.entries[0] = entry;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn match_packed8_avx2(entries: &[u32; 8], tag: u32, tag_mask: u32) -> u32 {
+    use std::arch::x86_64::*;
+    // SAFETY: `entries` is 32-byte aligned and holds 8 `u32` values.
+    let v = unsafe { _mm256_load_si256(entries.as_ptr().cast::<__m256i>()) };
+    let eq = _mm256_cmpeq_epi32(
+        _mm256_and_si256(v, _mm256_set1_epi32(tag_mask as i32)),
+        _mm256_set1_epi32(tag as i32),
+    );
+    let not_none = _mm256_cmpeq_epi32(v, _mm256_set1_epi32(-1));
+    _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_andnot_si256(not_none, eq))) as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn match_packed16_avx2(entries: &[u32; 16], tag: u32, tag_mask: u32) -> u32 {
+    use std::arch::x86_64::*;
+    let tmask = _mm256_set1_epi32(tag_mask as i32);
+    let tval = _mm256_set1_epi32(tag as i32);
+    let ones = _mm256_set1_epi32(-1);
+    // SAFETY: `entries` is 64-byte aligned and holds 16 `u32` values.
+    let v0 = unsafe { _mm256_load_si256(entries.as_ptr().cast::<__m256i>()) };
+    // SAFETY: `entries.as_ptr().add(8)` is 32-byte aligned and holds 8 `u32` values.
+    let v1 = unsafe { _mm256_load_si256(entries.as_ptr().add(8).cast::<__m256i>()) };
+    let eq0 = _mm256_andnot_si256(
+        _mm256_cmpeq_epi32(v0, ones),
+        _mm256_cmpeq_epi32(_mm256_and_si256(v0, tmask), tval),
+    );
+    let eq1 = _mm256_andnot_si256(
+        _mm256_cmpeq_epi32(v1, ones),
+        _mm256_cmpeq_epi32(_mm256_and_si256(v1, tmask), tval),
+    );
+    (_mm256_movemask_ps(_mm256_castsi256_ps(eq0)) as u32)
+        | ((_mm256_movemask_ps(_mm256_castsi256_ps(eq1)) as u32) << 8)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn match_packed4_sse(entries: &[u32; 4], tag: u32, tag_mask: u32) -> u32 {
+    use std::arch::x86_64::*;
+    // SAFETY: `entries` holds 4 `u32` values (16 bytes).
+    let v = unsafe { _mm_loadu_si128(entries.as_ptr().cast::<__m128i>()) };
+    let eq = _mm_cmpeq_epi32(
+        _mm_and_si128(v, _mm_set1_epi32(tag_mask as i32)),
+        _mm_set1_epi32(tag as i32),
+    );
+    let not_none = _mm_cmpeq_epi32(v, _mm_set1_epi32(-1));
+    _mm_movemask_ps(_mm_castsi128_ps(_mm_andnot_si128(not_none, eq))) as u32
+}
+
+/// Scalar lane match over a packed bucket of `N` entries. O(N).
+#[inline(always)]
+fn match_packed_scalar<const N: usize>(entries: &[u32; N], tag: u32, tag_mask: u32) -> u32 {
+    let mut mask = 0u32;
+    for (i, &e) in entries.iter().enumerate() {
+        if e != NONE && (e & tag_mask) == tag {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
+}
+
+/// Brotli cost model calibrated from Pass-1's actual unmatched literals,
+/// exact `Distance::new(d, postfix, direct)` symbols across [`DIST_PARAMS`],
+/// and factored+empirical command costs.
+struct TrueCostModel {
+    lit_ctx: [[u16; 256]; 8],
+    cmd_net: [[[u32; 24]; 24]; 2],
+    ins_ov: [u32; 24],
+    dist_sym_cost: [u16; 520],
+    postfix: u32,
+    direct: u32,
+}
+
+impl TrueCostModel {
+    /// Returns initial conservative bit-cost estimates before Pass-1 calibration.
+    fn initial() -> Self {
+        let mut ins_ov = [0u32; 24];
+        for (ic, slot) in ins_ov.iter_mut().enumerate() {
+            *slot = INSERT_EXTRA[ic] * FINE;
+        }
+        let mut cmd_net = [[[0u32; 24]; 24]; 2];
+        for ic in 0..24 {
+            for cc in 0..24 {
+                let cext = COPY_EXTRA[cc] * FINE;
+                cmd_net[0][ic][cc] = 6 * FINE + cext;
+                cmd_net[1][ic][cc] = if ic < 8 && cc < 16 {
+                    5 * FINE + cext
+                } else {
+                    8 * FINE + cext
+                };
+            }
+        }
+        let mut dist_sym_cost = [(6 * FINE) as u16; 520];
+        dist_sym_cost[0] = (2 * FINE) as u16;
+        for slot in &mut dist_sym_cost[1..4] {
+            *slot = (4 * FINE) as u16;
+        }
+        for slot in &mut dist_sym_cost[4..16] {
+            *slot = (6 * FINE) as u16;
+        }
+        for slot in &mut dist_sym_cost[16..31] {
+            *slot = (5 * FINE) as u16;
+        }
+        TrueCostModel {
+            lit_ctx: [[(6 * FINE) as u16; 256]; 8],
+            cmd_net,
+            ins_ov,
+            dist_sym_cost,
+            postfix: 0,
+            direct: 15,
+        }
+    }
+
+    /// Fits literal, distance, and command costs from Pass-1 commands over
+    /// `range` of `data`. O(n + c) for n bytes in `range` and c commands.
+    fn fit_from_unmatched(
+        &mut self,
+        data: &[u8],
+        range: Range<usize>,
+        cmds: &[Command],
+        mut recent: [u32; 4],
+    ) {
+        let mut lit_freq = [[0u32; 256]; 8];
+        let mut lit_global = [0u32; 256];
+        let mut cmd_freq = [0u32; 704];
+        let mut ic_freq = [0u32; 24];
+        let mut cc_freq = [0u32; 24];
+        let mut imp_cnt = 0u32;
+        let mut exp_cnt = 0u32;
+        let mut exp_dists: Vec<(u8, u32)> = Vec::with_capacity(cmds.len());
+
+        let mut at = range.start;
+        for c in cmds {
+            let ins = c.insert as usize;
+            for p in at..at + ins {
+                let b = usize::from(data[p]);
+                let p1 = if p >= 1 {
+                    usize::from(LUT2[usize::from(data[p - 1])])
+                } else {
+                    0
+                };
+                lit_freq[p1][b] += 1;
+                lit_global[b] += 1;
+            }
+            at += ins + c.copy as usize;
+            let sc = if c.copy == 0 {
+                0u8
+            } else {
+                let s = find_short_code(&recent, c.distance);
+                if s != 0 {
+                    push(&mut recent, c.distance);
+                }
+                s
+            };
+            let ic = insert_code(c.insert);
+            let cc = copy_code(c.copy.max(2));
+            ic_freq[ic] += 1;
+            cc_freq[cc] += 1;
+            let s1 = CMD_SYM[1][ic][cc];
+            let sym = if sc == 0 && c.copy > 0 && s1 != u16::MAX {
+                imp_cnt += 1;
+                usize::from(s1)
+            } else {
+                exp_cnt += 1;
+                usize::from(CMD_SYM[0][ic][cc])
+            };
+            cmd_freq[sym] += 1;
+            if sym >= usize::from(EXPLICIT) && c.copy > 0 {
+                exp_dists.push((sc, c.distance));
+            }
+        }
+
+        // 1. Unmatched literal costs per `LUT2[p1]` context.
+        let mut g_costs = [6 * FINE; 256];
+        let g_tot: u32 = lit_global.iter().sum();
+        if g_tot >= 64 {
+            symbol_costs_into(&lit_global, &mut g_costs);
+            for v in &mut g_costs {
+                *v = (*v).clamp(FINE, 12 * FINE);
+            }
+        }
+        let mut r_costs = [0u32; 256];
+        for r in 0..8 {
+            let rtot: u32 = lit_freq[r].iter().sum();
+            if rtot >= 256 {
+                let distinct = lit_freq[r].iter().filter(|&&c| c > 0).count();
+                symbol_costs_into(&lit_freq[r], &mut r_costs);
+                for b in 0..256 {
+                    let c = if distinct == 1 && lit_freq[r][b] > 0 {
+                        0
+                    } else if lit_freq[r][b] == 0 {
+                        r_costs[b].min(g_costs[b] + 2 * FINE)
+                    } else {
+                        r_costs[b]
+                    };
+                    self.lit_ctx[r][b] = c.min(12 * FINE) as u16;
+                }
+            } else {
+                for b in 0..256 {
+                    self.lit_ctx[r][b] = g_costs[b] as u16;
+                }
+            }
+        }
+
+        // 2. Exact `Distance::new(d, postfix, direct)` symbol costs across 4 presets.
+        if exp_dists.len() >= 32 {
+            let mut best_pf = 0u32;
+            let mut best_direct = 15u32;
+            let mut best_syms = 16 + 15 + 48;
+            let mut best_total = u64::MAX;
+            let mut best_dcounts = [0u32; 520];
+            let mut counts = [0u32; 520];
+            for &(pf, dsteps) in &DIST_PARAMS {
+                let direct = dsteps << pf;
+                let syms = Distance::symbols(pf, direct);
+                counts[..syms].fill(0);
+                let mut ebits = 0u64;
+                for &(sc, dist) in &exp_dists {
+                    if sc < 16 {
+                        counts[usize::from(sc)] += 1;
+                    } else {
+                        let (dsym, eb) = brotli_dist_sym(dist, pf, direct);
+                        if dsym < syms {
+                            counts[dsym] += 1;
+                        }
+                        ebits += u64::from(eb);
+                    }
+                }
+                let tot = price(&counts[..syms]) + ebits * u64::from(BIT);
+                if tot < best_total {
+                    best_total = tot;
+                    best_pf = pf;
+                    best_direct = direct;
+                    best_syms = syms;
+                    best_dcounts[..syms].copy_from_slice(&counts[..syms]);
+                }
+            }
+            let mut dcosts = [7 * FINE; 520];
+            symbol_costs_into(&best_dcounts[..best_syms], &mut dcosts[..best_syms]);
+            for s in 0..best_syms {
+                let c = if best_dcounts[s] == 0 {
+                    dcosts[s].min(10 * FINE)
+                } else {
+                    dcosts[s]
+                };
+                self.dist_sym_cost[s] = c.clamp(FINE, 12 * FINE) as u16;
+            }
+            self.postfix = best_pf;
+            self.direct = best_direct;
+        }
+
+        // 3. Factored + empirical command costs (avoids 14-bit unseen-symbol cliffs).
+        if cmds.len() >= 32 {
+            let mut emp_c = [7 * FINE; 704];
+            symbol_costs_into(&cmd_freq, &mut emp_c);
+            let mut ic_c = [3 * FINE; 24];
+            let mut cc_c = [3 * FINE; 24];
+            symbol_costs_into(&ic_freq, &mut ic_c);
+            symbol_costs_into(&cc_freq, &mut cc_c);
+            let f2 = [exp_cnt.max(1), imp_cnt.max(1)];
+            let mut c2 = [FINE; 2];
+            symbol_costs_into(&f2, &mut c2);
+            for ic in 0..24 {
+                for cc in 0..24 {
+                    let cext = COPY_EXTRA[cc] * FINE;
+                    let s0 = usize::from(CMD_SYM[0][ic][cc]);
+                    let fact0 = (ic_c[ic] + cc_c[cc] + c2[0]).clamp(2 * FINE, 13 * FINE);
+                    let base0 = if cmd_freq[s0] >= 4 {
+                        emp_c[s0].clamp(2 * FINE, 13 * FINE)
+                    } else if cmd_freq[s0] > 0 {
+                        (emp_c[s0] + fact0) / 2
+                    } else {
+                        fact0.min(emp_c[s0])
+                    };
+                    self.cmd_net[0][ic][cc] = base0 + cext;
+
+                    let s1 = CMD_SYM[1][ic][cc];
+                    self.cmd_net[1][ic][cc] = if s1 != u16::MAX {
+                        let s1u = usize::from(s1);
+                        let fact1 = (ic_c[ic] + cc_c[cc] + c2[1]).clamp(2 * FINE, 13 * FINE);
+                        let base1 = if cmd_freq[s1u] >= 4 {
+                            emp_c[s1u].clamp(2 * FINE, 13 * FINE)
+                        } else if cmd_freq[s1u] > 0 {
+                            (emp_c[s1u] + fact1) / 2
+                        } else {
+                            fact1.min(emp_c[s1u])
+                        };
+                        base1 + cext
+                    } else {
+                        base0 + u32::from(self.dist_sym_cost[0]) + cext
+                    };
+                }
+            }
+        }
+    }
+
+    /// Cost of distance `dist` coded with short code `sc` (`16` if explicit). O(1).
+    #[inline(always)]
+    fn dist_cost(&self, dist: u32, sc: u8) -> u32 {
+        if sc == 0 {
+            0
+        } else if sc < 16 {
+            u32::from(self.dist_sym_cost[usize::from(sc)])
+        } else {
+            let (dsym, eb) = brotli_dist_sym(dist, self.postfix, self.direct);
+            let scost = if dsym < 520 {
+                u32::from(self.dist_sym_cost[dsym])
+            } else {
+                11 * FINE
+            };
+            scost + eb * FINE
+        }
+    }
+}
+
+/// Two Pareto match slots packed per position (`len` in top 7 bits, `dist` in
+/// low 25 bits).
+#[derive(Clone, Copy, Default)]
+struct CachedPos {
+    m0: u32,
+    m1: u32,
+}
+
+#[inline(always)]
+fn pack_cache(len: usize, dist: u32) -> u32 {
+    ((len.min(127) as u32) << 25) | (dist & 0x01ff_ffff)
+}
+
+#[inline(always)]
+fn unpack_cache(v: u32) -> (usize, u32) {
+    ((v >> 25) as usize, v & 0x01ff_ffff)
+}
+
+/// Cold SoA DP state paired with the hot 16 KiB `dp_cost` array.
+#[derive(Clone, Copy)]
+struct DpMeta {
+    prev_len: u16,
+    insert_run: u16,
+    prev_dist: u32,
+    recent: [u32; 4],
+}
+
+impl DpMeta {
+    const INIT: Self = DpMeta {
+        prev_len: 0,
+        insert_run: 0,
+        prev_dist: 0,
+        recent: [4, 11, 15, 16],
+    };
+}
+
+/// Per-position Pass-1 lazy-selector state for `SingleDpBigFast`.
+struct Pass1State {
+    rec: [u32; 4],
+    ins: u32,
+    next_emit: usize,
+    pend: Option<(usize, usize, u32, i64)>,
+}
+
+/// `SingleDpBigFast`: `BigPacked` zero-pointer-chase SIMD matcher +
+/// single-DP-pass unmatched-literal calibration over a 16 KiB L1d `dp_cost`
+/// array.
 struct Matcher {
-    head: Vec<u32>,
-    prev: Vec<u32>,
-    hash_shift: u32,
-    win_mask: usize,
-    max_chain_dist: usize,
+    buckets16: Vec<PackedBucket16>,
+    long6: Vec<[u32; 4]>,
+    long6_8: Vec<PackedBucket8>,
+    head3: Vec<[u32; 2]>,
+    h3_shift: u32,
+    h4_shift: u32,
+    h6_shift: u32,
+    pos_bits: u32,
+    pos_mask: u32,
+    tag_mask: u32,
+    use_long6: bool,
+    use_long6_8: bool,
+    dp_cost: Vec<u32>,
+    dp_meta: Vec<DpMeta>,
+    cache_buf: Vec<CachedPos>,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2: bool,
 }
 
 impl Matcher {
-    /// Allocates hash and chain buffers sized for an input of `len` bytes.
-    /// O(min(len, MAX_CHAIN_WIN)).
+    /// Allocates `BigPacked` bucket tables sized for `len` bytes.
+    /// O(min(len, 4 MiB)).
     fn new(len: usize) -> Self {
-        let hash_bits = if len <= 4096 {
-            12
-        } else if len <= 16_384 {
-            13
-        } else if len <= 65_536 {
-            14
-        } else if len <= 262_144 {
-            15
+        let use_long6_8 = len > 65_536;
+        let pos_bits = if len < (1 << 18) {
+            18u32
+        } else if len < (1 << 21) {
+            21u32
         } else {
-            16
+            24u32
         };
-        let win_size = len
-            .clamp(64, MAX_CHAIN_WIN)
-            .next_power_of_two()
-            .min(MAX_CHAIN_WIN);
+        let pos_mask = (1u32 << pos_bits) - 1;
+        let tag_mask = !pos_mask;
+        let (h3_bits, h4_bits, h6_bits, use_long6) = if len <= 8_192 {
+            (10u32, 10u32, 0u32, false)
+        } else if len <= 65_536 {
+            (11u32, 12u32, 12u32, true)
+        } else if len <= 524_288 {
+            (12u32, 14u32, 14u32, true)
+        } else {
+            // 32k × 16-way (2 MiB, 1 cache line/probe) + 64k × 8-way 6-byte (2 MiB).
+            (12u32, 15u32, 16u32, true)
+        };
         Matcher {
-            head: vec![NONE; 1 << hash_bits],
-            prev: vec![NONE; win_size],
-            hash_shift: 32 - hash_bits,
-            win_mask: win_size - 1,
-            max_chain_dist: win_size - 1,
+            buckets16: vec![PackedBucket16::EMPTY; 1 << h4_bits],
+            long6: if use_long6 && !use_long6_8 {
+                vec![[NONE; 4]; 1 << h6_bits]
+            } else {
+                Vec::new()
+            },
+            long6_8: if use_long6 && use_long6_8 {
+                vec![PackedBucket8::EMPTY; 1 << h6_bits]
+            } else {
+                Vec::new()
+            },
+            head3: vec![[NONE; 2]; 1 << h3_bits],
+            h3_shift: 32 - h3_bits,
+            h4_shift: 32 - h4_bits,
+            h6_shift: if use_long6 { 64 - h6_bits } else { 0 },
+            pos_bits,
+            pos_mask,
+            tag_mask,
+            use_long6,
+            use_long6_8,
+            dp_cost: Vec::with_capacity(DP_CHUNK + 1),
+            dp_meta: Vec::with_capacity(DP_CHUNK + 1),
+            cache_buf: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            has_avx2: std::arch::is_x86_feature_detected!("avx2"),
         }
     }
 
-    /// Parses `range` of `data` into Brotli commands appended to `commands`,
-    /// using 4-byte hash chains, recent-distance short codes, and 1-step lazy
-    /// matching scored by the meta-block's average literal entropy.
+    /// Parses `range` of `data` into Brotli commands appended to `out`.
     /// O(n) for n bytes in `range`.
     fn parse(
         &mut self,
         data: &[u8],
         range: Range<usize>,
         window: usize,
-        mut recent: [u32; 4],
-        commands: &mut Vec<Command>,
+        recent_init: [u32; 4],
+        out: &mut Vec<Command>,
     ) {
-        let end = range.end;
-        let lit_cost = avg_literal_cost(&data[range.clone()]);
+        if range.is_empty() {
+            out.push(Command {
+                insert: 0,
+                copy: 0,
+                distance: 0,
+            });
+            return;
+        }
+        // Build O(1) per-region 0-order literal cost prefix sums for Pass-1 calibration.
+        const REGION_CHUNK: usize = 8_192;
+        let mut lit_prefix: Vec<u32> = Vec::with_capacity(range.len() + 1);
+        lit_prefix.push(0);
+        let mut acc = 0u32;
+        let mut freq = [0u32; 256];
+        let mut r_start = range.start;
+        while r_start < range.end {
+            let r_end = (r_start + REGION_CHUNK).min(range.end);
+            let sub = &data[r_start..r_end];
+            let mut lits = [6 * FINE; 256];
+            if sub.len() >= 64 {
+                freq.fill(0);
+                for &b in sub {
+                    freq[usize::from(b)] += 1;
+                }
+                symbol_costs_into(&freq, &mut lits);
+                for c in &mut lits {
+                    *c = (*c).clamp(FINE, 11 * FINE);
+                }
+            }
+            for &b in sub {
+                acc = acc.wrapping_add(lits[usize::from(b)]);
+                lit_prefix.push(acc);
+            }
+            r_start = r_end;
+        }
+
+        let mut costs = TrueCostModel::initial();
+        let mut recent = recent_init;
+        let mut meta_carry = 0u32;
+        let mut pass1_cmds: Vec<Command> = Vec::with_capacity(SUPER_BLOCK / 4);
         let ptr = data.as_ptr();
-        let hash_shift = self.hash_shift;
-        let win_mask = self.win_mask;
-        let max_chain_dist = self.max_chain_dist.min(window);
+        let limit4 = range.end.saturating_sub(3);
+        let limit8 = range.end.saturating_sub(7);
 
-        let mut at = range.start;
-        let mut insert = 0u32;
-        let mut misses = 0u32;
-        // Pending match from previous byte `(len, dist, score)`.
-        let mut pending: Option<(usize, u32, i32)> = None;
-
-        while at < end {
-            let is_lazy = pending.is_some();
-            let chain_limit = if is_lazy {
-                LAZY_CHAIN
-            } else if misses >= 64 {
-                4
-            } else {
-                MAX_CHAIN
-            };
-
-            let cand = self
-                .find_match(
-                    data,
-                    at,
-                    end,
-                    window,
-                    max_chain_dist,
-                    &recent,
-                    lit_cost,
-                    hash_shift,
-                    win_mask,
-                    chain_limit,
-                )
-                .filter(|&(clen, cdist, _)| {
-                    if recent[0] == 1 && cdist > 1 {
-                        let dist_bits = 31 - cdist.leading_zeros() as i32;
-                        if at + 2 < end && data[at] == data[at + 1] {
-                            let b = data[at];
-                            let run = data[at + 1..end].iter().take_while(|&&x| x == b).count();
-                            if run + 1 >= clen && lit_cost + 40 < 176 + dist_bits * 16 {
-                                return false;
+        for sb_start in (range.start..range.end).step_by(SUPER_BLOCK) {
+            let sb_end = (sb_start + SUPER_BLOCK).min(range.end);
+            let sb_len = sb_end - sb_start;
+            // On binary (<= 2 distinct byte values) super-blocks, distance-1
+            // RLE beats far LZ matching and collapses unmatched literals into
+            // single-symbol 0-bit Huffman trees.
+            if sb_len >= 64 {
+                let first = data[sb_start];
+                let mut second: Option<u8> = None;
+                let mut is_binary = true;
+                for &b in &data[sb_start + 1..sb_end] {
+                    if b != first {
+                        if let Some(s) = second {
+                            if b != s {
+                                is_binary = false;
+                                break;
                             }
-                        } else if at + 3 < end && data[at + 1] == data[at + 2] {
-                            let b = data[at + 1];
-                            let run = data[at + 2..end].iter().take_while(|&&x| x == b).count();
-                            if run + 2 >= clen && 2 * lit_cost + 40 < 176 + dist_bits * 16 {
-                                return false;
-                            }
-                        }
-                        // On low-entropy byte-run data (`lit_cost <= 32`), any run
-                        // of repeated bytes compresses in ~0,25 bits/byte via `dist = 1`.
-                        // Reject far matches unless they are long enough to pay both
-                        // their explicit distance and the cost of evicting `recent[0] = 1`.
-                        if lit_cost <= 32 && (clen as i32) * 4 < 256 + dist_bits * 16 {
-                            return false;
+                        } else {
+                            second = Some(b);
                         }
                     }
-                    true
-                });
-
-            let mut commit: Option<(usize, usize, u32)> = None; // (mstart, mlen, mdist)
-            if let Some((plen, pdist, pscore)) = pending {
-                if let Some((clen, cdist, cscore)) = cand
-                    && cscore > pscore + lit_cost - 8
-                {
-                    // Lazy match at `at` wins: emit `at - 1` as literal.
-                    insert += 1;
-                    if clen >= LAZY_MAX || at + 1 >= end {
-                        pending = None;
-                        commit = Some((at, clen, cdist));
-                    } else {
-                        pending = Some((clen, cdist, cscore));
+                }
+                if is_binary {
+                    let mut at = sb_start;
+                    let mut ins = meta_carry;
+                    while at < sb_end {
+                        let reach = at.min(window);
+                        let rem = sb_end - at;
+                        let min_run = if recent[0] == 1 { 4 } else { 6 };
+                        if reach >= 1 && rem >= min_run {
+                            // SAFETY: `at >= 1` and `at + rem <= sb_end <= data.len()`.
+                            let pb = unsafe { *ptr.add(at - 1) };
+                            let pair = u16::from(pb) * 0x0101;
+                            // SAFETY: `at + 2 <= sb_end <= data.len()`.
+                            if unsafe { read_u16_unchecked(ptr, at) } == pair {
+                                // SAFETY: `at + rem <= sb_end <= data.len()`.
+                                let rlen = 2 + unsafe {
+                                    common_unchecked(ptr.add(at + 1), ptr.add(at + 2), rem - 2)
+                                };
+                                if rlen >= min_run {
+                                    out.push(Command {
+                                        insert: ins,
+                                        copy: rlen as u32,
+                                        distance: 1,
+                                    });
+                                    if recent[0] != 1 {
+                                        push(&mut recent, 1);
+                                    }
+                                    ins = 0;
+                                    // SAFETY: `limit4` and `limit8` bound reads to `data`.
+                                    unsafe {
+                                        self.insert_skipped(ptr, at, at + rlen, limit4, limit8)
+                                    };
+                                    at += rlen;
+                                    continue;
+                                }
+                            }
+                        }
+                        ins += 1;
                         at += 1;
                     }
-                } else {
-                    pending = None;
-                    commit = Some((at - 1, plen, pdist));
+                    meta_carry = ins;
+                    continue;
                 }
-            } else if let Some((clen, cdist, cscore)) = cand {
-                misses = 0;
-                if clen >= LAZY_MAX || at + 1 >= end {
-                    commit = Some((at, clen, cdist));
-                } else {
-                    pending = Some((clen, cdist, cscore));
-                    at += 1;
+            }
+            self.cache_buf.clear();
+            self.cache_buf.resize(sb_len, CachedPos::default());
+            pass1_cmds.clear();
+
+            #[cfg(target_arch = "x86_64")]
+            if self.has_avx2 {
+                // SAFETY: runtime detection verified AVX2 support above.
+                unsafe {
+                    self.pass1_avx2(
+                        ptr,
+                        sb_start,
+                        sb_end,
+                        limit4,
+                        limit8,
+                        window,
+                        range.start,
+                        &lit_prefix,
+                        recent,
+                        &mut pass1_cmds,
+                    );
                 }
             } else {
-                misses = misses.saturating_add(1);
-                insert += 1;
-                at += 1;
+                self.pass1_scalar(
+                    ptr,
+                    sb_start,
+                    sb_end,
+                    limit4,
+                    limit8,
+                    window,
+                    range.start,
+                    &lit_prefix,
+                    recent,
+                    &mut pass1_cmds,
+                );
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            self.pass1_scalar(
+                ptr,
+                sb_start,
+                sb_end,
+                limit4,
+                limit8,
+                window,
+                range.start,
+                &lit_prefix,
+                recent,
+                &mut pass1_cmds,
+            );
 
-            if let Some((mstart, mlen, mdist)) = commit {
-                let already_inserted_to = at + 1;
-                commands.push(Command {
-                    insert,
-                    copy: mlen as u32,
-                    distance: mdist,
-                });
-                insert = 0;
-                if mdist != recent[0] {
-                    push(&mut recent, mdist);
-                }
-                let match_end = mstart + mlen;
-                let ins_start = (mstart + 1).max(already_inserted_to);
-                let limit4 = end.saturating_sub(3);
-                let ins_end = match_end.min(limit4);
-                if ins_start < ins_end {
-                    self.insert_skipped(ptr, ins_start, ins_end, hash_shift, win_mask);
-                }
-                at = match_end;
-            }
-        }
+            // Calibrate exact costs strictly from Pass-1's unmatched literals.
+            costs.fit_from_unmatched(data, sb_start..sb_end, &pass1_cmds, recent);
 
-        if let Some((plen, pdist, _)) = pending {
-            commands.push(Command {
-                insert,
-                copy: plen as u32,
-                distance: pdist,
-            });
-            insert = 0;
-            let match_end = (at - 1) + plen;
-            if match_end < end {
-                insert = (end - match_end) as u32;
+            // Pass 2: single L1d-resident Forward DP pass over cached matches.
+            let mut p2_rec = recent;
+            let mut p2_carry = meta_carry;
+            let mut c_start = sb_start;
+            while c_start < sb_end {
+                let c_end = (c_start + DP_CHUNK).min(sb_end);
+                let (nr, nc) = self.run_fast_dp_chunk(
+                    ptr, c_start, c_end, window, sb_start, p2_rec, p2_carry, &costs, out,
+                );
+                p2_rec = nr;
+                p2_carry = nc;
+                c_start = c_end;
             }
+            recent = p2_rec;
+            meta_carry = p2_carry;
         }
-        if insert > 0 || commands.is_empty() {
-            commands.push(Command {
-                insert,
+        if meta_carry > 0 || out.is_empty() {
+            out.push(Command {
+                insert: meta_carry,
                 copy: 0,
                 distance: 0,
             });
         }
     }
 
-    /// Inserts position `at` (when `at + 4 <= end`) and returns the highest-
-    /// scoring match `(len, dist, score)` with `score > 0`, or `None`.
-    /// O(chain_limit).
+    /// Inserts position `pos` into the 4-byte and optional 6-byte packed tables.
+    /// O(1).
+    ///
+    /// # Safety
+    /// `pos < limit8` when `use_long6` is true, and `pos + 4 <= data.len()`.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn find_match(
-        &mut self,
-        data: &[u8],
-        at: usize,
-        end: usize,
-        window: usize,
-        max_chain_dist: usize,
-        recent: &[u32; 4],
-        lit_cost: i32,
-        hash_shift: u32,
-        win_mask: usize,
-        chain_limit: usize,
-    ) -> Option<(usize, u32, i32)> {
-        let max_len = end - at;
-        if max_len < 2 {
-            return None;
-        }
-        let ptr = data.as_ptr();
-        let reach = at.min(window);
-
-        let mut best_len = 0usize;
-        let mut best_dist = 0u32;
-        let mut best_score = 0i32;
-
-        // 1. Check `recent[0]` (implicit distance: zero distance bits).
-        let r0 = recent[0] as usize;
-        if r0 <= reach && r0 > 0 {
-            // SAFETY: `at >= r0` and `at + 2 <= end <= data.len()`.
-            if unsafe { read_u16_unchecked(ptr, at - r0) == read_u16_unchecked(ptr, at) } {
-                // SAFETY: `at - r0 + max_len <= data.len()` and `at + max_len <= data.len()`.
-                let len = 2 + unsafe {
-                    common_unchecked(ptr.add(at - r0 + 2), ptr.add(at + 2), max_len - 2)
-                };
-                // Implicit distance costs only command bits (~40 in 1/16-bit units).
-                let score = (len as i32) * lit_cost - 40;
-                if score > best_score {
-                    best_len = len;
-                    best_dist = recent[0];
-                    best_score = score;
-                }
-            }
-        }
-
-        // 1b. Check RLE distance 1 directly when not already `recent[0]`.
-        if r0 != 1 && reach >= 1 && max_len >= 3 {
-            // SAFETY: `at >= 1` and `at + 2 < end <= data.len()`.
-            let (prev_byte, b0, b1) = unsafe { (*ptr.add(at - 1), *ptr.add(at), *ptr.add(at + 1)) };
-            if b0 == prev_byte && b1 == prev_byte {
-                // SAFETY: `at + max_len <= end <= data.len()`.
-                let len =
-                    2 + unsafe { common_unchecked(ptr.add(at + 1), ptr.add(at + 2), max_len - 2) };
-                // Distance 1 uses the smallest distance symbol and primes `recent[0] = 1`.
-                let score = (len as i32) * lit_cost - 80;
-                if score > best_score {
-                    best_len = len;
-                    best_dist = 1;
-                    best_score = score;
-                }
-            }
-        }
-
-        // Insert `at` into the 4-byte hash chain whenever 4 bytes remain.
-        let mut chain_head = NONE;
-        let mut cur4 = 0u32;
-        if max_len >= 4 {
-            // SAFETY: `at + 4 <= end <= data.len()`.
-            cur4 = unsafe { read_u32_unchecked(ptr, at) };
-            let h = hash4(cur4, hash_shift);
-            // SAFETY: `h < self.head.len()` and `at & win_mask < self.prev.len()`.
-            unsafe {
-                chain_head = *self.head.get_unchecked(h);
-                *self.head.get_unchecked_mut(h) = at as u32;
-                *self.prev.get_unchecked_mut(at & win_mask) = chain_head;
-            }
-        }
-
-        if best_len >= NICE_LEN || (best_dist == 1 && best_len >= 3 && lit_cost <= 32) {
-            return Some((best_len, best_dist, best_score));
-        }
-
-        // 2. Check other recent-distance short codes (1..16).
-        if max_len >= 3 {
-            let mut codes = short_codes(data, at, recent, reach) & !1;
-            while codes > 0 {
-                let code = codes.trailing_zeros() as usize;
-                codes &= codes - 1;
-                let Ok(dist) = short_distance(recent, code) else {
-                    continue;
-                };
-                let d = dist as usize;
-                if d > reach {
-                    continue;
-                }
-                // SAFETY: `at >= d` and `at + max_len <= data.len()`.
-                let len = unsafe { common_unchecked(ptr.add(at - d), ptr.add(at), max_len) };
-                if len >= 3 {
-                    // Explicit short code costs ~6 bits (~96 in 1/16-bit units).
-                    let score = (len as i32) * lit_cost - 96;
-                    if score > best_score {
-                        best_len = len;
-                        best_dist = dist;
-                        best_score = score;
-                        if best_len >= NICE_LEN {
-                            return Some((best_len, best_dist, best_score));
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Search 4-byte hash chain.
-        if max_len < 4 || chain_head == NONE {
-            return (best_score > 0).then_some((best_len, best_dist, best_score));
-        }
-
-        let prev = self.prev.as_ptr();
-        let mut cand_u32 = chain_head;
-        let mut remaining = chain_limit;
-        let mut use_sentinel = best_len >= 4 && best_len < max_len;
-        let mut check_off = if use_sentinel { best_len - 1 } else { 0 };
-        let mut check_u16 = if use_sentinel {
-            // SAFETY: `check_off + 2 <= best_len + 1 <= max_len`.
-            unsafe { read_u16_unchecked(ptr, at + check_off) }
-        } else {
-            0
-        };
-
-        while remaining > 0 && cand_u32 != NONE {
-            remaining -= 1;
-            let cand = cand_u32 as usize;
-            let dist = at - cand;
-            if dist > max_chain_dist {
-                break;
-            }
-            let matched = if use_sentinel {
-                // SAFETY: `cand < at` and `cand + check_off + 2 <= cand + max_len <= data.len()`.
-                unsafe {
-                    read_u16_unchecked(ptr, cand + check_off) == check_u16
-                        && read_u32_unchecked(ptr, cand) == cur4
-                }
+    unsafe fn insert_one(&mut self, ptr: *const u8, pos: usize, limit8: usize) {
+        let pm = self.pos_mask;
+        // SAFETY: caller guarantees `pos + 4 <= data.len()`.
+        let v = unsafe { read_u32_unchecked(ptr, pos) };
+        let (h4, tag4) = hash4_and_tag(v, self.h4_shift, self.pos_bits);
+        let entry4 = tag4 | ((pos as u32) & pm);
+        // SAFETY: `h4 < self.buckets16.len()`.
+        unsafe { self.buckets16.get_unchecked_mut(h4) }.insert(entry4);
+        if self.use_long6 && pos < limit8 {
+            // SAFETY: `pos < limit8` ensures `pos + 8 <= data.len()`.
+            let v8 = unsafe { read_u64_unchecked(ptr, pos) };
+            let (h6, tag6) = hash6_and_tag(v8, self.h6_shift, self.pos_bits);
+            let entry6 = tag6 | ((pos as u32) & pm);
+            if self.use_long6_8 {
+                // SAFETY: `h6 < self.long6_8.len()`.
+                unsafe { self.long6_8.get_unchecked_mut(h6) }.insert(entry6);
             } else {
-                // SAFETY: `cand < at` and `cand + 4 <= data.len()`.
-                unsafe { read_u32_unchecked(ptr, cand) == cur4 }
-            };
-            if matched {
-                // SAFETY: `cand + max_len <= data.len()` and `at + max_len <= data.len()`.
-                let len = 4 + unsafe {
-                    common_unchecked(ptr.add(cand + 4), ptr.add(at + 4), max_len - 4)
-                };
-                let dist_bits = 31 - (dist as u32).leading_zeros();
-                // Command + distance symbol + extra bits ≈ 11 + log2(dist) bits.
-                let score = (len as i32) * lit_cost - (176 + (dist_bits as i32) * 16);
-                if score > best_score {
-                    best_len = len;
-                    best_dist = dist as u32;
-                    best_score = score;
-                    if best_len >= NICE_LEN || best_len == max_len {
-                        break;
-                    }
-                    use_sentinel = true;
-                    check_off = best_len - 1;
-                    // SAFETY: `at + check_off + 2 <= at + max_len <= data.len()`.
-                    check_u16 = unsafe { read_u16_unchecked(ptr, at + check_off) };
-                    if best_len >= 16 && remaining > 4 {
-                        remaining = 4;
-                    }
-                }
+                // SAFETY: `h6 < self.long6.len()`.
+                let slot = unsafe { self.long6.get_unchecked_mut(h6) };
+                *slot = [entry6, slot[0], slot[1], slot[2]];
             }
-            // SAFETY: `cand & win_mask < self.prev.len()`.
-            cand_u32 = unsafe { *prev.add(cand & win_mask) };
         }
-
-        (best_score > 0).then_some((best_len, best_dist, best_score))
     }
 
-    /// Inserts intermediate positions covered by an accepted match into the
-    /// 4-byte hash chain. O(min(end - start, INSERT_LIMIT)).
+    /// Inserts boundary positions of a long skipped match into the packed tables.
+    /// O(min(end - start, INSERT_ALL_MAX)).
+    ///
+    /// # Safety
+    /// `limit4 <= data.len() - 3` and `limit8 <= data.len() - 7`.
     #[inline]
-    fn insert_skipped(
+    unsafe fn insert_skipped(
         &mut self,
         ptr: *const u8,
         start: usize,
         end: usize,
-        hash_shift: u32,
-        win_mask: usize,
+        limit4: usize,
+        limit8: usize,
     ) {
-        let insert_one = |pos: usize, head: &mut [u32], prev: &mut [u32]| {
-            // SAFETY: `pos < end <= data.len() - 3`, so `pos + 4 <= data.len()`.
-            let v = unsafe { read_u32_unchecked(ptr, pos) };
-            let h = hash4(v, hash_shift);
-            // SAFETY: `h < head.len()` and `pos & win_mask < prev.len()`.
-            unsafe {
-                let old = *head.get_unchecked(h);
-                *head.get_unchecked_mut(h) = pos as u32;
-                *prev.get_unchecked_mut(pos & win_mask) = old;
-            }
-        };
-        if end - start <= INSERT_LIMIT {
-            for pos in start..end {
-                insert_one(pos, &mut self.head, &mut self.prev);
-            }
-        } else {
-            for pos in start..(start + 3).min(end) {
-                insert_one(pos, &mut self.head, &mut self.prev);
-            }
-            for pos in end.saturating_sub(2)..end {
-                insert_one(pos, &mut self.head, &mut self.prev);
+        let ins_end = end.min(limit4);
+        if start >= ins_end {
+            return;
+        }
+        // SAFETY: `pos < ins_end <= limit4`.
+        unsafe {
+            if ins_end - start <= INSERT_ALL_MAX {
+                for pos in start..ins_end {
+                    self.insert_one(ptr, pos, limit8);
+                }
+            } else {
+                for pos in start..(start + 2).min(ins_end) {
+                    self.insert_one(ptr, pos, limit8);
+                }
+                for pos in ins_end.saturating_sub(2).max(start + 2)..ins_end {
+                    self.insert_one(ptr, pos, limit8);
+                }
             }
         }
     }
-}
 
-/// The distance that the short code `code` < 16 stands for after the last four
-/// distances, the latest first. O(1).
-#[inline]
-fn short_distance(recent: &[u32; 4], code: usize) -> Result<u32, Error> {
-    let (from, more) = SHORT_CODES[code];
-    moved(recent[from], more)
+    /// Scans the 3-byte hash table when no match of length >= 5 was found. O(1).
+    ///
+    /// # Safety
+    /// `at + 4 <= end <= data.len()` and `reach <= at`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn probe3(
+        &mut self,
+        ptr: *const u8,
+        at: usize,
+        cur4: u32,
+        max_len: usize,
+        reach: usize,
+        best_len: &mut usize,
+        best_dist: &mut u32,
+        alt_len: &mut usize,
+        alt_dist: &mut u32,
+    ) {
+        let h3 = hash3(cur4, self.h3_shift);
+        // SAFETY: `h3 < self.head3.len()`.
+        let [p3a, p3b] = unsafe {
+            let slot = self.head3.get_unchecked_mut(h3);
+            let prev = *slot;
+            *slot = [at as u32, prev[0]];
+            prev
+        };
+        if *best_len >= 5 {
+            return;
+        }
+        for p3 in [p3a, p3b] {
+            if p3 == NONE {
+                break;
+            }
+            let cand = p3 as usize;
+            if cand >= at {
+                continue;
+            }
+            let d = at - cand;
+            if d <= MAX_DIST_3
+                && d <= reach
+                // SAFETY: `d <= reach <= at` and `at + 4 <= data.len()`.
+                && ((unsafe { read_u32_unchecked(ptr, cand) } ^ cur4) & 0x00ff_ffff) == 0
+            {
+                // SAFETY: `cand + max_len <= data.len()` and `at + max_len <= data.len()`.
+                let len = 3 + unsafe {
+                    common_unchecked(ptr.add(cand + 3), ptr.add(at + 3), max_len - 3)
+                };
+                if len > *best_len {
+                    if *best_len > 0 && *best_dist < d as u32 {
+                        *alt_len = *best_len;
+                        *alt_dist = *best_dist;
+                    }
+                    *best_len = len;
+                    *best_dist = d as u32;
+                } else if len >= 3
+                    && (*alt_len == 0 || (d as u32) < *alt_dist)
+                    && (d as u32) < *best_dist
+                {
+                    *alt_len = len;
+                    *alt_dist = d as u32;
+                }
+                break;
+            }
+        }
+    }
+
+    /// Pass-1 greedy step shared by AVX2 and scalar probing paths. O(1) amortized.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for `sb_end` bytes, `at < sb_end`, `limit4 <= sb_end - 3`
+    /// (relative to meta-block end), and `at >= pref_base`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass1_step(
+        &mut self,
+        ptr: *const u8,
+        at: usize,
+        sb_start: usize,
+        sb_end: usize,
+        limit4: usize,
+        limit8: usize,
+        reach: usize,
+        pref_base: usize,
+        lit_prefix: &[u32],
+        h_len: usize,
+        h_dist: u32,
+        a_len: usize,
+        a_dist: u32,
+        st: &mut Pass1State,
+        pass1_cmds: &mut Vec<Command>,
+    ) -> usize {
+        let ci = at - sb_start;
+        // SAFETY: `ci < self.cache_buf.len() == sb_end - sb_start`.
+        unsafe {
+            *self.cache_buf.get_unchecked_mut(ci) = CachedPos {
+                m0: if h_len >= 3 {
+                    pack_cache(h_len, h_dist)
+                } else {
+                    0
+                },
+                m1: if a_len >= 3 {
+                    pack_cache(a_len, a_dist)
+                } else {
+                    0
+                },
+            };
+        }
+        if at >= st.next_emit {
+            let rem = sb_end - at;
+            // SAFETY: `at - pref_base < lit_prefix.len()`.
+            let p_at = unsafe { *lit_prefix.get_unchecked(at - pref_base) };
+            let r0 = st.rec[0] as usize;
+            let mut best_l = 0usize;
+            let mut best_d = 0u32;
+            let mut best_g = 0i64;
+            if rem >= 2
+                && r0 > 0
+                && r0 <= reach
+                // SAFETY: `at >= r0` and `at + 2 <= sb_end <= data.len()`.
+                && unsafe { read_u16_unchecked(ptr, at - r0) == read_u16_unchecked(ptr, at) }
+            {
+                // SAFETY: `at - r0 + rem <= data.len()` and `at + rem <= data.len()`.
+                let rl =
+                    2 + unsafe { common_unchecked(ptr.add(at - r0 + 2), ptr.add(at + 2), rem - 2) };
+                // SAFETY: `at + rl - pref_base < lit_prefix.len()`.
+                let lc =
+                    unsafe { *lit_prefix.get_unchecked(at + rl - pref_base) }.wrapping_sub(p_at);
+                let mc = 5 * FINE + COPY_EXTRA[copy_code(rl as u32)] * FINE;
+                let g = i64::from(lc) - i64::from(mc);
+                if g > best_g {
+                    best_l = rl;
+                    best_d = st.rec[0];
+                    best_g = g;
+                }
+            }
+            if h_len >= 3 {
+                // SAFETY: `at + h_len - pref_base < lit_prefix.len()`.
+                let lc =
+                    unsafe { *lit_prefix.get_unchecked(at + h_len - pref_base) }.wrapping_sub(p_at);
+                let sc = find_short_code(&st.rec, h_dist);
+                let dc = if sc == 0 {
+                    0
+                } else if sc < 16 {
+                    5 * FINE
+                } else if h_dist <= 15 {
+                    6 * FINE
+                } else {
+                    (6 + (h_dist - 12).ilog2() - 1) * FINE
+                };
+                let mc = 6 * FINE + COPY_EXTRA[copy_code(h_len as u32)] * FINE + dc;
+                let g = i64::from(lc) - i64::from(mc);
+                if g > best_g {
+                    best_l = h_len;
+                    best_d = h_dist;
+                    best_g = g;
+                }
+            }
+            if let Some((pat, pl, pd, pg)) = st.pend.take() {
+                if best_l > 0 && best_g > pg + (FINE as i64 / 2) {
+                    st.ins += 1;
+                    if best_l >= 24 {
+                        pass1_cmds.push(Command {
+                            insert: st.ins,
+                            copy: best_l as u32,
+                            distance: best_d,
+                        });
+                        if best_d != st.rec[0] {
+                            push(&mut st.rec, best_d);
+                        }
+                        st.ins = 0;
+                        st.next_emit = at + best_l;
+                    } else {
+                        st.pend = Some((at, best_l, best_d, best_g));
+                        st.next_emit = at + 1;
+                    }
+                } else {
+                    pass1_cmds.push(Command {
+                        insert: st.ins,
+                        copy: pl as u32,
+                        distance: pd,
+                    });
+                    if pd != st.rec[0] {
+                        push(&mut st.rec, pd);
+                    }
+                    st.ins = 0;
+                    st.next_emit = pat + pl;
+                }
+            } else if best_l >= 24 {
+                pass1_cmds.push(Command {
+                    insert: st.ins,
+                    copy: best_l as u32,
+                    distance: best_d,
+                });
+                if best_d != st.rec[0] {
+                    push(&mut st.rec, best_d);
+                }
+                st.ins = 0;
+                st.next_emit = at + best_l;
+                if best_l >= NICE_LEN {
+                    if best_l > h_len {
+                        self.cache_buf[ci].m0 = pack_cache(best_l, best_d);
+                    }
+                    // SAFETY: `limit4` and `limit8` bound reads to `data`.
+                    unsafe { self.insert_skipped(ptr, at + 1, at + best_l, limit4, limit8) };
+                    return at + best_l;
+                }
+            } else if best_l > 0 {
+                st.pend = Some((at, best_l, best_d, best_g));
+                st.next_emit = at + 1;
+            } else {
+                st.ins += 1;
+                st.next_emit = at + 1;
+            }
+        }
+        at + 1
+    }
+
+    /// Finalizes Pass-1 trailing pending match or literal run. O(1).
+    #[inline]
+    fn finish_pass1(sb_end: usize, st: Pass1State, pass1_cmds: &mut Vec<Command>) {
+        if let Some((pat, pl, pd, _)) = st.pend {
+            pass1_cmds.push(Command {
+                insert: st.ins,
+                copy: pl as u32,
+                distance: pd,
+            });
+            let tail = sb_end - (pat + pl);
+            if tail > 0 {
+                pass1_cmds.push(Command {
+                    insert: tail as u32,
+                    copy: 0,
+                    distance: 0,
+                });
+            }
+        } else if st.ins > 0 {
+            pass1_cmds.push(Command {
+                insert: st.ins,
+                copy: 0,
+                distance: 0,
+            });
+        }
+    }
+
+    /// AVX2 Pass-1 full-position `BigPacked` scan populating `cache_buf` and
+    /// `pass1_cmds`. O(sb_end - sb_start).
+    ///
+    /// # Safety
+    /// Caller guarantees AVX2 is available and `ptr` is valid for at least
+    /// `sb_end` bytes.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass1_avx2(
+        &mut self,
+        ptr: *const u8,
+        sb_start: usize,
+        sb_end: usize,
+        limit4: usize,
+        limit8: usize,
+        window: usize,
+        pref_base: usize,
+        lit_prefix: &[u32],
+        recent: [u32; 4],
+        pass1_cmds: &mut Vec<Command>,
+    ) {
+        let mut st = Pass1State {
+            rec: recent,
+            ins: 0,
+            next_emit: sb_start,
+            pend: None,
+        };
+        let pm = self.pos_mask;
+        let tm = self.tag_mask;
+        let wrap_pos = self.pos_bits == 24;
+        let mut at = sb_start;
+        while at < sb_end {
+            let reach = at.min(window);
+            let max_len = sb_end - at;
+            let mut best_len = 0usize;
+            let mut best_dist = 0u32;
+            let mut alt_len = 0usize;
+            let mut alt_dist = 0u32;
+            if at < limit4 && max_len >= 4 {
+                // SAFETY: `at + 4 <= sb_end <= data.len()`.
+                let cur4 = unsafe { read_u32_unchecked(ptr, at) };
+                let (h4, tag4) = hash4_and_tag(cur4, self.h4_shift, self.pos_bits);
+                let entry4 = tag4 | ((at as u32) & pm);
+                let mut check_u16 = 0u16;
+                // SAFETY: `h4 < self.buckets16.len()`.
+                let bucket = unsafe { self.buckets16.get_unchecked_mut(h4) };
+                // SAFETY: AVX2 is enabled on this function.
+                let mut mask = unsafe { match_packed16_avx2(&bucket.entries, tag4, tm) };
+                while mask != 0 {
+                    let k = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let Some(dist) = resolve_dist(at, bucket.entries[k], pm, reach) else {
+                        if !wrap_pos && bucket.entries[k] != NONE {
+                            let d = (at as u32).wrapping_sub(bucket.entries[k] & pm) & pm;
+                            if d as usize > reach {
+                                break;
+                            }
+                        }
+                        continue;
+                    };
+                    let cand = at - dist;
+                    if best_len >= 4
+                        // SAFETY: `cand + best_len + 1 <= at + max_len <= data.len()`.
+                        && unsafe { read_u16_unchecked(ptr, cand + best_len - 1) } != check_u16
+                    {
+                        continue;
+                    }
+                    // SAFETY: `cand + 4 <= data.len()`.
+                    if unsafe { read_u32_unchecked(ptr, cand) } != cur4 {
+                        continue;
+                    }
+                    // SAFETY: `cand + max_len <= data.len()` and `at + max_len <= data.len()`.
+                    let len = 4 + unsafe {
+                        common_unchecked(ptr.add(cand + 4), ptr.add(at + 4), max_len - 4)
+                    };
+                    if len > best_len {
+                        if best_len > 0 && best_dist < dist as u32 {
+                            alt_len = best_len;
+                            alt_dist = best_dist;
+                        }
+                        best_len = len;
+                        best_dist = dist as u32;
+                        if best_len >= NICE_LEN || best_len == max_len {
+                            break;
+                        }
+                        // SAFETY: `at + best_len + 1 <= at + max_len <= data.len()`.
+                        check_u16 = unsafe { read_u16_unchecked(ptr, at + best_len - 1) };
+                    }
+                }
+                bucket.insert(entry4);
+
+                if self.use_long6 && at < limit8 && max_len >= 6 {
+                    // SAFETY: `at < limit8` guarantees `at + 8 <= data.len()`.
+                    let cur8 = unsafe { read_u64_unchecked(ptr, at) };
+                    let (h6, tag6) = hash6_and_tag(cur8, self.h6_shift, self.pos_bits);
+                    let entry6 = tag6 | ((at as u32) & pm);
+                    let hi16 = (cur8 >> 32) as u16;
+                    if self.use_long6_8 {
+                        // SAFETY: `h6 < self.long6_8.len()`.
+                        let b6 = unsafe { self.long6_8.get_unchecked_mut(h6) };
+                        if best_len < NICE_LEN {
+                            // SAFETY: AVX2 is enabled on this function.
+                            let mut mask = unsafe { match_packed8_avx2(&b6.entries, tag6, tm) };
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let Some(dist) = resolve_dist(at, b6.entries[k], pm, reach) else {
+                                    if !wrap_pos && b6.entries[k] != NONE {
+                                        let d = (at as u32).wrapping_sub(b6.entries[k] & pm) & pm;
+                                        if d as usize > reach {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                };
+                                let cand = at - dist;
+                                // SAFETY: `cand + 6 <= at + 6 <= sb_end <= data.len()`.
+                                if unsafe {
+                                    read_u32_unchecked(ptr, cand) == cur4
+                                        && read_u16_unchecked(ptr, cand + 4) == hi16
+                                } {
+                                    // SAFETY: `cand + max_len <= data.len()`.
+                                    let len = 6 + unsafe {
+                                        common_unchecked(
+                                            ptr.add(cand + 6),
+                                            ptr.add(at + 6),
+                                            max_len - 6,
+                                        )
+                                    };
+                                    if len > best_len {
+                                        if best_len > 0 && best_dist < dist as u32 {
+                                            alt_len = best_len;
+                                            alt_dist = best_dist;
+                                        }
+                                        best_len = len;
+                                        best_dist = dist as u32;
+                                        if best_len >= NICE_LEN || best_len == max_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        b6.insert(entry6);
+                    } else {
+                        // SAFETY: `h6 < self.long6.len()`.
+                        let slot = unsafe { self.long6.get_unchecked_mut(h6) };
+                        let prev6 = *slot;
+                        *slot = [entry6, prev6[0], prev6[1], prev6[2]];
+                        if best_len < NICE_LEN {
+                            // SAFETY: AVX2 implies SSE2.
+                            let mut mask = unsafe { match_packed4_sse(&prev6, tag6, tm) };
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let Some(dist) = resolve_dist(at, prev6[k], pm, reach) else {
+                                    if !wrap_pos && prev6[k] != NONE {
+                                        let d = (at as u32).wrapping_sub(prev6[k] & pm) & pm;
+                                        if d as usize > reach {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                };
+                                let cand = at - dist;
+                                // SAFETY: `cand + 6 <= at + 6 <= sb_end <= data.len()`.
+                                if unsafe {
+                                    read_u32_unchecked(ptr, cand) == cur4
+                                        && read_u16_unchecked(ptr, cand + 4) == hi16
+                                } {
+                                    // SAFETY: `cand + max_len <= data.len()`.
+                                    let len = 6 + unsafe {
+                                        common_unchecked(
+                                            ptr.add(cand + 6),
+                                            ptr.add(at + 6),
+                                            max_len - 6,
+                                        )
+                                    };
+                                    if len > best_len {
+                                        if best_len > 0 && best_dist < dist as u32 {
+                                            alt_len = best_len;
+                                            alt_dist = best_dist;
+                                        }
+                                        best_len = len;
+                                        best_dist = dist as u32;
+                                        if best_len >= NICE_LEN || best_len == max_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // SAFETY: `at + 4 <= sb_end <= data.len()`.
+                unsafe {
+                    self.probe3(
+                        ptr,
+                        at,
+                        cur4,
+                        max_len,
+                        reach,
+                        &mut best_len,
+                        &mut best_dist,
+                        &mut alt_len,
+                        &mut alt_dist,
+                    );
+                }
+            }
+            // SAFETY: bounds checked by caller.
+            at = unsafe {
+                self.pass1_step(
+                    ptr, at, sb_start, sb_end, limit4, limit8, reach, pref_base, lit_prefix,
+                    best_len, best_dist, alt_len, alt_dist, &mut st, pass1_cmds,
+                )
+            };
+        }
+        Self::finish_pass1(sb_end, st, pass1_cmds);
+    }
+
+    /// Scalar fallback Pass-1 full-position `BigPacked` scan for ARM64 and
+    /// x86-64 CPUs without AVX2. O(sb_end - sb_start).
+    #[allow(clippy::too_many_arguments)]
+    fn pass1_scalar(
+        &mut self,
+        ptr: *const u8,
+        sb_start: usize,
+        sb_end: usize,
+        limit4: usize,
+        limit8: usize,
+        window: usize,
+        pref_base: usize,
+        lit_prefix: &[u32],
+        recent: [u32; 4],
+        pass1_cmds: &mut Vec<Command>,
+    ) {
+        let mut st = Pass1State {
+            rec: recent,
+            ins: 0,
+            next_emit: sb_start,
+            pend: None,
+        };
+        let pm = self.pos_mask;
+        let tm = self.tag_mask;
+        let wrap_pos = self.pos_bits == 24;
+        let mut at = sb_start;
+        while at < sb_end {
+            let reach = at.min(window);
+            let max_len = sb_end - at;
+            let mut best_len = 0usize;
+            let mut best_dist = 0u32;
+            let mut alt_len = 0usize;
+            let mut alt_dist = 0u32;
+            if at < limit4 && max_len >= 4 {
+                // SAFETY: `at + 4 <= sb_end <= data.len()`.
+                let cur4 = unsafe { read_u32_unchecked(ptr, at) };
+                let (h4, tag4) = hash4_and_tag(cur4, self.h4_shift, self.pos_bits);
+                let entry4 = tag4 | ((at as u32) & pm);
+                let mut check_u16 = 0u16;
+                let bucket = &mut self.buckets16[h4];
+                let mut mask = match_packed_scalar(&bucket.entries, tag4, tm);
+                while mask != 0 {
+                    let k = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let delta = (at as u32).wrapping_sub(bucket.entries[k] & pm) & pm;
+                    if delta == 0 || delta as usize > reach {
+                        if !wrap_pos && bucket.entries[k] != NONE && delta as usize > reach {
+                            break;
+                        }
+                        continue;
+                    }
+                    let cand = at - delta as usize;
+                    // SAFETY: `cand < at` and `cand + max_len <= data.len()`.
+                    unsafe {
+                        if best_len >= 4
+                            && read_u16_unchecked(ptr, cand + best_len - 1) != check_u16
+                        {
+                            continue;
+                        }
+                        if read_u32_unchecked(ptr, cand) != cur4 {
+                            continue;
+                        }
+                        let len =
+                            4 + common_unchecked(ptr.add(cand + 4), ptr.add(at + 4), max_len - 4);
+                        if len > best_len {
+                            if best_len > 0 && best_dist < delta {
+                                alt_len = best_len;
+                                alt_dist = best_dist;
+                            }
+                            best_len = len;
+                            best_dist = delta;
+                            if best_len >= NICE_LEN || best_len == max_len {
+                                break;
+                            }
+                            check_u16 = read_u16_unchecked(ptr, at + best_len - 1);
+                        }
+                    }
+                }
+                bucket.insert(entry4);
+
+                if self.use_long6 && at < limit8 && max_len >= 6 {
+                    // SAFETY: `at < limit8` guarantees `at + 8 <= data.len()`.
+                    let cur8 = unsafe { read_u64_unchecked(ptr, at) };
+                    let (h6, tag6) = hash6_and_tag(cur8, self.h6_shift, self.pos_bits);
+                    let entry6 = tag6 | ((at as u32) & pm);
+                    let hi16 = (cur8 >> 32) as u16;
+                    if self.use_long6_8 {
+                        let b6 = &mut self.long6_8[h6];
+                        if best_len < NICE_LEN {
+                            let mut mask = match_packed_scalar(&b6.entries, tag6, tm);
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let delta = (at as u32).wrapping_sub(b6.entries[k] & pm) & pm;
+                                if delta == 0 || delta as usize > reach {
+                                    if !wrap_pos && b6.entries[k] != NONE && delta as usize > reach
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let cand = at - delta as usize;
+                                // SAFETY: `cand + max_len <= data.len()`.
+                                unsafe {
+                                    if read_u32_unchecked(ptr, cand) == cur4
+                                        && read_u16_unchecked(ptr, cand + 4) == hi16
+                                    {
+                                        let len = 6 + common_unchecked(
+                                            ptr.add(cand + 6),
+                                            ptr.add(at + 6),
+                                            max_len - 6,
+                                        );
+                                        if len > best_len {
+                                            if best_len > 0 && best_dist < delta {
+                                                alt_len = best_len;
+                                                alt_dist = best_dist;
+                                            }
+                                            best_len = len;
+                                            best_dist = delta;
+                                            if best_len >= NICE_LEN || best_len == max_len {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        b6.insert(entry6);
+                    } else {
+                        let slot = &mut self.long6[h6];
+                        let prev6 = *slot;
+                        *slot = [entry6, prev6[0], prev6[1], prev6[2]];
+                        if best_len < NICE_LEN {
+                            let mut mask = match_packed_scalar(&prev6, tag6, tm);
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let delta = (at as u32).wrapping_sub(prev6[k] & pm) & pm;
+                                if delta == 0 || delta as usize > reach {
+                                    if !wrap_pos && prev6[k] != NONE && delta as usize > reach {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let cand = at - delta as usize;
+                                // SAFETY: `cand + max_len <= data.len()`.
+                                unsafe {
+                                    if read_u32_unchecked(ptr, cand) == cur4
+                                        && read_u16_unchecked(ptr, cand + 4) == hi16
+                                    {
+                                        let len = 6 + common_unchecked(
+                                            ptr.add(cand + 6),
+                                            ptr.add(at + 6),
+                                            max_len - 6,
+                                        );
+                                        if len > best_len {
+                                            if best_len > 0 && best_dist < delta {
+                                                alt_len = best_len;
+                                                alt_dist = best_dist;
+                                            }
+                                            best_len = len;
+                                            best_dist = delta;
+                                            if best_len >= NICE_LEN || best_len == max_len {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // SAFETY: `at + 4 <= sb_end <= data.len()`.
+                unsafe {
+                    self.probe3(
+                        ptr,
+                        at,
+                        cur4,
+                        max_len,
+                        reach,
+                        &mut best_len,
+                        &mut best_dist,
+                        &mut alt_len,
+                        &mut alt_dist,
+                    );
+                }
+            }
+            // SAFETY: `at < sb_end` and `lit_prefix` spans the meta-block.
+            at = unsafe {
+                self.pass1_step(
+                    ptr, at, sb_start, sb_end, limit4, limit8, reach, pref_base, lit_prefix,
+                    best_len, best_dist, alt_len, alt_dist, &mut st, pass1_cmds,
+                )
+            };
+        }
+        Self::finish_pass1(sb_end, st, pass1_cmds);
+    }
+
+    /// L1d-resident SoA Forward DP over cached matches (`dp_cost: 16 KiB` hot
+    /// array + gated short-distance probes). O(c_end - c_start).
+    #[allow(clippy::too_many_arguments)]
+    fn run_fast_dp_chunk(
+        &mut self,
+        ptr: *const u8,
+        c_start: usize,
+        c_end: usize,
+        window: usize,
+        cache_base: usize,
+        recent_init: [u32; 4],
+        carry_ins_init: u32,
+        costs: &TrueCostModel,
+        out: &mut Vec<Command>,
+    ) -> ([u32; 4], u32) {
+        let clen = c_end - c_start;
+        self.dp_cost.clear();
+        self.dp_cost.resize(clen + 1, u32::MAX / 2);
+        self.dp_meta.resize(clen + 1, DpMeta::INIT);
+        self.dp_cost[0] = 0;
+        self.dp_meta[0] = DpMeta {
+            prev_len: 0,
+            insert_run: carry_ins_init.min(60_000) as u16,
+            prev_dist: 0,
+            recent: recent_init,
+        };
+
+        let cost_ptr = self.dp_cost.as_mut_ptr();
+        let meta_ptr = self.dp_meta.as_mut_ptr();
+        let cptr = self.cache_buf.as_ptr();
+
+        let mut i = 0usize;
+        let mut furthest = 0usize;
+        // SAFETY: `0 <= i < clen`, `dp_cost`/`dp_meta` have length `clen + 1`,
+        // every `target <= clen`, `at - cache_base < cache_buf.len()`, and all
+        // `ptr` offsets stay within `[0, c_end) <= data.len()`.
+        unsafe {
+            while i < clen {
+                let c0 = *cost_ptr.add(i);
+                let m0 = *meta_ptr.add(i);
+                let at = c_start + i;
+                let rem = clen - i;
+                let reach = at.min(window);
+
+                // 1. Literal edge i -> i + 1.
+                let b = *ptr.add(at);
+                let prev_b = if at >= 1 { *ptr.add(at - 1) } else { 0 };
+                let p1 = usize::from(LUT2[usize::from(prev_b)]);
+                let old_ins = u32::from(m0.insert_run);
+                let new_ins = old_ins + 1;
+                let ins_delta =
+                    costs.ins_ov[insert_code(new_ins)] - costs.ins_ov[insert_code(old_ins)];
+                let l_cost = c0 + u32::from(costs.lit_ctx[p1][usize::from(b)]) + ins_delta;
+                if l_cost < *cost_ptr.add(i + 1) {
+                    *cost_ptr.add(i + 1) = l_cost;
+                    *meta_ptr.add(i + 1) = DpMeta {
+                        prev_len: 0,
+                        insert_run: new_ins.min(60_000) as u16,
+                        prev_dist: 0,
+                        recent: m0.recent,
+                    };
+                }
+                if rem < 2 {
+                    i += 1;
+                    continue;
+                }
+
+                let cp = *cptr.add(at - cache_base);
+                let (mut h_len, h_dist) = if cp.m0 != 0 {
+                    unpack_cache(cp.m0)
+                } else {
+                    (0, 0)
+                };
+                if h_len == 127 && rem > 127 {
+                    let cand = at - h_dist as usize;
+                    h_len =
+                        127 + common_unchecked(ptr.add(cand + 127), ptr.add(at + 127), rem - 127);
+                }
+                h_len = h_len.min(rem);
+                let (mut a_len, a_dist) = if cp.m1 != 0 {
+                    unpack_cache(cp.m1)
+                } else {
+                    (0, 0)
+                };
+                a_len = a_len.min(rem);
+
+                let cur2 = read_u16_unchecked(ptr, at);
+                let r0 = m0.recent[0] as usize;
+                let mut r0_len = 0usize;
+                if r0 > 0 && r0 <= reach && read_u16_unchecked(ptr, at - r0) == cur2 {
+                    r0_len = 2 + common_unchecked(ptr.add(at - r0 + 2), ptr.add(at + 2), rem - 2);
+                }
+
+                if i >= furthest && (r0_len >= 32 || (h_len >= 48 && !(r0 == 1 && r0_len >= 8))) {
+                    let (slen, sdist, ssc) = if r0_len >= h_len {
+                        (r0_len, m0.recent[0], 0u8)
+                    } else {
+                        (h_len, h_dist, find_short_code(&m0.recent, h_dist))
+                    };
+                    let ic = insert_code(old_ins);
+                    let imp = usize::from(ssc == 0);
+                    let m_cost = c0
+                        + costs.cmd_net[imp][ic][copy_code(slen as u32)]
+                        + costs.dist_cost(sdist, ssc);
+                    let target = i + slen;
+                    if m_cost < *cost_ptr.add(target) {
+                        *cost_ptr.add(target) = m_cost;
+                        *meta_ptr.add(target) = DpMeta {
+                            prev_len: slen as u16,
+                            insert_run: 0,
+                            prev_dist: sdist,
+                            recent: push_recent_if_needed(m0.recent, sdist, ssc, reach),
+                        };
+                    }
+                    furthest = target;
+                    i = target;
+                    continue;
+                }
+
+                let mut cands: [(usize, u32, u8); 8] = [(0, 0, 16); 8];
+                let mut nc = 0usize;
+                if r0_len >= 2 {
+                    cands[nc] = (r0_len, m0.recent[0], 0);
+                    nc += 1;
+                }
+                let mut best_short = r0_len;
+                // Always probe RLE distance 1 on runs so `recent[0] = 1` survives
+                // long zero/byte-run stretches even when a far hash match exists.
+                if r0 != 1 && reach >= 1 && rem >= 3 && cur2 == u16::from(prev_b) * 0x0101 {
+                    let d1_len = 2 + common_unchecked(ptr.add(at + 1), ptr.add(at + 2), rem - 2);
+                    if d1_len >= 3 && nc < 8 {
+                        if d1_len > best_short {
+                            best_short = d1_len;
+                        }
+                        cands[nc] = (d1_len, 1, find_short_code(&m0.recent, 1));
+                        nc += 1;
+                    }
+                }
+                for (ri, &rd) in m0.recent.iter().enumerate().skip(1) {
+                    let d = rd as usize;
+                    if d > 0 && d <= reach && read_u16_unchecked(ptr, at - d) == cur2 {
+                        let len =
+                            2 + common_unchecked(ptr.add(at - d + 2), ptr.add(at + 2), rem - 2);
+                        if len > r0_len && nc < 8 {
+                            if len > best_short {
+                                best_short = len;
+                            }
+                            cands[nc] = (len, rd, ri as u8);
+                            nc += 1;
+                        }
+                    }
+                }
+                // Gate short-offset checks: only when neither recent nor hash found a >= 6 match.
+                if best_short < 3 && h_len < 6 {
+                    for &(delta, sc) in &[(-1i64, 4u8), (1, 5), (-2, 6), (2, 7)] {
+                        let d = r0 as i64 + delta;
+                        if d > 0
+                            && (d as usize) <= reach
+                            && read_u16_unchecked(ptr, at - d as usize) == cur2
+                        {
+                            let len = 2 + common_unchecked(
+                                ptr.add(at - d as usize + 2),
+                                ptr.add(at + 2),
+                                rem - 2,
+                            );
+                            if len > best_short && nc < 8 {
+                                best_short = len;
+                                cands[nc] = (len, d as u32, sc);
+                                nc += 1;
+                            }
+                        }
+                    }
+                    for &d in &[1usize, 2, 4] {
+                        if d <= reach && d != r0 && read_u16_unchecked(ptr, at - d) == cur2 {
+                            let len =
+                                2 + common_unchecked(ptr.add(at - d + 2), ptr.add(at + 2), rem - 2);
+                            if len > best_short && nc < 8 {
+                                best_short = len;
+                                let sc = find_short_code(&m0.recent, d as u32);
+                                cands[nc] = (len, d as u32, sc);
+                                nc += 1;
+                            }
+                        }
+                    }
+                }
+                if a_len >= 3 && a_len > r0_len && nc < 8 {
+                    cands[nc] = (a_len, a_dist, find_short_code(&m0.recent, a_dist));
+                    nc += 1;
+                }
+                if h_len >= 3 && h_len > r0_len && nc < 8 {
+                    cands[nc] = (h_len, h_dist, find_short_code(&m0.recent, h_dist));
+                    nc += 1;
+                }
+
+                if nc > 0 {
+                    let ic = insert_code(old_ins);
+                    for &(mlen, dist, sc) in &cands[..nc] {
+                        let imp = usize::from(sc == 0);
+                        let base_c = c0 + costs.dist_cost(dist, sc);
+                        let cmd_row = &costs.cmd_net[imp][ic];
+                        let next_rec = push_recent_if_needed(m0.recent, dist, sc, reach);
+                        let min_k = if sc < 16 || dist <= 16 {
+                            2
+                        } else if dist <= MAX_DIST_3 as u32 {
+                            3
+                        } else {
+                            4
+                        };
+                        if mlen <= 10 {
+                            for k in min_k..=mlen {
+                                let m_cost = base_c + cmd_row[copy_code(k as u32)];
+                                let target = i + k;
+                                if m_cost < *cost_ptr.add(target) {
+                                    *cost_ptr.add(target) = m_cost;
+                                    *meta_ptr.add(target) = DpMeta {
+                                        prev_len: k as u16,
+                                        insert_run: 0,
+                                        prev_dist: dist,
+                                        recent: next_rec,
+                                    };
+                                    if target > furthest {
+                                        furthest = target;
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut ks = [mlen, mlen - 1, mlen - 2, 8, 4, 0];
+                            let mut nk = 5usize;
+                            if sc == 0 {
+                                ks[nk] = 2;
+                                nk += 1;
+                            }
+                            for &k in &ks[..nk] {
+                                if k < min_k || k > mlen {
+                                    continue;
+                                }
+                                let m_cost = base_c + cmd_row[copy_code(k as u32)];
+                                let target = i + k;
+                                if m_cost < *cost_ptr.add(target) {
+                                    *cost_ptr.add(target) = m_cost;
+                                    *meta_ptr.add(target) = DpMeta {
+                                        prev_len: k as u16,
+                                        insert_run: 0,
+                                        prev_dist: dist,
+                                        recent: next_rec,
+                                    };
+                                    if target > furthest {
+                                        furthest = target;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        let mut rev: Vec<(usize, u16, u32)> = Vec::with_capacity(clen / 4);
+        let mut pos = clen;
+        while pos > 0 {
+            let n = self.dp_meta[pos];
+            if n.prev_len == 0 {
+                pos -= 1;
+            } else {
+                let len = usize::from(n.prev_len);
+                rev.push((pos - len, n.prev_len, n.prev_dist));
+                pos -= len;
+            }
+        }
+        let mut cur = 0usize;
+        let mut pending_ins = carry_ins_init;
+        for &(m_start, m_len, m_dist) in rev.iter().rev() {
+            pending_ins += (m_start - cur) as u32;
+            out.push(Command {
+                insert: pending_ins,
+                copy: u32::from(m_len),
+                distance: m_dist,
+            });
+            pending_ins = 0;
+            cur = m_start + usize::from(m_len);
+        }
+        pending_ins += (clen - cur) as u32;
+        (self.dp_meta[clen].recent, pending_ins)
+    }
 }
 
 /// Makes `distance` the last of the last four distances. O(1).
@@ -1819,6 +3147,7 @@ struct Plan<'a> {
     /// Each explicit command's distance.
     distances: Vec<Distance>,
     postfix: u32,
+    direct_steps: u32,
     /// Per-literal-block-type context mode (`UTF8` = 2 or `Signed` = 3).
     lit_modes: Vec<u8>,
     /// The last distances after this meta-block.
@@ -1851,13 +3180,7 @@ impl<'a> Plan<'a> {
             let code = if command.copy == 0 {
                 0u8
             } else {
-                let mut found = 16u8;
-                for c in 0..16usize {
-                    if short_distance(&recent, c) == Ok(command.distance) {
-                        found = c as u8;
-                        break;
-                    }
-                }
+                let found = find_short_code(&recent, command.distance);
                 if found != 0 {
                     push(&mut recent, command.distance);
                 }
@@ -1879,33 +3202,46 @@ impl<'a> Plan<'a> {
             }
         }
 
-        // Choose postfix in 0..=3 using stack histograms.
+        // Choose `(postfix, direct_steps)` across the 4 exact presets.
         let mut best_postfix = 0u32;
+        let mut best_direct_steps = 0u32;
         if !explicit.is_empty() {
             let mut best_cost = u64::MAX;
-            let mut counts = [0u32; 400];
-            for postfix in 0..4u32 {
-                let syms = Distance::symbols(postfix);
+            let mut counts = [0u32; 520];
+            let eval_step = (explicit.len() / 8192).max(1);
+            let params = if explicit.len() < 512 {
+                &DIST_PARAMS[..2]
+            } else {
+                &DIST_PARAMS[..]
+            };
+            for &(postfix, dsteps) in params {
+                let direct = dsteps << postfix;
+                let syms = Distance::symbols(postfix, direct);
                 counts[..syms].fill(0);
                 let mut extra_bits = 0u64;
-                for &idx in &explicit {
+                let mut i = 0;
+                while i < explicit.len() {
+                    let idx = explicit[i];
                     let s = short[idx];
                     if s < 16 {
                         counts[usize::from(s)] += 1;
                     } else {
-                        let d = Distance::new(commands[idx].distance, postfix);
+                        let d = Distance::new(commands[idx].distance, postfix, direct);
                         counts[d.symbol as usize] += 1;
                         extra_bits += u64::from(d.bits);
                     }
+                    i += eval_step;
                 }
                 let cost = price(&counts[..syms]) + extra_bits * u64::from(BIT);
                 if cost < best_cost {
                     best_cost = cost;
                     best_postfix = postfix;
+                    best_direct_steps = dsteps;
                 }
             }
         }
 
+        let direct = best_direct_steps << best_postfix;
         let mut distances = Vec::with_capacity(commands.len());
         for (command, &s) in commands.iter().zip(&short) {
             if s < 16 {
@@ -1914,7 +3250,7 @@ impl<'a> Plan<'a> {
                     ..Distance::default()
                 });
             } else {
-                distances.push(Distance::new(command.distance, best_postfix));
+                distances.push(Distance::new(command.distance, best_postfix, direct));
             }
         }
 
@@ -1945,7 +3281,7 @@ impl<'a> Plan<'a> {
             .iter()
             .map(|&idx| distances[idx].symbol as u16)
             .collect();
-        let dist_alpha = Distance::symbols(best_postfix);
+        let dist_alpha = Distance::symbols(best_postfix, direct);
         let dist_kinds = if dist_codes.len() <= 1024 {
             vec![0u8; dist_codes.len()]
         } else {
@@ -1962,6 +3298,7 @@ impl<'a> Plan<'a> {
             commands,
             distances,
             postfix: best_postfix,
+            direct_steps: best_direct_steps,
             lit_modes,
             recent,
             coded: [lit_coded, cmd_coded, dist_coded],
@@ -1986,8 +3323,7 @@ impl<'a> Plan<'a> {
             .coded
             .each_ref()
             .map(|coded| Switches::write(bw, coded, &mut work));
-        // Postfix bits and no direct distances.
-        bw.bits(self.postfix, 2 + 4);
+        bw.bits(self.postfix | (self.direct_steps << 2), 2 + 4);
         for &mode in &self.lit_modes {
             bw.bits(u32::from(mode), 2);
         }
@@ -2768,7 +4104,8 @@ mod tests {
         // One byte in 20 is a 1; as literals, all take an eighth.
         let bytes = random(4, 20, 100_000).into_iter();
         let data: Vec<u8> = bytes.map(|byte| u8::from(byte == 0)).collect();
-        assert!(to_brotli(&data).len() < 100_000 / 18);
+        let got = to_brotli(&data).len();
+        assert!(got < 100_000 / 18, "got {got} >= {}", 100_000 / 18);
     }
 
     #[test]
@@ -2805,21 +4142,25 @@ mod tests {
 
     #[test]
     fn resolves_distances_as_the_decoder_does() {
-        // Section 4's formula for the distance of a symbol above 15.
-        for postfix in 0..4 {
+        // Section 4's formula for the distance of a symbol above `15 + direct`.
+        for (postfix, direct) in [(0, 0), (1, 0), (2, 0), (3, 0), (0, 15), (1, 30)] {
             for distance in (1..5000).chain([1 << 20, (1 << 24) - 16]) {
                 let Distance {
                     symbol,
                     extra,
                     bits,
-                } = Distance::new(distance, postfix);
-                let code = symbol - 16;
-                assert_eq!(bits, 1 + (code >> (postfix + 1)));
-                let high = code >> postfix;
-                let low = code & ((1 << postfix) - 1);
-                let offset = ((2 + (high & 1)) << bits) - 4;
-                assert_eq!(((offset + extra) << postfix) + low + 1, distance);
-                assert!((symbol as usize) < Distance::symbols(postfix));
+                } = Distance::new(distance, postfix, direct);
+                if distance <= direct {
+                    assert_eq!((symbol, extra, bits), (15 + distance, 0, 0));
+                } else {
+                    let code = symbol - 16 - direct;
+                    assert_eq!(bits, 1 + (code >> (postfix + 1)));
+                    let high = code >> postfix;
+                    let low = code & ((1 << postfix) - 1);
+                    let offset = ((2 + (high & 1)) << bits) - 4;
+                    assert_eq!(((offset + extra) << postfix) + low + 1 + direct, distance);
+                }
+                assert!((symbol as usize) < Distance::symbols(postfix, direct));
             }
         }
     }
