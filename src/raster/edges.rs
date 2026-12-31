@@ -18,6 +18,7 @@ mod step;
 mod steps;
 pub mod strips;
 pub mod trace;
+pub(crate) mod zero_scatter;
 
 use super::{FillRule, Raster};
 use crate::outline::Transform;
@@ -28,7 +29,8 @@ use deep::Deep;
 use form::Form;
 use lanes::{Lanes, RUN};
 use mixed::Marks;
-use pieces::{Place, Spot};
+use pieces::Place;
+pub(crate) use pieces::Spot;
 use steps::{PAST, Page};
 use trace::Trace;
 

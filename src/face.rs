@@ -105,6 +105,17 @@ pub struct Face {
     /// Per-glyph 1-bit certificate that the unfitted default-location outline
     /// has no self-crossings or overlapping contours (allocated lazily).
     clean: OnceLock<CleanBits>,
+    /// Cached `glyf`/`loca` table ranges for zero-IR `5A-1a-Glyf` streaming.
+    glyf_ranges: OnceLock<Option<GlyfRanges>>,
+}
+
+/// Cached `glyf` and `loca` byte ranges for a face's fused `5A-1a-Glyf` path.
+#[derive(Clone)]
+struct GlyfRanges {
+    glyf: Range<usize>,
+    loca: Range<usize>,
+    long_loca: bool,
+    glyph_count: u16,
 }
 
 /// Lock-free 1-bit-per-glyph cache of verified clean-contour certificates
@@ -318,6 +329,7 @@ impl Face {
             formats: OnceLock::new(),
             strikes: OnceLock::new(),
             clean: OnceLock::new(),
+            glyf_ranges: OnceLock::new(),
             data,
         })
     }
@@ -362,6 +374,26 @@ impl Face {
     pub(crate) fn color_strikes(&self) -> &crate::bitmap::Strikes {
         self.strikes
             .get_or_init(|| Box::new(crate::bitmap::Strikes::of(self)))
+    }
+
+    /// Cached `glyf`/`loca` table ranges, `None` for non-`glyf` faces.
+    /// O(t) once for t tables, then O(1).
+    #[inline(always)]
+    fn glyf_ranges(&self) -> Option<&GlyfRanges> {
+        self.glyf_ranges
+            .get_or_init(|| {
+                if !self.outlines.is_glyf() {
+                    return None;
+                }
+                let font = self.font();
+                Some(GlyfRanges {
+                    glyf: font.place(Tag::new(b"glyf"))?,
+                    loca: font.place(Tag::new(b"loca"))?,
+                    long_loca: self.head.long_loca,
+                    glyph_count: self.glyph_count,
+                })
+            })
+            .as_ref()
     }
 
     /// Its number among the faces of the process, which its log lines
@@ -832,6 +864,42 @@ impl Advances<'_> {
     }
 }
 
+/// Parameters of the last fused `5A-1a-Glyf` rasterisation, kept so
+/// [`Scratch::figure`] can lazily materialize the exact [`Figure`] on demand
+/// without paying tracing cost on the normal `raster` → `fill` path.
+struct PendingGlyf {
+    instance: Arc<Instance>,
+    glyph: u16,
+    size: f32,
+    transform: Transform,
+}
+
+impl fmt::Debug for PendingGlyf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingGlyf")
+            .field("glyph", &self.glyph)
+            .field("size", &self.size)
+            .field("transform", &self.transform)
+            .finish()
+    }
+}
+
+/// Inline pixel storage populated by the fused zero-IR `5A-1a-Glyf` fast path.
+#[derive(Debug)]
+struct FastGlyf {
+    raster: Raster,
+    pixels: [u8; 1024],
+}
+
+impl Default for FastGlyf {
+    fn default() -> Self {
+        FastGlyf {
+            raster: Raster::default(),
+            pixels: [0; 1024],
+        }
+    }
+}
+
 /// What an outline load reuses.
 #[derive(Debug, Default)]
 pub struct Scratch {
@@ -847,6 +915,13 @@ pub struct Scratch {
     drawer: Drawer,
     arena: crate::raster::edges::trace::TraceArena,
     paint: crate::paint::PaintScratch,
+    /// Whether `fast_glyf` holds the last [`FaceInstance::raster`] output.
+    has_fast_glyf: bool,
+    fast_glyf: FastGlyf,
+    /// Last `fast_glyf` inputs, reused across consecutive glyphs of one face.
+    pending_glyf: Option<PendingGlyf>,
+    /// Lazily materialized [`Figure`] for [`Scratch::figure`] after a `fast_glyf` hit.
+    lazy_figure: OnceLock<Figure>,
 }
 
 impl Scratch {
@@ -871,7 +946,43 @@ impl Scratch {
     /// What fills the glyph of the last [`FaceInstance::raster`] with it;
     /// empty for one that draws nothing.
     pub fn figure(&self) -> &Figure {
-        &self.figure
+        if !self.has_fast_glyf {
+            return &self.figure;
+        }
+        self.lazy_figure.get_or_init(|| self.materialize_figure())
+    }
+
+    /// Reconstructs the exact [`Figure`] corresponding to `pending_glyf` when
+    /// a caller inspects [`Scratch::figure`] right after a `5A-1a-Glyf` hit.
+    /// O(p) for p outline points.
+    #[cold]
+    fn materialize_figure(&self) -> Figure {
+        let mut figure = Figure::default();
+        let Some(p) = &self.pending_glyf else {
+            return figure;
+        };
+        let face = &p.instance.face;
+        let mut to = p.transform;
+        face.place(p.glyph, &mut to);
+        let mut outline = outline::Scratch::default();
+        let mut work = Work::new(MAX_WORK);
+        let trace = figure.trace();
+        let drawn = face.outlines.trace(
+            &face.data,
+            None,
+            |d| face.vmtx_in(d),
+            |d| face.gvar_in(d),
+            p.glyph,
+            &mut outline,
+            &mut work,
+            trace,
+            false,
+        );
+        if drawn.is_ok() {
+            let most = raster::max_fill(p.size);
+            let _ = figure.finish(&to, FillRule::NonZero, most);
+        }
+        figure
     }
 
     /// Draws the coverage of [`Scratch::figure`] to `out`, rows `stride` bytes
@@ -881,6 +992,26 @@ impl Scratch {
     ///
     /// When `out` is too short for its raster.
     pub fn fill(&mut self, out: &mut [u8], stride: usize) {
+        if self.has_fast_glyf {
+            let Raster { width, height, .. } = self.fast_glyf.raster;
+            let (w, h) = (width as usize, height as usize);
+            if w == 0 || h == 0 {
+                return;
+            }
+            assert!(w <= stride);
+            let out = &mut out[..(h - 1) * stride + w];
+            if w == stride {
+                out.copy_from_slice(&self.fast_glyf.pixels[..w * h]);
+            } else {
+                for (dst, src) in out
+                    .chunks_mut(stride)
+                    .zip(self.fast_glyf.pixels[..w * h].chunks_exact(w))
+                {
+                    dst[..w].copy_from_slice(src);
+                }
+            }
+            return;
+        }
         self.figure.draw(&mut self.drawer, out, stride);
     }
 
@@ -1692,12 +1823,101 @@ impl FaceInstance {
         mode: Mode,
         scratch: &mut Scratch,
     ) -> Option<Raster> {
-        match self.set_figure(glyph, size, transform, mode, scratch) {
-            Err(_) if glyph != 0 => self
-                .set_figure(0, size, transform, mode, scratch)
-                .unwrap_or(None),
-            drawn => drawn.unwrap_or(None),
+        // Fused zero-IR `5A-1a-Glyf` fast path for certified-clean simple
+        // unvaried unfitted glyphs (`Mode::None`, `size <= 64 px`, `W, H <= 32`,
+        // `0 B` heap).
+        let fast_eligible = mode == Mode::None
+            && size <= 64.0
+            && self.0.varied.is_none()
+            && transform[1] == 0.0
+            && transform[2] == 0.0
+            && transform[0] > 0.0
+            && transform[3] < 0.0
+            && transform[0] == -transform[3]
+            && glyph < self.0.face.glyph_count
+            && self.0.face.glyf_ranges().is_some();
+        if fast_eligible
+            && self.clean_bits().get(glyph)
+            && let Some(raster) = self.try_fast_glyf(glyph, size, transform, scratch)
+        {
+            return Some(raster);
         }
+        let mut fell_back = false;
+        let drawn = match self.set_figure(glyph, size, transform, mode, scratch) {
+            Err(_) if glyph != 0 => {
+                fell_back = true;
+                self.set_figure(0, size, transform, mode, scratch)
+                    .unwrap_or(None)
+            }
+            drawn => drawn.unwrap_or(None),
+        };
+        // First-call determinism: if `set_figure` just certified `glyph` clean,
+        // rasterise this first call through `5A-1a-Glyf` too so call 1 and
+        // call 2+ always return byte-for-byte identical pixels regardless of
+        // call order or thread scheduling.
+        if fast_eligible
+            && !fell_back
+            && drawn.is_some()
+            && self.clean_bits().get(glyph)
+            && let Some(raster) = self.try_fast_glyf(glyph, size, transform, scratch)
+        {
+            return Some(raster);
+        }
+        drawn
+    }
+
+    /// Runs `outline::glyf::try_raster_simple_small` into `scratch.fast_glyf`
+    /// and updates `scratch.pending_glyf` for lazy [`Scratch::figure`]
+    /// materialisation. O(p + s + w × h).
+    fn try_fast_glyf(
+        &self,
+        glyph: u16,
+        size: f32,
+        transform: Transform,
+        scratch: &mut Scratch,
+    ) -> Option<Raster> {
+        let ranges = self.0.face.glyf_ranges()?;
+        let data: &[u8] = &self.0.face.data;
+        let loca = crate::tables::glyf::Loca::checked(
+            &data[ranges.loca.clone()],
+            ranges.long_loca,
+            ranges.glyph_count,
+        );
+        let hmtx =
+            metrics::Metrics::checked(&data[self.0.face.hmtx.clone()], self.0.face.hhea.metrics);
+        let mut work = Work::new(MAX_WORK);
+        let raster = outline::glyf::try_raster_simple_small(
+            &data[ranges.glyf.clone()],
+            &loca,
+            &hmtx,
+            glyph,
+            self.0.face.head.units_per_em,
+            transform[0],
+            [transform[4], transform[5]],
+            &mut work,
+            &mut scratch.fast_glyf.pixels,
+        )?;
+        scratch.work = work.spent;
+        scratch.fast_glyf.raster = raster;
+        scratch.has_fast_glyf = true;
+        if let Some(f) = scratch.lazy_figure.take() {
+            scratch.figure = f;
+        }
+        if let Some(p) = &mut scratch.pending_glyf
+            && Arc::ptr_eq(&p.instance, &self.0)
+        {
+            p.glyph = glyph;
+            p.size = size;
+            p.transform = transform;
+        } else {
+            scratch.pending_glyf = Some(PendingGlyf {
+                instance: self.0.clone(),
+                glyph,
+                size,
+                transform,
+            });
+        }
+        Some(raster)
     }
 
     /// [`FaceInstance::raster_under`] of `glyph` alone: an error, logged once
@@ -1711,6 +1931,10 @@ impl FaceInstance {
         mode: Mode,
         scratch: &mut Scratch,
     ) -> Result<Option<Raster>> {
+        scratch.has_fast_glyf = false;
+        if let Some(f) = scratch.lazy_figure.take() {
+            scratch.figure = f;
+        }
         let traced = if mode == Mode::None {
             self.0.face.place(glyph, &mut to);
             self.trace(glyph, scratch)

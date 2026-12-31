@@ -44,7 +44,10 @@ use super::super::tables::metrics::Metrics;
 use super::super::tables::{Error, Reader, Result, TRUNCATED, padded, u16_at};
 use super::variation::{self, Deltas};
 use super::{Command, Mapping, Pen, Point, Sink, Work};
+use crate::raster::Raster;
 use crate::raster::edges::trace::Trace;
+use crate::raster::edges::zero_scatter;
+use crate::simd::Kernel;
 
 /// The deepest composite nesting.
 pub const MAX_DEPTH: u32 = 16;
@@ -435,6 +438,358 @@ pub(crate) fn outline_trace(
     }
     trace.quads_with(points, flags, ends, number);
     Ok(())
+}
+
+/// Fused zero-IR `5A-1a-Glyf` fast path for simple unvaried certified-clean
+/// `glyf` glyphs rendered unfitted at an axis-aligned positive scale
+/// (`[scale, 0, 0, -scale, phase_x, phase_y]`) within `32 × 32` pixels.
+/// Writes tightly packed `u8` coverage (`stride = width`) into `out` with
+/// `0 B` heap allocation and returns `Some(Ok(raster))` on hit, or `None` to
+/// fall back to the full outline pipeline.
+/// O(c + p + s + sum_i r_span_i + width × height).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_raster_simple_small(
+    glyf_bytes: &[u8],
+    loca: &Loca<'_>,
+    hmtx: &Metrics<'_>,
+    glyph: u16,
+    units_per_em: u16,
+    scale: f32,
+    phase: [f32; 2],
+    work: &mut Work,
+    out: &mut [u8],
+) -> Option<Raster> {
+    const MAX_C: usize = 32;
+    const MAX_P: usize = 256;
+    const SEG_CAP: usize = 512;
+
+    if !scale.is_finite() || scale <= 0.0 || !phase[0].is_finite() || !phase[1].is_finite() {
+        return None;
+    }
+    let data = glyf::glyph(glyf_bytes, loca, glyph).ok()??;
+    if data.contours <= 0 || data.body.len() > MAX_SHIFTED {
+        return None;
+    }
+    let nc = data.contours as usize;
+    if nc > MAX_C {
+        return None;
+    }
+    let body = data.body;
+    if body.len() / 2 < nc {
+        return None;
+    }
+    let mut ends = [0usize; MAX_C];
+    let mut n_pts = 0usize;
+    for (dst, end) in ends[..nc].iter_mut().zip(body.chunks_exact(2)) {
+        let end = usize::from(u16::from_be_bytes([end[0], end[1]])) + 1;
+        if end <= n_pts || end > MAX_P {
+            return None;
+        }
+        *dst = end;
+        n_pts = end;
+    }
+    let length = body.get(2 * nc..2 * nc + 2)?;
+    let instructions = usize::from(u16::from_be_bytes([length[0], length[1]]));
+    let at = 2 * nc + 2 + instructions;
+    if at > body.len() {
+        return None;
+    }
+    let mut raw_flags = [MaybeUninit::<u8>::uninit(); MAX_P + simd::GLYF_FLAGS];
+    let flags_len = n_pts + simd::GLYF_FLAGS;
+    let flags_out = &mut raw_flags[..flags_len];
+    let at = read_flags_slice(data.tail, at as u32, n_pts, flags_out);
+    // SAFETY: `read_flags_slice` initialized all `flags_len` bytes.
+    let flags = unsafe { std::slice::from_raw_parts(flags_out.as_ptr().cast::<u8>(), flags_len) };
+    let room_flags = n_pts.next_multiple_of(simd::GLYF_FLAGS);
+    let room_pts = n_pts.next_multiple_of(simd::GLYF_POINTS);
+    let left = i32::from(data.bounds[0]) - i32::from(hmtx.bearing(glyph));
+    let mut raw_points = [MaybeUninit::<Point>::uninit(); MAX_P + simd::GLYF_POINTS];
+    let (end, largest) = simd::glyf_points(
+        &flags[..room_flags],
+        data.tail,
+        at,
+        -left,
+        &mut raw_points[..room_pts],
+    );
+    if end as usize > body.len() {
+        return None;
+    }
+    let limit = super::limit(units_per_em);
+    if largest as f32 > limit {
+        return None;
+    }
+    // SAFETY: `0..room_pts` was initialized by `simd::glyf_points`, and `n_pts <= room_pts`.
+    let pts = unsafe { std::slice::from_raw_parts(raw_points.as_ptr().cast::<Point>(), n_pts) };
+
+    // Compute exact quadratic extrema bounding box in font units (ignoring
+    // off-curve control points that do not expand the curve's hull), then snap
+    // through `Spot` so `Raster` matches `Form::make` bit-for-bit.
+    let [mut min_x, mut min_y, mut max_x, mut max_y] = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let quad_ext = |p0: f32, p1: f32, p2: f32, lo: &mut f32, hi: &mut f32| {
+        *lo = lo.min(p0).min(p2);
+        *hi = hi.max(p0).max(p2);
+        if p1 < *lo || p1 > *hi {
+            let denom = p0 - 2.0 * p1 + p2;
+            if denom != 0.0 {
+                let t = (p0 - p1) / denom;
+                if t > 0.0 && t < 1.0 {
+                    let mt = 1.0 - t;
+                    let v = mt * mt * p0 + 2.0 * mt * t * p1 + t * t * p2;
+                    *lo = lo.min(v);
+                    *hi = hi.max(v);
+                }
+            }
+        }
+    };
+    let mut b_start = 0usize;
+    let mut has_bounds = false;
+    for &c_end_excl in &ends[..nc] {
+        let c_end = c_end_excl - 1;
+        if c_end <= b_start {
+            b_start = c_end_excl;
+            continue;
+        }
+        let p_first = pts[b_start];
+        let p_last = pts[c_end];
+        if !(p_first[0].is_finite()
+            && p_first[1].is_finite()
+            && p_last[0].is_finite()
+            && p_last[1].is_finite())
+        {
+            return None;
+        }
+        let first_on = (flags[b_start] & ON_CURVE) != 0;
+        let last_on = (flags[c_end] & ON_CURVE) != 0;
+        let (start_pt, mut idx) = if first_on {
+            (p_first, b_start + 1)
+        } else if last_on {
+            (p_last, b_start)
+        } else {
+            (
+                [
+                    0.5 * (p_first[0] + p_last[0]),
+                    0.5 * (p_first[1] + p_last[1]),
+                ],
+                b_start,
+            )
+        };
+        let mut pen = start_pt;
+        min_x = min_x.min(pen[0]);
+        max_x = max_x.max(pen[0]);
+        min_y = min_y.min(pen[1]);
+        max_y = max_y.max(pen[1]);
+        has_bounds = true;
+        let mut pending_off: Option<Point> = None;
+        while idx <= c_end {
+            let p = pts[idx];
+            if !p[0].is_finite() || !p[1].is_finite() {
+                return None;
+            }
+            if (flags[idx] & ON_CURVE) != 0 {
+                if let Some(off) = pending_off.take() {
+                    quad_ext(pen[0], off[0], p[0], &mut min_x, &mut max_x);
+                    quad_ext(pen[1], off[1], p[1], &mut min_y, &mut max_y);
+                } else {
+                    min_x = min_x.min(p[0]);
+                    max_x = max_x.max(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_y = max_y.max(p[1]);
+                }
+                pen = p;
+            } else {
+                if let Some(off) = pending_off {
+                    let mid = [0.5 * (off[0] + p[0]), 0.5 * (off[1] + p[1])];
+                    quad_ext(pen[0], off[0], mid[0], &mut min_x, &mut max_x);
+                    quad_ext(pen[1], off[1], mid[1], &mut min_y, &mut max_y);
+                    pen = mid;
+                }
+                pending_off = Some(p);
+            }
+            idx += 1;
+        }
+        if let Some(off) = pending_off {
+            quad_ext(pen[0], off[0], start_pt[0], &mut min_x, &mut max_x);
+            quad_ext(pen[1], off[1], start_pt[1], &mut min_y, &mut max_y);
+        }
+        b_start = c_end_excl;
+    }
+    if !has_bounds {
+        return None;
+    }
+    let spot = crate::raster::edges::Spot::of(&[scale, 0.0, 0.0, -scale, phase[0], phase[1]]);
+    let [bx0, by0, bx1, by1] = spot.pixels([min_x, -max_y, max_x, -min_y]);
+    let width = bx1.saturating_sub(bx0).max(0) as usize;
+    let height = by1.saturating_sub(by0).max(0) as usize;
+    if width == 0
+        || height == 0
+        || width > zero_scatter::SMALL_SIDE
+        || height > zero_scatter::SMALL_SIDE
+        || out.len() < width * height
+    {
+        return None;
+    }
+    // Charge decoder work identically to `try_outline_trace_stack`.
+    let charge = 1u64 + nc as u64 + n_pts as u64;
+    if work.charge(charge).is_err() {
+        return None;
+    }
+    let [ax, ay, _, _] = spot.bounds([0.0; 4]);
+    let ox = (i64::from(ax) - (i64::from(bx0) << 10)) as f32 * (1.0 / 1024.0);
+    let oy = (i64::from(ay) - (i64::from(by0) << 10)) as f32 * (1.0 / 1024.0);
+
+    let mut px0 = [MaybeUninit::<f32>::uninit(); SEG_CAP];
+    let mut py0 = [MaybeUninit::<f32>::uninit(); SEG_CAP];
+    let mut px1 = [MaybeUninit::<f32>::uninit(); SEG_CAP];
+    let mut py1 = [MaybeUninit::<f32>::uninit(); SEG_CAP];
+    let mut n = 0usize;
+    let mut overflow = false;
+
+    // Corrected `tol = 0.012 px` (`N=1: |a|/4`, `N=2: |a|/12`, `N=3: |a|/36`,
+    // `N>=4: |a|/(6*N*(N-1))`).
+    const T1_SQ: f32 = 0.002304;
+    const T2_SQ: f32 = 0.020736;
+    const T3_SQ: f32 = 0.186624;
+    const INV_6TOL: f32 = 13.8889;
+
+    macro_rules! push_s {
+        ($x0:expr, $y0:expr, $x1:expr, $y1:expr) => {{
+            if n < SEG_CAP {
+                px0[n].write($x0);
+                py0[n].write($y0);
+                px1[n].write($x1);
+                py1[n].write($y1);
+                n += 1;
+            } else {
+                overflow = true;
+            }
+        }};
+    }
+    macro_rules! emit_q {
+        ($p0:expr, $p1:expr, $p2:expr) => {{
+            let (p0, p1, p2) = ($p0, $p1, $p2);
+            let ax = p0[0] - 2.0 * p1[0] + p2[0];
+            let ay = p0[1] - 2.0 * p1[1] + p2[1];
+            let d2 = ax * ax + ay * ay;
+            if d2 <= T1_SQ {
+                push_s!(p0[0], p0[1], p2[0], p2[1]);
+            } else if d2 <= T2_SQ {
+                let mx = (p0[0] + 4.0 * p1[0] + p2[0]) * (1.0 / 6.0);
+                let my = (p0[1] + 4.0 * p1[1] + p2[1]) * (1.0 / 6.0);
+                push_s!(p0[0], p0[1], mx, my);
+                push_s!(mx, my, p2[0], p2[1]);
+            } else if d2 <= T3_SQ {
+                let q1x = (5.0 * p0[0] + 6.0 * p1[0] + p2[0]) * (1.0 / 12.0);
+                let q1y = (5.0 * p0[1] + 6.0 * p1[1] + p2[1]) * (1.0 / 12.0);
+                let q2x = (p0[0] + 6.0 * p1[0] + 5.0 * p2[0]) * (1.0 / 12.0);
+                let q2y = (p0[1] + 6.0 * p1[1] + 5.0 * p2[1]) * (1.0 / 12.0);
+                push_s!(p0[0], p0[1], q1x, q1y);
+                push_s!(q1x, q1y, q2x, q2y);
+                push_s!(q2x, q2y, p2[0], p2[1]);
+            } else {
+                let ns = (((d2.sqrt() * INV_6TOL + 0.25).sqrt() + 0.5).ceil() as i32).clamp(4, 64);
+                let nf = ns as f32;
+                let dt = 1.0 / nf;
+                let sh = -1.0 / (6.0 * nf * (nf - 1.0));
+                let bx = 2.0 * (p1[0] - p0[0]);
+                let by = 2.0 * (p1[1] - p0[1]);
+                let mut prev = p0;
+                for i in 1..ns {
+                    let t = i as f32 * dt;
+                    let nx = (ax * t + bx) * t + p0[0] + ax * sh;
+                    let ny = (ay * t + by) * t + p0[1] + ay * sh;
+                    push_s!(prev[0], prev[1], nx, ny);
+                    prev = [nx, ny];
+                }
+                push_s!(prev[0], prev[1], p2[0], p2[1]);
+            }
+        }};
+    }
+
+    let xform = |p: Point| -> Point { [p[0] * scale + ox, -p[1] * scale + oy] };
+    let mut c_start = 0usize;
+    for &c_end_excl in &ends[..nc] {
+        let c_end = c_end_excl - 1;
+        if c_end <= c_start {
+            c_start = c_end_excl;
+            continue;
+        }
+        let p_first = xform(pts[c_start]);
+        let first_on = (flags[c_start] & ON_CURVE) != 0;
+        let p_last = xform(pts[c_end]);
+        let last_on = (flags[c_end] & ON_CURVE) != 0;
+        let (start_pt, mut idx) = if first_on {
+            (p_first, c_start + 1)
+        } else if last_on {
+            (p_last, c_start)
+        } else {
+            (
+                [
+                    0.5 * (p_first[0] + p_last[0]),
+                    0.5 * (p_first[1] + p_last[1]),
+                ],
+                c_start,
+            )
+        };
+        let mut pen = start_pt;
+        let mut pending_off: Option<Point> = None;
+        while idx <= c_end {
+            let p = xform(pts[idx]);
+            if (flags[idx] & ON_CURVE) != 0 {
+                if let Some(off) = pending_off.take() {
+                    emit_q!(pen, off, p);
+                } else {
+                    push_s!(pen[0], pen[1], p[0], p[1]);
+                }
+                pen = p;
+            } else {
+                if let Some(off) = pending_off {
+                    let mid = [0.5 * (off[0] + p[0]), 0.5 * (off[1] + p[1])];
+                    emit_q!(pen, off, mid);
+                    pen = mid;
+                }
+                pending_off = Some(p);
+            }
+            idx += 1;
+        }
+        if let Some(off) = pending_off {
+            emit_q!(pen, off, start_pt);
+        } else {
+            push_s!(pen[0], pen[1], start_pt[0], start_pt[1]);
+        }
+        c_start = c_end_excl;
+    }
+
+    if overflow {
+        return None;
+    }
+    // SAFETY: indices `0..n` were initialized above; `1 <= width, height <= 32`;
+    // `out.len() >= width * height`.
+    unsafe {
+        zero_scatter::draw_small_soa(
+            Kernel::chosen(),
+            px0.as_ptr().cast(),
+            py0.as_ptr().cast(),
+            px1.as_ptr().cast(),
+            py1.as_ptr().cast(),
+            n,
+            width,
+            height,
+            false,
+            out,
+            width,
+        );
+    }
+    Some(Raster {
+        x: bx0,
+        y: by0,
+        width: width as u32,
+        height: height as u32,
+    })
 }
 
 /// Decodes a simple unvaried `glyf` glyph onto stack buffers directly into
