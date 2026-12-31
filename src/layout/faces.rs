@@ -142,19 +142,16 @@ impl Styled {
     }
 }
 
-/// The first face of `style`. O(1) for a chain; [`Resolver::chain`] for a family list.
+/// The first face of `style`. O(1) for a chain; [`FontCollection::chain_first`] for a family list.
 fn first_face(style: &Style) -> Option<FaceInstance> {
     match &style.faces {
         Faces::Chain(chain) => chain.first().cloned(),
         #[cfg(target_os = "linux")]
-        Faces::Families(_) => {
-            let mut resolver = Resolver::default();
-            resolver
-                .chain(style, Script::Common, Presentation::Text)
-                .0
-                .first()
-                .cloned()
-        }
+        Faces::Families(Families {
+            collection,
+            query,
+            variations,
+        }) => collection.chain_first(query, variations, Script::Common, &style.language, false),
     }
 }
 
@@ -172,11 +169,40 @@ type Key = (*const Style, Script, Presentation);
 
 /// The chains of a layout's styles, with their colour tests, resolved as
 /// clusters ask for them; a family list's come from its collection, which
-/// keeps them. A chain style's is under its address alone.
+/// keeps them. A chain style's is under its address alone. Keeps up to two
+/// entries inline to avoid `RandomState` and `HashMap` allocation on typical
+/// single-style labels and paragraphs.
 #[derive(Default)]
-pub(super) struct Resolver(HashMap<Key, (Arc<Chain>, ColourGlyphs), Seed>);
+pub(super) struct Resolver {
+    inline: [Option<(Key, (Arc<Chain>, ColourGlyphs))>; 2],
+    overflow: Option<HashMap<Key, (Arc<Chain>, ColourGlyphs), Seed>>,
+}
 
 impl Resolver {
+    /// Resolves the chain entry for `style`, `script`, and `presentation`. O(as for [`FontCollection::chain`]).
+    fn make_entry(
+        style: &Style,
+        script: Script,
+        presentation: Presentation,
+    ) -> (Arc<Chain>, ColourGlyphs) {
+        let chain = match &style.faces {
+            Faces::Chain(chain) => {
+                let faces = chain.iter().cloned().map(Late::from).collect();
+                Arc::new(Chain::new(None, faces, Vec::new()))
+            }
+            #[cfg(target_os = "linux")]
+            Faces::Families(Families {
+                collection,
+                query,
+                variations,
+            }) => {
+                let emoji = presentation == Presentation::Emoji;
+                collection.chain(query, variations, script, &style.language, emoji)
+            }
+        };
+        (chain, ColourGlyphs::default())
+    }
+
     /// The chain `style` gives a cluster of `script` in `presentation`, and
     /// its colour tests. O(1) after its first request, which costs
     /// [`FontCollection::chain`] for a family list.
@@ -193,24 +219,21 @@ impl Resolver {
             #[cfg(target_os = "linux")]
             Faces::Families(_) => (address, script, presentation),
         };
-        self.0.entry(key).or_insert_with(|| {
-            let chain = match &style.faces {
-                Faces::Chain(chain) => {
-                    let faces = chain.iter().cloned().map(Late::from).collect();
-                    Arc::new(Chain::new(None, faces, Vec::new()))
-                }
-                #[cfg(target_os = "linux")]
-                Faces::Families(Families {
-                    collection,
-                    query,
-                    variations,
-                }) => {
-                    let emoji = presentation == Presentation::Emoji;
-                    collection.chain(query, variations, script, &style.language, emoji)
-                }
-            };
-            (chain, ColourGlyphs::default())
-        })
+        if let Some(pos) = self
+            .inline
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))
+        {
+            return &self.inline[pos].as_ref().expect("present").1;
+        }
+        if let Some(pos) = self.inline.iter().position(Option::is_none) {
+            let entry = Self::make_entry(style, script, presentation);
+            self.inline[pos] = Some((key, entry));
+            return &self.inline[pos].as_ref().expect("inserted").1;
+        }
+        let map = self.overflow.get_or_insert_with(HashMap::default);
+        map.entry(key)
+            .or_insert_with(|| Self::make_entry(style, script, presentation))
     }
 
     /// The face discovery's last fallback step gives `cluster`, of `script`
@@ -241,7 +264,7 @@ impl Resolver {
         }
     }
 
-    /// The face of `style`'s ellipsis for a family list. O(chain) and [`Resolver::chain`].
+    /// The face of `style`'s ellipsis for a family list. O(chain) and [`FontCollection::chain`].
     #[cfg(target_os = "linux")]
     fn ellipsis_face(&mut self, style: &Style) -> Option<FaceInstance> {
         let (chain, _) = self.chain(style, Script::Common, Presentation::Text);

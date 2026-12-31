@@ -45,12 +45,23 @@ fn mix(state: u64, word: u64) -> u64 {
     product as u64 ^ (product >> 64) as u64
 }
 
-/// Hashes `bytes` into `state`. O(bytes).
+/// Hashes `bytes` into `state`, reading short strings directly without calling `checksum`. O(bytes).
 #[inline]
 fn mix_bytes(mut state: u64, bytes: &[u8]) -> u64 {
-    state = mix(state, bytes.len() as u64);
-    if bytes.is_empty() {
+    let n = bytes.len();
+    state = mix(state, n as u64);
+    if n == 0 {
         return state;
+    }
+    if n <= 8 {
+        let mut buf = [0u8; 8];
+        buf[..n].copy_from_slice(bytes);
+        return mix(state, u64::from_le_bytes(buf));
+    }
+    if n <= 16 {
+        let first = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let last = u64::from_le_bytes(bytes[n - 8..].try_into().expect("8 bytes"));
+        return mix(mix(state, first), last);
     }
     mix(state, checksum(bytes))
 }
@@ -131,18 +142,30 @@ impl<K, V: Clone> DirectCache<K, V> {
         self.len
     }
 
-    /// Looks up an entry matching `hash` and `matches`. O(1) expected.
+    /// Looks up an entry matching `hash` and `matches`, applying `map` under the slot borrow
+    /// without cloning `V` unnecessarily. O(1) expected.
     #[inline]
-    fn get(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<V> {
+    fn get_with<R>(
+        &self,
+        hash: u64,
+        mut matches: impl FnMut(&K) -> bool,
+        map: impl FnOnce(&V) -> R,
+    ) -> Option<R> {
         let mask = self.slots.len().checked_sub(1)?;
         let mut idx = (hash as usize) & mask;
         loop {
             match &self.slots[idx] {
                 None => return None,
-                Some((h, k, v)) if *h == hash && matches(k) => return Some(v.clone()),
+                Some((h, k, v)) if *h == hash && matches(k) => return Some(map(v)),
                 Some(_) => idx = (idx + 1) & mask,
             }
         }
+    }
+
+    /// Looks up an entry matching `hash` and `matches`. O(1) expected.
+    #[inline]
+    fn get(&self, hash: u64, matches: impl FnMut(&K) -> bool) -> Option<V> {
+        self.get_with(hash, matches, Clone::clone)
     }
 
     /// Inserts `(hash, key, value)`, clearing when `len >= most`, and returns
@@ -463,6 +486,60 @@ impl FontCollection {
         (before < WRITTEN).then(|| store.write(LOOK, key, &body).ok())?
     }
 
+    /// Computes the hash of a `chain` lookup key. O(families + variations).
+    #[inline]
+    fn chain_hash(query: &Query, variations: &[Setting], kind: &RunKind) -> u64 {
+        let mut hash = kind.hash_into(mix, hash_query(query));
+        if !variations.is_empty() {
+            hash = mix(hash, variations.len() as u64);
+            for &(axis, value) in variations {
+                let word =
+                    u64::from(u32::from_be_bytes(axis.0)) | (u64::from(value.to_bits()) << 32);
+                hash = mix(hash, word);
+            }
+        }
+        hash
+    }
+
+    /// Tests whether a cached `ChainKey` matches `(query, variations, kind)`. O(families + variations).
+    #[inline]
+    fn chain_eq(k: &ChainKey, query: &Query, variations: &[Setting], kind: &RunKind) -> bool {
+        k.kind == *kind
+            && k.variations.len() == variations.len()
+            && (variations.is_empty()
+                || k.variations
+                    .iter()
+                    .zip(variations)
+                    .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits()))
+            && query_eq(&k.query, query)
+    }
+
+    /// Returns the first face of [`FontCollection::chain`] without cloning the `Arc<Chain>` on a
+    /// cache hit. O(k) expected on hit, else as for [`FontCollection::chain`].
+    pub(crate) fn chain_first(
+        &self,
+        query: &Query,
+        variations: &[Setting],
+        script: Script,
+        language: &str,
+        emoji: bool,
+    ) -> Option<FaceInstance> {
+        let kind = self.run_kind(script, language, emoji);
+        let hash = Self::chain_hash(query, variations, &kind);
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(first) = kept.chains.get_with(
+            hash,
+            |k| Self::chain_eq(k, query, variations, &kind),
+            |c| c.first().cloned(),
+        ) {
+            return first;
+        }
+        drop(kept);
+        self.chain(query, variations, script, language, emoji)
+            .first()
+            .cloned()
+    }
+
     /// The faces a run of `script` in `language` tries in the style of
     /// `query` and `variations`, set over the axis values matching chooses,
     /// for clusters of emoji presentation when `emoji`: those of
@@ -478,21 +555,8 @@ impl FontCollection {
         emoji: bool,
     ) -> Arc<Chain> {
         let kind = self.run_kind(script, language, emoji);
-        let mut hash = kind.hash_into(mix, hash_query(query));
-        hash = mix(hash, variations.len() as u64);
-        for &(axis, value) in variations {
-            let word = u64::from(u32::from_be_bytes(axis.0)) | (u64::from(value.to_bits()) << 32);
-            hash = mix(hash, word);
-        }
-        let eq = |k: &ChainKey| {
-            k.kind == kind
-                && k.variations.len() == variations.len()
-                && k.variations
-                    .iter()
-                    .zip(variations)
-                    .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits())
-                && query_eq(&k.query, query)
-        };
+        let hash = Self::chain_hash(query, variations, &kind);
+        let eq = |k: &ChainKey| Self::chain_eq(k, query, variations, &kind);
         let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(known) = kept().chains.get(hash, eq) {
             return known;

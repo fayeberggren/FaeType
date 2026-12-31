@@ -493,7 +493,11 @@ impl Units {
     /// Ensures the per-face second-glyph bitset for `voice` is populated (lazily, at most once
     /// per face), returning it if sound for `Tail::Cluster` skipping. O(lookups) on first call,
     /// O(1) thereafter.
-    pub fn ensure_tail_second(&mut self, voice: u16, instance: Option<&FaceInstance>) -> Option<&[u64]> {
+    pub fn ensure_tail_second(
+        &mut self,
+        voice: u16,
+        instance: Option<&FaceInstance>,
+    ) -> Option<&[u64]> {
         let v_idx = usize::from(voice);
         if let Some(idx) = self.voices[v_idx].tail_second {
             return self.tail_seconds[usize::from(idx)].bits.as_deref();
@@ -621,7 +625,8 @@ impl Units {
         let mask = tbl.slots.len() - 1;
         let base = single_bucket(entry.ch, mask);
         let exists = tbl.slots[base].ch == entry.ch || tbl.slots[base | 1].ch == entry.ch;
-        if !exists && usize::from(tbl.count) * 2 >= tbl.slots.len() && tbl.slots.len() < SINGLES_MAX {
+        if !exists && usize::from(tbl.count) * 2 >= tbl.slots.len() && tbl.slots.len() < SINGLES_MAX
+        {
             let new_len = (tbl.slots.len() * 2).min(SINGLES_MAX);
             let mut grown = vec![Single::default(); new_len].into_boxed_slice();
             let new_mask = new_len - 1;
@@ -2260,8 +2265,9 @@ fn build_tail_second(face: &Face) -> Option<Box<[u64]>> {
                             else {
                                 return false;
                             };
-                            let val_size =
-                                ((vf1 & 0xFF).count_ones() + (vf2 & 0xFF).count_ones()) as usize * 2;
+                            let val_size = ((vf1 & 0xFF).count_ones() + (vf2 & 0xFF).count_ones())
+                                as usize
+                                * 2;
                             let rec_size = 2 + val_size;
                             for p in 0..usize::from(ps_count) {
                                 let Ok(ps_off) = u16_at(sub, 10 + p * 2) else {
@@ -2304,8 +2310,9 @@ fn build_tail_second(face: &Face) -> Option<Box<[u64]>> {
                             ) else {
                                 return false;
                             };
-                            let val_size =
-                                ((vf1 & 0xFF).count_ones() + (vf2 & 0xFF).count_ones()) as usize * 2;
+                            let val_size = ((vf1 & 0xFF).count_ones() + (vf2 & 0xFF).count_ones())
+                                as usize
+                                * 2;
                             let (n1, n2) = (usize::from(n1), usize::from(n2));
                             let matrix_len = match n1
                                 .checked_mul(n2)
