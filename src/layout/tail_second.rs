@@ -13,7 +13,7 @@ use crate::tables::layout::{Gdef, Table, flag, glyph_class, offset16};
 use crate::tables::{Tag, u16_at, u32_at};
 
 /// Upper bound on total step-budget ticks charged while scanning one face's layout tables.
-const MAX_TAIL_BUDGET: usize = 1 << 18;
+const MAX_TAIL_BUDGET: usize = 1 << 20;
 /// Maximum number of GSUB type 1/2/3/4 output-closure passes before conservatively bailing.
 const MAX_CLOSURE_PASSES: usize = 4;
 
@@ -157,6 +157,9 @@ fn for_each_coverage(
                 }
                 let mut g = first;
                 loop {
+                    if !bits.tick(1) {
+                        return false;
+                    }
                     let Some(cov_idx) = start_idx.checked_add(g - first) else {
                         return false;
                     };
@@ -875,6 +878,7 @@ fn scan_gsub(gsub: &[u8], skips: &mut SkipClasses<'_>, bits: &mut GlyphBits) -> 
     };
     let mut has_ctx = false;
     let mut has_simple = false;
+    let mut has_lig = false;
     for i in 0..usize::from(l_count) {
         if !bits.tick(1) {
             return false;
@@ -900,6 +904,7 @@ fn scan_gsub(gsub: &[u8], skips: &mut SkipClasses<'_>, bits: &mut GlyphBits) -> 
                 }
                 4 => {
                     has_ctx = true;
+                    has_lig = true;
                     let Ok(ls_count) = u16_at(sub, 4) else {
                         return false;
                     };
@@ -952,7 +957,7 @@ fn scan_gsub(gsub: &[u8], skips: &mut SkipClasses<'_>, bits: &mut GlyphBits) -> 
             return false;
         }
     }
-    if !(has_ctx && has_simple) {
+    if !((has_ctx || skips.ligatures_marked || skips.marks_marked) && (has_simple || has_lig)) {
         return true;
     }
     // Close over GSUB type 1/2/3/4 outputs whose inputs are already marked.
@@ -1026,6 +1031,9 @@ fn scan_gsub(gsub: &[u8], skips: &mut SkipClasses<'_>, bits: &mut GlyphBits) -> 
                                 return false;
                             };
                             for k in 0..usize::from(sc) {
+                                if !bits.tick(1) {
+                                    return false;
+                                }
                                 let Ok(out) = u16_at(seq, 2 + k * 2) else {
                                     return false;
                                 };
@@ -1056,6 +1064,9 @@ fn scan_gsub(gsub: &[u8], skips: &mut SkipClasses<'_>, bits: &mut GlyphBits) -> 
                                 return false;
                             };
                             for k in 0..usize::from(ac) {
+                                if !bits.tick(1) {
+                                    return false;
+                                }
                                 let Ok(out) = u16_at(set, 2 + k * 2) else {
                                     return false;
                                 };
@@ -1098,6 +1109,9 @@ fn scan_gsub(gsub: &[u8], skips: &mut SkipClasses<'_>, bits: &mut GlyphBits) -> 
                             let mut any_marked = bits.has(first);
                             if !any_marked {
                                 for c in 1..usize::from(comp_count) {
+                                    if !bits.tick(1) {
+                                        return false;
+                                    }
                                     let Ok(comp) = u16_at(lig, 4 + (c - 1) * 2) else {
                                         return false;
                                     };
@@ -1186,7 +1200,7 @@ fn scan_kern(kern: &[u8], bits: &mut GlyphBits) -> bool {
 /// `IGNORE_BASE_GLYPHS`, non-zero class-0 context/PairPos, `PairPos` Format 2 with
 /// `valueFormat2 != 0`), encounters malformed/null required offsets, fails to converge within
 /// [`MAX_CLOSURE_PASSES`], or exhausts its proportional step budget.
-/// O(min(lookup entries × closure passes, table_bytes / 4 + 500)).
+/// O(min(lookup entries × closure passes, 4 × table_bytes + 4096)).
 pub(super) fn build_tail_second(face: &Face) -> Option<Box<[u64]>> {
     let font = face.font();
     if font.table(Tag::new(b"morx")).is_some() || font.table(Tag::new(b"kerx")).is_some() {
@@ -1201,7 +1215,10 @@ pub(super) fn build_tail_second(face: &Face) -> Option<Box<[u64]>> {
         .flatten()
         .map(<[u8]>::len)
         .sum::<usize>();
-    let budget = (total_bytes / 4 + 500).min(MAX_TAIL_BUDGET);
+    let budget = total_bytes
+        .saturating_mul(4)
+        .saturating_add(4096)
+        .min(MAX_TAIL_BUDGET);
     let mut bits = GlyphBits::new(budget);
     let mut skips = SkipClasses::new(gdef);
     if let Some(gpos) = gpos
@@ -1550,17 +1567,71 @@ mod tests {
         for g in 0..100u16 {
             sub.u16(g).i16(1);
         }
-        // LookupList with 50 lookups all pointing at the same offset.
+        // LookupList with 100 lookups all pointing at the same offset (10.000 pair visits >
+        // ~7.600 tick budget on a ~900-byte table).
         let mut gpos = Bytes::default();
         gpos.u16(1).u16(0).u16(10).u16(12).u16(14);
         gpos.u16(0).u16(0);
-        let lk_off = (2 + 50 * 2) as u16;
-        gpos.u16(50);
-        for _ in 0..50 {
+        let lk_off = (2 + 100 * 2) as u16;
+        gpos.u16(100);
+        for _ in 0..100 {
             gpos.u16(lk_off);
         }
         gpos.bytes(&lookup(2, 0, &[sub.0]));
         let face = make_face(&[(b"GPOS", gpos.0)]);
         assert!(build_tail_second(&face).is_none());
+    }
+
+    #[test]
+    fn coverage_fmt2_full_range_hits_budget_fast() {
+        let cov = cov2(&[(0, u16::MAX, 0)]);
+        let mut bits = GlyphBits::new(100);
+        let mut visited = 0usize;
+        let ok = for_each_coverage(&cov, &mut bits, |_bits, _g, _idx| {
+            visited += 1;
+            true
+        });
+        assert!(!ok);
+        assert!(visited < 100);
+    }
+
+    #[test]
+    fn gsub_closure_runs_for_lig_only_and_ignore_marks_with_single_subst() {
+        // Case A: GSUB has ONLY a type 4 lookup (no types 1–3) with a 1-glyph ligature 50 -> 55.
+        let mut pair = Bytes::default();
+        pair.u16(1).u16(12).u16(4).u16(0).u16(1).u16(18);
+        pair.bytes(&cov1(&[1])).u16(1).u16(50).i16(-10);
+        let mut lig_only = Bytes::default();
+        lig_only.u16(1).u16(8).u16(1).u16(14);
+        lig_only.bytes(&cov1(&[50])); // 8..14
+        lig_only.u16(1).u16(4); // LigSet at 14
+        lig_only.u16(55).u16(1); // Ligature: lig=55, comp_count=1
+        let face_a = make_face(&[
+            (b"GPOS", layout_table(&[lookup(2, 0, &[pair.0])])),
+            (b"GSUB", layout_table(&[lookup(4, 0, &[lig_only.0])])),
+        ]);
+        let bits_a = build_tail_second(&face_a).expect("lig-only valid");
+        assert!(has(&bits_a, 50) && has(&bits_a, 55));
+
+        // Case B: GPOS lookup has IGNORE_MARKS (marks GDEF class 3 glyph 20), GSUB has ONLY
+        // type 1 SingleSubst (20 -> 21) and NO types 4–6. Closure must still mark 21.
+        let gdef = gdef_classes(&[(20, 20, glyph_class::MARK)]);
+        let empty_pair = {
+            let mut s = Bytes::default();
+            s.u16(1).u16(10).u16(4).u16(0).u16(0).bytes(&cov1(&[]));
+            s.0
+        };
+        let mut ss1 = Bytes::default();
+        ss1.u16(1).u16(6).i16(1).bytes(&cov1(&[20]));
+        let face_b = make_face(&[
+            (b"GDEF", gdef),
+            (
+                b"GPOS",
+                layout_table(&[lookup(2, flag::IGNORE_MARKS, &[empty_pair])]),
+            ),
+            (b"GSUB", layout_table(&[lookup(1, 0, &[ss1.0])])),
+        ]);
+        let bits_b = build_tail_second(&face_b).expect("ignore-marks + type 1 valid");
+        assert!(has(&bits_b, 20) && has(&bits_b, 21));
     }
 }
