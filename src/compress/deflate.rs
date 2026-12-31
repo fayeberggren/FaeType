@@ -1030,7 +1030,7 @@ fn eval_deflate_dyn_bits(
 }
 
 /// Emits one DEFLATE block (smallest of stored, fixed, or exact-MDL dynamic
-/// Huffman) into `bw` using [`FastBitWriter`], returning `1` for Huffman blocks
+/// Huffman) into `bw` using [`FastBitWriter`](super::bits::FastBitWriter), returning `1` for Huffman blocks
 /// or `0` for stored blocks. O(t) for t tokens.
 fn emit_block_fast(
     bw: &mut BitWriter<'_>,

@@ -438,6 +438,7 @@ fn hash6_and_tag(v: u64, h_shift: u32, pos_bits: u32) -> (usize, u32) {
 
 /// Resolves a packed bucket slot's distance from `at`, returning `None`
 /// when stale or out of reach. O(1).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn resolve_dist(at: usize, entry: u32, pos_mask: u32, reach: usize) -> Option<usize> {
     let delta = (at as u32).wrapping_sub(entry & pos_mask) & pos_mask;
