@@ -465,7 +465,7 @@ impl Row {
     ) -> Row {
         let mut row = Row {
             glyphs,
-            wide: set.wide.take(),
+            wide: None,
             start,
             bytes,
             back: base % 2 == 1,
@@ -492,6 +492,7 @@ impl Row {
             });
         }
         set.order(road, base, &mut row.glyphs);
+        row.wide = set.wide.take();
         let spaced = road.is_spaced(start as usize);
         for (nr, part) in set.parts.iter().enumerate() {
             if set.cut && part.until == set.until {

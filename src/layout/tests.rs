@@ -4560,6 +4560,110 @@ fn row_from_set_reads_spilled_wide_offsets_in_cells_of() {
 }
 
 #[test]
+fn row_from_set_preserves_spilled_wide_offsets_across_bidi_order_and_turn() {
+    use super::draw::{Part, Set, WIDE_Y, pack_drawn, y_off_of};
+    use super::marks::{Kind, Lay, Mark};
+    use super::row::Row;
+    use super::tabs::TabStops;
+    use super::walk::Road;
+    let scale = 1_000i64;
+    let lays = [Lay {
+        scale,
+        back: true,
+        ..Lay::default()
+    }];
+    let marks = [Mark {
+        at: 0,
+        lay: 0,
+        within: false,
+        open: false,
+        level: 1,
+        base: 0,
+        kind: Kind::Text,
+    }];
+    let tabs = TabStops::default();
+    // RTL run (`level = 1`, `back = true`) inside LTR paragraph (`base = 0`), with trailing space.
+    // `Set::order` splits before the space (reading `set.wide`) and calls `Part::turn` (reading `set.wide`).
+    let text = "\u{5d0} ";
+    let space_at = "\u{5d0}".len() as u32;
+    let total = text.len() as u32;
+    let road = Road {
+        text,
+        marks: &marks,
+        lays: &lays,
+        tabs: &tabs,
+        indent: 0,
+        rest: None,
+    };
+    let mut wide = None;
+    let g0_off = 40_000i32;
+    let g1_off = 35_000i32;
+    // In RTL order before `arrange`: g0 ends at 1000*scale (`left = -1000*scale`), g1 ends at 1500*scale (`left = -1500*scale`).
+    let g0 = pack_drawn(
+        (-1_000 + i64::from(g0_off)) * scale,
+        0,
+        1,
+        0,
+        1_000,
+        40_000,
+        g0_off,
+        0,
+        &mut wide,
+    );
+    let g1 = pack_drawn(
+        (-1_500 + i64::from(g1_off)) * scale,
+        space_at,
+        2,
+        0,
+        500,
+        41_000,
+        g1_off,
+        1,
+        &mut wide,
+    );
+    assert_eq!(g0.y, WIDE_Y);
+    assert_eq!(g1.y, WIDE_Y);
+    let set = Set {
+        parts: vec![Part {
+            first: 0,
+            end: 2,
+            at: 0,
+            until: total,
+            x: 0,
+            width: 1_500 * scale,
+            level: 1,
+            back: true,
+            lay: 0,
+            script: Script::Hebrew,
+            kind: Kind::Text,
+        }],
+        wide,
+        start: 0,
+        until: total,
+        indent: 0,
+        width: 1_500 * scale,
+        cut: false,
+        single_graphemes: true,
+        ascii_only: false,
+    };
+    let row = Row::from_set(&road, 0, total, 0, None, vec![g0, g1], set);
+    assert_eq!(row.parts.len(), 2);
+    // Split width at `space_at` uses `-g0.left_at(...)` = 1000 * scale (would be -39_000*scale if `set.wide` were empty).
+    assert_eq!(row.parts[0].width, 1_000 * scale);
+    assert_eq!(row.parts[1].width, 500 * scale);
+    assert!(!row.parts[1].back);
+    // Turned trailing space glyph must preserve its spilled `(y, off)` and sit at `left = 1000 * scale`.
+    assert_eq!(
+        y_off_of(&row.glyphs[1], 1, row.wide.as_deref().map(Vec::as_slice)),
+        (41_000, g1_off)
+    );
+    assert_eq!(
+        row.glyphs[1].left_at(&road, 1, row.wide.as_deref().map(Vec::as_slice)),
+        1_000 * scale
+    );
+}
+
+#[test]
 fn mark_ascii_plain_handles_cached_fallback_and_over_eight_runs() {
     let [mono, ..] = faces();
     let a_only = synthetic_sfnt(&[('a', 1)], None, None, None);
