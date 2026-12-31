@@ -224,6 +224,13 @@ impl Records {
         &self.data[self.data_base..self.data_base + self.data_len]
     }
 
+    /// Raw bytes from `start` (an offset into `self.data`, e.g. the cache
+    /// tables sitting after `data`) to the end of the backing buffer. O(1).
+    #[inline]
+    pub(crate) fn raw_tail(&self, start: usize) -> &[u8] {
+        &self.data[start..]
+    }
+
     /// Appends `string`, of at most [`MAX_NAME_BYTES`]. O(its length).
     pub fn push_str(&mut self, string: &str) -> Str {
         let start = self.text.len() as u32;
@@ -279,12 +286,13 @@ impl Records {
 
 /// Where a face record's variable-length parts lie in its [`Records`].
 ///
-/// The four per-face byte runs (`family_names`, `instances`, `scripts`, and
-/// `coverage`) sit contiguously in `Records::data` starting at `data_start` in
-/// that exact order, so one `u32` offset plus packed lengths replaces four
-/// `Span`s. Name starts sit in `[u32; 6]` and the six 10-bit lengths
-/// (`0..=1022`, `0x3ff` for none) pack into `[u32; 2]`. Total size: 52 B,
-/// keeping `FaceRecord` at 128 B.
+/// The three per-face list runs (`family_names`, `instances`, and `scripts`)
+/// sit contiguously in `Records::data` starting at `data_start` in that exact
+/// order, while `coverage` has its own `coverage_start` so faces sharing an
+/// identical coverage block (in TTCs or decoded from a deduplicated index
+/// cache) share one copy in memory. Name starts sit in `[u32; 6]` and the six
+/// 10-bit lengths (`0..=1022`, `0x3ff` for none) pack into `[u32; 2]`. Total
+/// size: 52 B, keeping `FaceRecord` at 128 B.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Parts {
     /// Start offsets in `Records::text` for name IDs 1, 2, 16, 17, 21, and 22.
@@ -294,22 +302,30 @@ pub(crate) struct Parts {
     name_lens: [u32; 2],
     /// Start offset of the file's path in `Records::data`.
     path_start: u32,
-    /// Start offset of `[family_names, instances, scripts, coverage]` in `Records::data`.
+    /// Start offset of `[family_names, instances, scripts]` in `Records::data`.
     data_start: u32,
-    /// Length in bytes of the coverage block.
-    coverage_len: u32,
+    /// Start offset of the face's [`Coverage`] block in `Records::data`.
+    coverage_start: u32,
+    /// Packed lengths: `coverage_len` in bits `0..18` (max 262.143) and
+    /// `path_len` in bits `18..32` (max 16.383).
+    cov_and_path_len: u32,
     /// Packed byte lengths: `family_names` (bits 0..7, max 127), `instances`
     /// (bits 7..20, max 8191), and `scripts` (bits 20..32, max 4095).
     lens_packed: u32,
-    /// Length in bytes of the file's path.
-    path_len: u16,
 }
 
 const NAME_LEN_NONE: u32 = 0x3ff;
+pub(crate) const COV_LEN_BITS: u32 = 18;
+pub(crate) const COV_LEN_MASK: u32 = (1 << COV_LEN_BITS) - 1;
 const FAM_MASK: u32 = (1 << 7) - 1;
 const INST_SHIFT: u32 = 7;
 const INST_MASK: u32 = (1 << 13) - 1;
 const SCRIPT_SHIFT: u32 = 20;
+
+const _: () = assert!(3 + 18 * WORDS + 32 * PAGES < (1 << COV_LEN_BITS));
+const _: () = assert!(super::store::MAX_PATH <= (1 << (32 - COV_LEN_BITS)));
+const _: () = assert!(std::mem::size_of::<Parts>() == 52);
+const _: () = assert!(std::mem::size_of::<FaceRecord>() == 128);
 
 #[inline]
 fn encode_name_len(len: u16) -> u32 {
@@ -331,8 +347,8 @@ fn decode_name_len(bits: u32) -> u16 {
 }
 
 impl Parts {
-    /// Packs the six names, path span, and four contiguous per-face data spans.
-    /// O(1).
+    /// Packs the six names, path span, three contiguous per-face list runs,
+    /// and independent coverage span. O(1).
     #[inline]
     pub fn from_spans(
         path: Span,
@@ -346,7 +362,8 @@ impl Parts {
         debug_assert!(family_names_len <= FAM_MASK);
         debug_assert!(instances_len <= INST_MASK);
         debug_assert!(scripts_len < (1 << 12));
-        debug_assert!(path.len <= u32::from(u16::MAX));
+        debug_assert!(coverage.len <= COV_LEN_MASK);
+        debug_assert!(path.len < (1 << (32 - COV_LEN_BITS)));
         let w0 = encode_name_len(names[0].len)
             | (encode_name_len(names[1].len) << 10)
             | (encode_name_len(names[2].len) << 20);
@@ -358,11 +375,11 @@ impl Parts {
             name_lens: [w0, w1],
             path_start: path.start,
             data_start,
-            coverage_len: coverage.len,
+            coverage_start: coverage.start,
+            cov_and_path_len: coverage.len | (path.len << COV_LEN_BITS),
             lens_packed: family_names_len
                 | (instances_len << INST_SHIFT)
                 | (scripts_len << SCRIPT_SHIFT),
-            path_len: path.len as u16,
         }
     }
 
@@ -380,8 +397,13 @@ impl Parts {
     pub fn path_span(&self) -> Span {
         Span {
             start: self.path_start,
-            len: u32::from(self.path_len),
+            len: self.cov_and_path_len >> COV_LEN_BITS,
         }
+    }
+
+    #[inline]
+    pub fn coverage_len(&self) -> u32 {
+        self.cov_and_path_len & COV_LEN_MASK
     }
 
     #[inline]
@@ -426,22 +448,16 @@ impl Parts {
     #[inline]
     pub fn coverage_span(&self) -> Span {
         Span {
-            start: self.data_start
-                + self.family_names_len()
-                + self.instances_len()
-                + self.scripts_len(),
-            len: self.coverage_len,
+            start: self.coverage_start,
+            len: self.coverage_len(),
         }
     }
 
-    /// End offset of the face's contiguous data run in `Records::data`. O(1).
+    /// End offset of the face's private list run (`family_names`, `instances`,
+    /// `scripts`) in `Records::data`. O(1).
     #[inline]
     pub fn data_end(&self) -> u32 {
-        self.data_start
-            + self.family_names_len()
-            + self.instances_len()
-            + self.scripts_len()
-            + self.coverage_len
+        self.data_start + self.family_names_len() + self.instances_len() + self.scripts_len()
     }
 
     /// Test helper: replaces one name slot. O(1).
@@ -479,9 +495,11 @@ impl Parts {
         let start = records.push_bytes(&fam).start;
         let _ = records.push_bytes(&inst);
         let _ = records.push_bytes(&scr);
-        let _ = records.push_bytes(&cov);
+        let cov_span = records.push_bytes(&cov);
+        let path_len_bits = self.cov_and_path_len & !COV_LEN_MASK;
         self.data_start = start;
-        self.coverage_len = cov.len() as u32;
+        self.coverage_start = cov_span.start;
+        self.cov_and_path_len = path_len_bits | cov_span.len;
         self.lens_packed = (fam.len() as u32)
             | ((inst.len() as u32) << INST_SHIFT)
             | ((scr.len() as u32) << SCRIPT_SHIFT);
@@ -706,43 +724,12 @@ const PAGES: usize = 0x11_0000 / 256;
 /// 64-bit words of the page presence bitset.
 const WORDS: usize = PAGES / 64;
 
-/// Counts set bits across `bytes` using 64-bit `POPCNT`. O(bytes.len()).
-#[inline]
-fn popcnt_bytes(bytes: &[u8]) -> usize {
-    let mut total = 0usize;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        total += u64::from_le_bytes(chunk.try_into().expect("8 bytes")).count_ones() as usize;
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut last = [0u8; 8];
-        last[..rem.len()].copy_from_slice(rem);
-        total += u64::from_le_bytes(last).count_ones() as usize;
-    }
-    total
-}
-
-/// Code point coverage as 256-code-point pages with two-tier 32-cp sub-block
-/// compression, read in place from a block of little-endian fields:
-///
-/// - `words: u8` (`W`, `1..=68`), `pages: u16` (`P`, `1..=4352`)
-/// - `presence: [u64; W]` — pages with ≥ 1 covered code point
-/// - `full: [u64; W]` — pages holding all 256 code points (0 B payload)
-/// - `sparse: [u64; W]` — partial pages with `1..=7` non-zero `u32` sub-blocks
-/// - `dense_ranks: [u16; W]` — dense partial pages before each word
-/// - `sparse_ranks: [u16; W]` — sparse partial pages before each word
-/// - `sparse_u32_ranks: [u16; W]` — non-zero `u32` sub-blocks in sparse pages
-///   before each word
-/// - `masks: [u8; sparse_total]` — 8-bit sub-block presence mask per sparse
-///   page (`0 < mask < 0xff`)
-/// - `sparse_words: [u32; total_sparse_u32s]` — non-zero sub-block words in
-///   page and sub-block order
-/// - `dense_bits: [[u32; 8]; dense_total]` — raw 32 B pages for dense partial
-///   pages (all 8 sub-blocks non-zero, not all `u32::MAX`)
-///
-/// No coverage is an empty block. Sparse pages take `5..=29` B instead of 32 B
-/// with O(1) lookup (at most 8 `POPCNT` instructions over ≤ 63 mask bytes).
+/// Code point coverage as 256-code-point pages, read in place from a block
+/// of little-endian fields: the word count (`u8`), the page count (`u16`),
+/// a presence bitset of that many `u64` words, a bitset of the pages that
+/// hold every code point, each word's count (`u16`) of partial pages before
+/// it, and the 32-byte bitsets of the partial pages in page order. No
+/// coverage is an empty block. A test reads a fixed number of fields.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Coverage<'a> {
     block: &'a [u8],
@@ -764,11 +751,6 @@ impl<'a> Coverage<'a> {
     }
 
     #[inline]
-    fn u32(&self, at: usize) -> u32 {
-        u32::from_le_bytes(array(self.block.get(at..).unwrap_or_default()))
-    }
-
-    #[inline]
     fn u64(&self, at: usize) -> u64 {
         u64::from_le_bytes(array(self.block.get(at..).unwrap_or_default()))
     }
@@ -776,25 +758,6 @@ impl<'a> Coverage<'a> {
     #[inline]
     fn words(&self) -> usize {
         usize::from(self.block.first().copied().unwrap_or(0))
-    }
-
-    /// Total number of sparse partial pages in a valid block. O(1).
-    #[inline]
-    fn sparse_total(&self, words: usize) -> usize {
-        let last = words - 1;
-        let sparse = self.u64(3 + 16 * words + 8 * last);
-        usize::from(self.u16(3 + 26 * words + 2 * last)) + sparse.count_ones() as usize
-    }
-
-    /// Total number of dense partial pages in a valid block. O(1).
-    #[inline]
-    fn dense_total(&self, words: usize) -> usize {
-        let last = words - 1;
-        let present = self.u64(3 + 8 * last);
-        let full = self.u64(3 + 8 * words + 8 * last);
-        let sparse = self.u64(3 + 16 * words + 8 * last);
-        usize::from(self.u16(3 + 24 * words + 2 * last))
-            + (present & !full & !sparse).count_ones() as usize
     }
 
     /// Whether `c` is covered. O(1).
@@ -805,62 +768,34 @@ impl<'a> Coverage<'a> {
         if word >= words {
             return false;
         }
-        let bit = page & 63;
+        let bit = page % 64;
         let present = self.u64(3 + 8 * word);
+        let full = self.u64(3 + 8 * words + 8 * word);
         if present >> bit & 1 == 0 {
             return false;
         }
-        let full = self.u64(3 + 8 * words + 8 * word);
         if full >> bit & 1 != 0 {
             return true;
         }
-        let below = (1u64 << bit) - 1;
-        let sparse = self.u64(3 + 16 * words + 8 * word);
-        let masks_base = 3 + 30 * words;
-        if sparse >> bit & 1 != 0 {
-            let local_rank = (sparse & below).count_ones() as usize;
-            let mask_start = masks_base + usize::from(self.u16(3 + 26 * words + 2 * word));
-            let Some(&my_mask) = self.block.get(mask_start + local_rank) else {
-                return false;
-            };
-            let sub = (c & 0xff) >> 5;
-            if (my_mask >> sub) & 1 == 0 {
-                return false;
-            }
-            let prev_masks = self
-                .block
-                .get(mask_start..mask_start + local_rank)
-                .unwrap_or_default();
-            let u32_index = usize::from(self.u16(3 + 28 * words + 2 * word))
-                + popcnt_bytes(prev_masks)
-                + (my_mask & ((1u8 << sub) - 1)).count_ones() as usize;
-            let words_base = masks_base + self.sparse_total(words);
-            return (self.u32(words_base + 4 * u32_index) >> (c & 31)) & 1 != 0;
-        }
-        let dense_rank = usize::from(self.u16(3 + 24 * words + 2 * word))
-            + (present & !full & !sparse & below).count_ones() as usize;
-        let Some(dense_base) = self.block.len().checked_sub(32 * self.dense_total(words)) else {
-            return false;
-        };
-        let at = dense_base + 32 * dense_rank + 8 * ((c & 0xff) >> 6);
+        let before = (present & !full & ((1u64 << bit) - 1)).count_ones() as usize;
+        let rank = usize::from(self.u16(3 + 16 * words + 2 * word)) + before;
+        let at = 3 + 18 * words + 32 * rank + 8 * ((c & 0xff) >> 6);
         self.u64(at) >> (c & 63) & 1 != 0
     }
 
     /// The number of covered code points. O(w + b) for w presence words
-    /// and b payload bytes.
+    /// and b pages that do not hold every code point.
     pub fn len(&self) -> usize {
         let words = self.words();
-        if words == 0 {
-            return 0;
-        }
         let full: usize = (0..words)
             .map(|word| self.u64(3 + 8 * words + 8 * word).count_ones() as usize)
             .sum();
-        let payload = self
-            .block
-            .get(3 + 30 * words + self.sparse_total(words)..)
-            .unwrap_or_default();
-        256 * full + popcnt_bytes(payload)
+        let bits = self.block.get(3 + 18 * words..).unwrap_or_default();
+        256 * full
+            + bits
+                .chunks_exact(8)
+                .map(|word| u64::from_le_bytes(array(word)).count_ones() as usize)
+                .sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -893,8 +828,8 @@ impl<'a> Coverage<'a> {
         self.block
     }
 
-    /// Whether `block` is a valid coverage block as [`CoverageBuilder::finish`]
-    /// writes it. O(W + B) for its W words and B payload bytes.
+    /// Whether `block` is a coverage block as [`CoverageBuilder::finish`] writes
+    /// it. O(W + B) for its W words and B pages of bits.
     pub(crate) fn valid(block: &[u8]) -> bool {
         let [words, low, high, rest @ ..] = block else {
             return block.is_empty();
@@ -903,116 +838,37 @@ impl<'a> Coverage<'a> {
             usize::from(*words),
             usize::from(u16::from_le_bytes([*low, *high])),
         );
-        if words == 0 || words > WORDS || pages == 0 || pages > PAGES || rest.len() < 30 * words {
+        if words == 0 || words > WORDS || rest.len() < 18 * words {
             return false;
         }
         let (presence, rest) = rest.split_at(8 * words);
         let (fulls, rest) = rest.split_at(8 * words);
-        let (sparses, rest) = rest.split_at(8 * words);
-        let (dense_ranks, rest) = rest.split_at(2 * words);
-        let (sparse_ranks, rest) = rest.split_at(2 * words);
-        let (sparse_u32_ranks, rest) = rest.split_at(2 * words);
-        let u64_at = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-        let u32_at_le = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().expect("4 bytes"));
-        let u16_at_le = |bytes: &[u8]| u16::from_le_bytes(bytes.try_into().expect("2 bytes"));
-        let last_off = words - 1;
-        let sparse_total_est = usize::from(u16_at_le(&sparse_ranks[2 * last_off..]))
-            + u64_at(&sparses[8 * last_off..]).count_ones() as usize;
-        if rest.len() < sparse_total_est {
-            return false;
-        }
-        let (masks, payload) = rest.split_at(sparse_total_est);
-        let mut total = 0usize;
-        let mut dense_total = 0usize;
-        let mut sparse_total = 0usize;
-        let mut running_u32s = 0usize;
-        let mut last = 0u64;
-        let mut bad_mask = false;
-        const LO: u64 = 0x0101_0101_0101_0101;
-        const HI: u64 = 0x8080_8080_8080_8080;
-        let iter = presence
+        let (ranks, bits) = rest.split_at(2 * words);
+        let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+        let (mut total, mut partial, mut last) = (0, 0, 0);
+        for ((present, full), rank) in presence
             .chunks_exact(8)
             .zip(fulls.chunks_exact(8))
-            .zip(sparses.chunks_exact(8))
-            .zip(dense_ranks.chunks_exact(2))
-            .zip(sparse_ranks.chunks_exact(2))
-            .zip(sparse_u32_ranks.chunks_exact(2));
-        for (((((present, full), sparse), dr), sr), sur) in iter {
-            let (present, full, sparse) = (u64_at(present), u64_at(full), u64_at(sparse));
-            let dr = usize::from(u16_at_le(dr));
-            let sr = usize::from(u16_at_le(sr));
-            let sur = usize::from(u16_at_le(sur));
-            if (full | sparse) & !present != 0
-                || full & sparse != 0
-                || dr != dense_total
-                || sr != sparse_total
-                || sur != running_u32s
+            .zip(ranks.chunks_exact(2))
+        {
+            let (present, full) = (word(present), word(full));
+            if full & !present != 0
+                || usize::from(u16::from_le_bytes([rank[0], rank[1]])) != partial
             {
                 return false;
             }
-            let sparse_cnt = sparse.count_ones() as usize;
-            let end = sparse_total + sparse_cnt;
-            let Some(slice) = masks.get(sparse_total..end) else {
-                return false;
-            };
-            let mut mchunks = slice.chunks_exact(8);
-            for chunk in &mut mchunks {
-                let v = u64_at(chunk);
-                let nv = !v;
-                bad_mask |= ((v.wrapping_sub(LO) & nv) | (nv.wrapping_sub(LO) & v)) & HI != 0;
-                running_u32s += v.count_ones() as usize;
-            }
-            for &m in mchunks.remainder() {
-                bad_mask |= m == 0 || m == 0xff;
-                running_u32s += m.count_ones() as usize;
-            }
             total += present.count_ones() as usize;
-            dense_total += (present & !full & !sparse).count_ones() as usize;
-            sparse_total = end;
+            partial += (present & !full).count_ones() as usize;
             last = present;
         }
-        if bad_mask || last == 0 || total != pages || sparse_total != sparse_total_est {
-            return false;
-        }
-        let Some(sparse_bytes) = running_u32s.checked_mul(4) else {
-            return false;
-        };
-        let Some(dense_bytes) = dense_total.checked_mul(32) else {
-            return false;
-        };
-        let Some(expected_payload) = sparse_bytes.checked_add(dense_bytes) else {
-            return false;
-        };
-        if payload.len() != expected_payload {
-            return false;
-        }
-        let (sparse_words, dense_bits) = payload.split_at(sparse_bytes);
-        let has_zero_u32 =
-            |w: u64| (w.wrapping_sub(0x0000_0001_0000_0001) & !w & 0x8000_0000_8000_0000) != 0;
-        let mut bad_word = false;
-        let mut sw = sparse_words.chunks_exact(8);
-        for chunk in &mut sw {
-            bad_word |= has_zero_u32(u64_at(chunk));
-        }
-        if let Some(rem) = sw.remainder().get(..4) {
-            bad_word |= u32_at_le(rem) == 0;
-        }
-        if bad_word {
-            return false;
-        }
-        let mut bad_dense = false;
-        for page in dense_bits.chunks_exact(32) {
-            let a = u64_at(&page[..8]);
-            let b = u64_at(&page[8..16]);
-            let c = u64_at(&page[16..24]);
-            let d = u64_at(&page[24..]);
-            bad_dense |= (a & b & c & d == u64::MAX)
-                | has_zero_u32(a)
-                | has_zero_u32(b)
-                | has_zero_u32(c)
-                | has_zero_u32(d);
-        }
-        !bad_dense
+        last != 0
+            && total == pages
+            && bits.len() == 32 * partial
+            && bits.chunks_exact(32).all(|page| {
+                let (a, b) = (word(&page[..8]), word(&page[8..16]));
+                let (c, d) = (word(&page[16..24]), word(&page[24..]));
+                a | b | c | d != 0 && a & b & c & d != u64::MAX
+            })
     }
 }
 
@@ -1021,13 +877,9 @@ impl<'a> Coverage<'a> {
 struct CoverageBuilder {
     index: Box<[u16; PAGES]>,
     pages: Vec<(u16, [u64; 4])>,
-    /// Cached per-page 32-cp sub-block masks during [`Self::finish`].
-    masks: Vec<u8>,
     /// Reusable per-word header scratch (only `..words` cleared per face).
     present: [u64; WORDS],
     full: [u64; WORDS],
-    sparse: [u64; WORDS],
-    sparse_u32_per_word: [u16; WORDS],
 }
 
 impl Default for CoverageBuilder {
@@ -1038,11 +890,8 @@ impl Default for CoverageBuilder {
                 .try_into()
                 .expect("PAGES"),
             pages: Vec::with_capacity(64),
-            masks: Vec::with_capacity(64),
             present: [0u64; WORDS],
             full: [0u64; WORDS],
-            sparse: [0u64; WORDS],
-            sparse_u32_per_word: [0u16; WORDS],
         }
     }
 }
@@ -1115,23 +964,8 @@ impl CoverageBuilder {
         Self::set_in_page(bits, 0, last & 0xff);
     }
 
-    /// Returns the 8-bit non-zero `u32` sub-block mask for a 256-bit page. O(1).
-    #[inline]
-    fn sub_mask(bits: [u64; 4]) -> u8 {
-        let mut mask = 0u8;
-        for (i, w) in bits.into_iter().enumerate() {
-            if w as u32 != 0 {
-                mask |= 1u8 << (2 * i);
-            }
-            if (w >> 32) as u32 != 0 {
-                mask |= 1u8 << (2 * i + 1);
-            }
-        }
-        mask
-    }
-
-    /// Encodes the accumulated pages into `data` with two-tier 32-cp sub-block
-    /// compression and clears the builder. O(p log p) for p touched pages.
+    /// Encodes the accumulated pages into `data` and clears the builder.
+    /// O(p log p) for p touched pages.
     fn finish(&mut self, data: &mut Vec<u8>) -> Span {
         let start = data.len();
         if !self.pages.is_empty() {
@@ -1140,85 +974,32 @@ impl CoverageBuilder {
             let words = usize::from(last) / 64 + 1;
             self.present[..words].fill(0);
             self.full[..words].fill(0);
-            self.sparse[..words].fill(0);
-            self.sparse_u32_per_word[..words].fill(0);
-            let mut sparse_total = 0usize;
-            let mut sparse_u32_total = 0usize;
-            let mut dense_total = 0usize;
-            self.masks.clear();
-            self.masks.reserve(self.pages.len());
+            let mut partial = 0usize;
             for &(page, bits) in &self.pages {
                 let (word, bit) = (usize::from(page) / 64, page % 64);
                 self.present[word] |= 1 << bit;
                 if bits == [u64::MAX; 4] {
                     self.full[word] |= 1 << bit;
-                    self.masks.push(0);
                 } else {
-                    let mask = Self::sub_mask(bits);
-                    self.masks.push(mask);
-                    if mask == 0xff {
-                        dense_total += 1;
-                    } else {
-                        self.sparse[word] |= 1 << bit;
-                        sparse_total += 1;
-                        let count = mask.count_ones() as u16;
-                        self.sparse_u32_per_word[word] += count;
-                        sparse_u32_total += usize::from(count);
-                    }
+                    partial += 1;
                 }
             }
-            data.reserve(3 + 30 * words + sparse_total + 4 * sparse_u32_total + 32 * dense_total);
+            data.reserve(3 + 18 * words + 32 * partial);
             data.push(words as u8);
             data.extend_from_slice(&(self.pages.len() as u16).to_le_bytes());
-            for word in self.present[..words]
-                .iter()
-                .chain(&self.full[..words])
-                .chain(&self.sparse[..words])
-            {
+            for word in self.present[..words].iter().chain(&self.full[..words]) {
                 data.extend_from_slice(&word.to_le_bytes());
             }
-            let mut dr = 0u16;
-            for w in 0..words {
-                data.extend_from_slice(&dr.to_le_bytes());
-                dr += (self.present[w] & !self.full[w] & !self.sparse[w]).count_ones() as u16;
+            let mut before = 0u16;
+            for (present, full) in self.present[..words].iter().zip(&self.full[..words]) {
+                data.extend_from_slice(&before.to_le_bytes());
+                before += (present & !full).count_ones() as u16;
             }
-            let mut sr = 0u16;
-            for &word in &self.sparse[..words] {
-                data.extend_from_slice(&sr.to_le_bytes());
-                sr += word.count_ones() as u16;
-            }
-            let mut su = 0u16;
-            for &count in &self.sparse_u32_per_word[..words] {
-                data.extend_from_slice(&su.to_le_bytes());
-                su += count;
-            }
-            // Write sparse masks (`0` marks full, `0xff` marks dense).
-            for &mask in &self.masks {
-                if mask != 0 && mask != 0xff {
-                    data.push(mask);
-                }
-            }
-            // Write sparse non-zero u32 sub-block words.
-            for (&(_, bits), &mask) in self.pages.iter().zip(&self.masks) {
-                if mask != 0 && mask != 0xff {
-                    for w in bits {
-                        let lo = w as u32;
-                        let hi = (w >> 32) as u32;
-                        if lo != 0 {
-                            data.extend_from_slice(&lo.to_le_bytes());
-                        }
-                        if hi != 0 {
-                            data.extend_from_slice(&hi.to_le_bytes());
-                        }
-                    }
-                }
-            }
-            // Write dense partial pages (all 8 sub-blocks non-zero, not full) and clear index.
-            for (&(page, bits), &mask) in self.pages.iter().zip(&self.masks) {
+            for &(page, bits) in &self.pages {
                 self.index[usize::from(page)] = u16::MAX;
-                if mask == 0xff {
-                    for w in bits {
-                        data.extend_from_slice(&w.to_le_bytes());
+                if bits != [u64::MAX; 4] {
+                    for word in bits {
+                        data.extend_from_slice(&word.to_le_bytes());
                     }
                 }
             }
@@ -2732,13 +2513,7 @@ fn face(
         span
     };
     let coverage_span = if let Some(span) = cached_cov {
-        let start = records.data.len();
-        records.data.extend_from_within(span.range());
-        records.sync_data_len();
-        Span {
-            start: start as u32,
-            len: span.len,
-        }
+        span
     } else if let Some((choice, has_yi)) = cmap_choice {
         let cmap_slice: &[u8] = match &tables.list {
             List::Decoded(d) => {
@@ -3098,7 +2873,7 @@ mod tests {
     }
 
     #[test]
-    fn compressed_coverage_round_trips_sparse_dense_full_and_empty() {
+    fn coverage_round_trips_partial_full_and_empty() {
         // Empty.
         let mut cov = CoverageBuilder::default();
         let mut data = Vec::new();
@@ -3110,15 +2885,15 @@ mod tests {
         assert_eq!(empty.len(), 0);
         assert!(!empty.contains('A'));
 
-        // Mix: sparse single-cp pages, full page (0x0100..=0x01ff), dense partial page
-        // (0x0200..=0x02fe — all 8 u32 sub-blocks non-zero, not full), high-plane sparse page.
+        // Mix: partial pages, full page (0x0100..=0x01ff), high-plane page,
+        // and highest Unicode page (word 67).
         let mut data = Vec::new();
-        cov.add(0x0041, 0x005a); // sparse page 0
+        cov.add(0x0041, 0x005a); // partial page 0
         cov.add(0x0100, 0x01ff); // full page 1
-        cov.add(0x0200, 0x02fe); // dense partial page 2
-        cov.add(0x02ff, 0x02ff); // now full page 2!
-        cov.add(0x0300, 0x03fd); // dense partial page 3 (missing 0x03fe, 0x03ff)
-        cov.add(0x1f600, 0x1f603); // sparse page in word 7
+        cov.add(0x0200, 0x02fe); // partial page 2
+        cov.add(0x02ff, 0x02ff); // now full page 2
+        cov.add(0x0300, 0x03fd); // partial page 3 (missing 0x03fe, 0x03ff)
+        cov.add(0x1f600, 0x1f603); // partial page in word 7
         cov.add(0x10_fffd, 0x10_ffff); // highest Unicode page (word 67)
         let span = cov.finish(&mut data);
         let block = &data[span.range()];
@@ -3156,72 +2931,44 @@ mod tests {
         let mut bad = block.to_vec();
         bad[1] ^= 1;
         assert!(!Coverage::valid(&bad));
-        // Mutating words count is invalid.
+        // Mutating word count is invalid.
         let mut bad = block.to_vec();
         bad[0] = (WORDS + 1) as u8;
         assert!(!Coverage::valid(&bad));
         let mut bad = block.to_vec();
         bad[0] = 0;
         assert!(!Coverage::valid(&bad));
-        // Overlapping full & sparse bits is invalid.
+        // Full bit without present bit is invalid.
         let words = usize::from(block[0]);
         let mut bad = block.to_vec();
-        bad[3 + 16 * words] |= bad[3 + 8 * words];
+        bad[3 + 8 * words] |= 1 << 7;
         assert!(!Coverage::valid(&bad));
-        // Wrong dense_ranks / sparse_ranks / sparse_u32_ranks.
-        for off in [3 + 24 * words, 3 + 26 * words, 3 + 28 * words] {
-            let mut bad = block.to_vec();
-            bad[off] ^= 1;
-            assert!(!Coverage::valid(&bad), "rank off {off}");
-        }
-        // Sparse mask == 0 or 0xff is invalid.
-        let masks_base = 3 + 30 * words;
-        for invalid_mask in [0u8, 0xff] {
-            let mut bad = block.to_vec();
-            bad[masks_base] = invalid_mask;
-            assert!(!Coverage::valid(&bad), "mask {invalid_mask:#x}");
-        }
+        // Wrong rank is invalid.
+        let mut bad = block.to_vec();
+        bad[3 + 16 * words] ^= 1;
+        assert!(!Coverage::valid(&bad));
+        // Trailing empty word (`last == 0`) is invalid.
+        let mut bad = block.to_vec();
+        bad[3 + 8 * (words - 1)..3 + 8 * words].fill(0);
+        assert!(!Coverage::valid(&bad));
     }
 
     #[test]
-    fn compressed_coverage_rejects_zero_sparse_word_and_bad_dense_page() {
+    fn coverage_rejects_empty_and_full_partial_pages() {
         let mut cov = CoverageBuilder::default();
-        cov.add(0x0000, 0x0000); // sparse page 0 (1 sub-block)
-        cov.add(0x0100, 0x01fe); // dense partial page 1 (all 8 sub-blocks non-zero)
+        cov.add(0x0041, 0x005a);
         let mut data = Vec::new();
         cov.finish(&mut data);
         assert!(Coverage::valid(&data));
         let words = usize::from(data[0]);
-        // Zero sparse word at masks_base + 1 (1 sparse page -> 1 mask byte).
+        let page_at = 3 + 18 * words;
+        // All-zero partial page is invalid.
         let mut bad = data.clone();
-        bad[3 + 30 * words + 1..3 + 30 * words + 5].copy_from_slice(&0u32.to_le_bytes());
+        bad[page_at..page_at + 32].fill(0);
         assert!(!Coverage::valid(&bad));
-        // Zero one sub-block in dense page.
-        let dense_base = data.len() - 32;
-        let mut bad = data.clone();
-        bad[dense_base..dense_base + 4].copy_from_slice(&0u32.to_le_bytes());
-        assert!(!Coverage::valid(&bad));
-        // Make dense page all u32::MAX (should have been marked full).
+        // All-ones partial page is invalid (should have been marked full).
         let mut bad = data;
-        bad[dense_base..].fill(0xff);
+        bad[page_at..page_at + 32].fill(0xff);
         assert!(!Coverage::valid(&bad));
-
-        // Validate 16 sparse pages in one word (rejecting 0x00 and 0xff masks).
-        let mut cov = CoverageBuilder::default();
-        for i in 0..16u32 {
-            cov.add(i * 256, i * 256);
-        }
-        let mut buf = Vec::new();
-        cov.finish(&mut buf);
-        assert!(Coverage::valid(&buf));
-        let w = usize::from(buf[0]);
-        let mb = 3 + 30 * w;
-        for pos in 0..16 {
-            for invalid in [0u8, 0xff] {
-                let mut bad = buf.clone();
-                bad[mb + pos] = invalid;
-                assert!(!Coverage::valid(&bad), "pos={pos} invalid={invalid:#x}");
-            }
-        }
     }
 }

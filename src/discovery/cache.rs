@@ -3,18 +3,21 @@
 //!
 //! It holds the walked directories with how many files each has and their
 //! entries' names in one run of bytes; the face records' [`Records`], their
-//! strings in one run of text and, in one run of data, the files' paths and
-//! then each face's lists and coverage in turn; the walked files, each with its
-//! path's length, its size, its times, its face count, and whether its read was
-//! refused; and each file's face records in turn, a fixed number of bytes each
-//! ([`FACE`]). The data's parts are told by their lengths alone, so that no
-//! two faces can share one. It is untrusted input: every count is checked
-//! against the bytes left and against the limit the scan keeps to (faces per
-//! file, names, instances, scripts, pages, and the index's totals) before
-//! anything is allocated, every place in the records is checked to lie within
-//! them, every value is validated as the scan that wrote it would have made it,
-//! and a file that fails any check is discarded and the index rebuilt. So the
-//! decoded index takes memory linear in the file's size.
+//! strings in one run of text and, in one run of data, the deduplicated
+//! non-empty [`Coverage`] blocks, the files' paths, and then each face's
+//! lists in turn; the coverage block length table; the walked files, each
+//! with its path's length, its size, its times, its face count, and whether
+//! its read was refused; and each file's face records in turn, a fixed
+//! number of bytes each ([`FACE`]). Every coverage block is canonical
+//! (unique, non-empty, first-appearance order across faces) and every other
+//! part is told by its length alone. It is untrusted input: every count is
+//! checked against the bytes left and against the limit the scan keeps to
+//! (faces per file, names, instances, scripts, pages, and the index's
+//! totals) before anything is allocated, every place in the records is
+//! checked to lie within them, every value is validated as the scan that
+//! wrote it would have made it, and a file that fails any check is
+//! discarded and the index rebuilt. So the decoded index takes memory
+//! linear in the file's size.
 //!
 //! The records read their parts from its text and data in place.
 
@@ -23,9 +26,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
 use super::record::{
-    Axes, ColorFormats, Coverage, FIXED_MAX, FaceRecord, INSTANCE_ENTRY, ITALIC_RANGE, Interval,
-    MAX_FACES, MAX_FILE, MAX_INSTANCES, MAX_NAME_BYTES, MAX_NAMES, MAX_SCRIPTS, NAME_ENTRY,
-    OBLIQUE_RANGE, Parts, Records, Span, Str, TAG_ENTRY, WEIGHT_RANGE, WIDTH_RANGE, name_entry,
+    Axes, COV_LEN_MASK, ColorFormats, Coverage, FIXED_MAX, FaceRecord, INSTANCE_ENTRY,
+    ITALIC_RANGE, Interval, MAX_FACES, MAX_FILE, MAX_INSTANCES, MAX_NAME_BYTES, MAX_NAMES,
+    MAX_SCRIPTS, NAME_ENTRY, OBLIQUE_RANGE, Parts, Records, Span, Str, TAG_ENTRY, WEIGHT_RANGE,
+    WIDTH_RANGE, name_entry,
 };
 use super::scan::{Directory, Entries, FileEntry, Index, Kind, MAX_INDEX_FACES, Totals};
 use super::store::{Corrupt, Reader, Stored, StreamWriter, TRUNCATED, Writer, is_path};
@@ -44,8 +48,9 @@ const RESERVE: usize = 1024;
 /// names; its weight, width, italic, and oblique intervals (minimum, then
 /// maximum, zeros for none); a byte of flags (italic present, oblique
 /// present, `morx` only, outlines, bold); its axes; its colour formats; its
-/// counts of named instances and of script tags; and its coverage block's
-/// length.
+/// counts of named instances and of script tags; and its coverage ID
+/// (`u32::MAX` for empty coverage, else an index into the deduplicated
+/// coverage table).
 pub(crate) const FACE: usize = 4 + 6 * 6 + 2 + 4 * 8 + 3 + 2 + 2 + 4;
 
 /// The bytes of a walked file: its path's length, its size, its
@@ -93,11 +98,10 @@ struct TextPool {
     len: usize,
 }
 
-/// 64-bit word-at-a-time multiply hash for string interning in [`TextPool`].
-/// O(s.len()).
+/// 64-bit word-at-a-time multiply hash shared by [`TextPool`] and
+/// [`CoveragePool`]. O(bytes.len()).
 #[inline]
-fn hash_str(s: &str) -> u64 {
-    let bytes = s.as_bytes();
+fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut state = 0x243f_6a88_85a3_08d3u64 ^ (bytes.len() as u64);
     let mix = |st: u64, word: u64| {
         let product = u128::from(st ^ word) * 0x9e37_79b9_7f4a_7c15;
@@ -148,7 +152,7 @@ impl TextPool {
             }
             self.slots = next;
         }
-        let h = hash_str(s);
+        let h = hash_bytes(s.as_bytes());
         let mask = self.slots.len() - 1;
         let mut idx = (h as usize) & mask;
         loop {
@@ -174,13 +178,94 @@ impl TextPool {
     }
 }
 
-/// Builds the globally deduplicated text pool once, records every interned
-/// [`Str`] in sequential face order (eliminating a second hash/probe pass in
-/// [`encode_to`]), and computes exact `data` and total payload byte lengths.
-/// O(n) for n bytes.
-fn build_pool_and_sizes(index: &Index) -> (TextPool, Vec<Str>, usize, usize) {
-    let mut pool = TextPool::with_faces(index.faces.len());
+/// Compact open-addressed coverage block interner used during index encoding
+/// to deduplicate identical non-empty [`Coverage`] blocks across faces in
+/// deterministic first-appearance order.
+struct CoveragePool {
+    bytes: Vec<u8>,
+    /// Spans of unique non-empty coverage blocks inside `self.bytes`.
+    entries: Vec<Span>,
+    /// Power-of-two slots storing `(hash, coverage_id)`. `u32::MAX` marks empty.
+    slots: Vec<(u64, u32)>,
+}
+
+impl CoveragePool {
+    /// Creates a pool pre-sized for `face_count` faces. O(cap).
+    fn with_faces(face_count: usize) -> CoveragePool {
+        let cap = (face_count.saturating_mul(2))
+            .next_power_of_two()
+            .clamp(16, 1 << 16);
+        CoveragePool {
+            bytes: Vec::with_capacity(face_count.saturating_mul(64).min(1 << 20)),
+            entries: Vec::with_capacity(face_count.min(1024)),
+            slots: vec![(0u64, u32::MAX); cap],
+        }
+    }
+
+    /// Interns `block`, returning `u32::MAX` for an empty block or its
+    /// canonical coverage ID otherwise. O(block.len()) expected amortised.
+    fn intern(&mut self, block: &[u8]) -> u32 {
+        if block.is_empty() {
+            return u32::MAX;
+        }
+        if self.entries.len() * 2 >= self.slots.len() {
+            let cap = (self.slots.len() * 2).max(16);
+            let mut next = vec![(0u64, u32::MAX); cap];
+            let mask = cap - 1;
+            for &(h, id) in &self.slots {
+                if id != u32::MAX {
+                    let mut idx = (h as usize) & mask;
+                    while next[idx].1 != u32::MAX {
+                        idx = (idx + 1) & mask;
+                    }
+                    next[idx] = (h, id);
+                }
+            }
+            self.slots = next;
+        }
+        let h = hash_bytes(block);
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let (slot_h, slot_id) = self.slots[idx];
+            if slot_id == u32::MAX {
+                let id = self.entries.len() as u32;
+                let start = self.bytes.len() as u32;
+                self.bytes.extend_from_slice(block);
+                self.entries.push(Span {
+                    start,
+                    len: block.len() as u32,
+                });
+                self.slots[idx] = (h, id);
+                return id;
+            }
+            if slot_h == h && &self.bytes[self.entries[slot_id as usize].range()] == block {
+                return slot_id;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+/// Precomputed encoding pools and exact sizes shared by [`encode_into`] and
+/// [`encode_stream`].
+struct EncodedPools {
+    text: TextPool,
+    interned: Vec<Str>,
+    cov: CoveragePool,
+    cov_ids: Vec<u32>,
+    data_len: usize,
+    total_len: usize,
+}
+
+/// Builds the globally deduplicated text and coverage pools once, records
+/// every interned [`Str`] and coverage ID in sequential face order, and
+/// computes exact `data` and total payload byte lengths. O(n) for n bytes.
+fn build_pools_and_sizes(index: &Index) -> EncodedPools {
+    let mut text = TextPool::with_faces(index.faces.len());
     let mut interned = Vec::with_capacity(index.faces.len() * 8);
+    let mut cov = CoveragePool::with_faces(index.faces.len());
+    let mut cov_ids = Vec::with_capacity(index.faces.len());
     let mut dir_bytes = 4usize;
     for dir in &index.directories {
         dir_bytes += 4 + dir.path.as_os_str().as_bytes().len() + 8 + 8 + 8 + 1 + 4 + 4;
@@ -199,37 +284,40 @@ fn build_pool_and_sizes(index: &Index) -> (TextPool, Vec<Str>, usize, usize) {
             face.wws_family(),
             face.wws_subfamily(),
         ] {
-            interned.push(name.map_or(Str::NONE, |s| pool.intern(s)));
+            interned.push(name.map_or(Str::NONE, |s| text.intern(s)));
         }
         let fam_count = face.parts.family_names_len() as usize / NAME_ENTRY;
         data_bytes += fam_count * NAME_ENTRY;
         for name in face.family_names() {
-            interned.push(pool.intern(name));
+            interned.push(text.intern(name));
         }
         let inst_count = face.parts.instances_len() as usize / INSTANCE_ENTRY;
         data_bytes += inst_count * INSTANCE_ENTRY;
         for instance in face.named_instances() {
-            interned.push(instance.name.map_or(Str::NONE, |s| pool.intern(s)));
+            interned.push(instance.name.map_or(Str::NONE, |s| text.intern(s)));
         }
-        data_bytes +=
-            face.records.bytes(face.parts.scripts_span()).len() + face.coverage().block().len();
+        data_bytes += face.records.bytes(face.parts.scripts_span()).len();
+        cov_ids.push(cov.intern(face.coverage().block()));
     }
-    let text_bytes = 4 + pool.text.len();
-    let tables_bytes = 4 + index.files.len() * FILE + index.faces.len() * FACE;
-    let total = dir_bytes + text_bytes + 4 + data_bytes + tables_bytes;
-    (pool, interned, data_bytes, total)
+    data_bytes += cov.bytes.len();
+    let text_bytes = 4 + text.text.len();
+    let tables_bytes =
+        4 + cov.entries.len() * 4 + 4 + index.files.len() * FILE + index.faces.len() * FACE;
+    let total_len = dir_bytes + text_bytes + 4 + data_bytes + tables_bytes;
+    EncodedPools {
+        text,
+        interned,
+        cov,
+        cov_ids,
+        data_len: data_bytes,
+        total_len,
+    }
 }
 
-/// Encodes `index` into any [`Sink`] using only the deduplicated [`TextPool`]
-/// and pre-interned `Str` table with zero intermediate `Records` or `tables`
+/// Encodes `index` into any [`Sink`] using the deduplicated text and coverage
+/// pools and pre-interned IDs with zero intermediate `Records` or `tables`
 /// copy and zero re-hashing. O(n) for n bytes.
-fn encode_to<S: Sink>(
-    index: &Index,
-    sink: &mut S,
-    pool: &TextPool,
-    interned: &[Str],
-    data_len: usize,
-) -> io::Result<()> {
+fn encode_to<S: Sink>(index: &Index, sink: &mut S, pools: &EncodedPools) -> io::Result<()> {
     let entries: usize = index.directories.iter().map(|d| d.entries.ends.len()).sum();
     if entries > MAX_ENTRIES {
         return Err(io::Error::from(io::ErrorKind::FileTooLarge));
@@ -259,18 +347,19 @@ fn encode_to<S: Sink>(
         }
     }
     // 2. Globally deduplicated text block.
-    sink.bytes(pool.text.as_bytes())?;
-    // 3. Data block (streamed directly, exact length precomputed).
-    sink.u32(data_len as u32)?;
+    sink.bytes(pools.text.text.as_bytes())?;
+    // 3. Data block: deduplicated coverages, then file paths, then per-face lists.
+    sink.u32(pools.data_len as u32)?;
+    sink.write_all(&pools.cov.bytes)?;
     for file in &index.files {
         sink.write_all(file.path().as_os_str().as_bytes())?;
     }
     let mut cursor = 0usize;
     for face in &index.faces {
-        // Skip the 6 fixed name slots (written in section 4).
+        // Skip the 6 fixed name slots (written in section 6).
         cursor += 6;
         let fam_len = face.parts.family_names_len() as usize / NAME_ENTRY;
-        for &at in &interned[cursor..cursor + fam_len] {
+        for &at in &pools.interned[cursor..cursor + fam_len] {
             let mut e = [0u8; NAME_ENTRY];
             e[0..4].copy_from_slice(&at.start.to_le_bytes());
             e[4..6].copy_from_slice(&at.len.to_le_bytes());
@@ -278,7 +367,7 @@ fn encode_to<S: Sink>(
         }
         cursor += fam_len;
         for instance in face.named_instances() {
-            let at = interned[cursor];
+            let at = pools.interned[cursor];
             cursor += 1;
             let mut e = [0u8; INSTANCE_ENTRY];
             e[0..4].copy_from_slice(&at.start.to_le_bytes());
@@ -290,9 +379,13 @@ fn encode_to<S: Sink>(
             sink.write_all(&e)?;
         }
         sink.write_all(face.records.bytes(face.parts.scripts_span()))?;
-        sink.write_all(face.coverage().block())?;
     }
-    // 4. Fixed-size file and face tables.
+    // 4. Unique coverage block lengths (in canonical first-appearance order).
+    sink.u32(pools.cov.entries.len() as u32)?;
+    for entry in &pools.cov.entries {
+        sink.u32(entry.len)?;
+    }
+    // 5. Fixed-size file table.
     sink.u32(index.files.len() as u32)?;
     for file in &index.files {
         let mut e = [0u8; FILE];
@@ -304,12 +397,13 @@ fn encode_to<S: Sink>(
         e[32] = u8::from(file.unreadable);
         sink.write_all(&e)?;
     }
+    // 6. Fixed-size face table.
     cursor = 0;
-    for face in &index.faces {
+    for (face_idx, face) in index.faces.iter().enumerate() {
         let mut e = [0u8; FACE];
         e[0..4].copy_from_slice(&face.index.to_le_bytes());
         for i in 0..6 {
-            let at = interned[cursor + i];
+            let at = pools.interned[cursor + i];
             e[4 + 6 * i..8 + 6 * i].copy_from_slice(&at.start.to_le_bytes());
             e[8 + 6 * i..10 + 6 * i].copy_from_slice(&at.len.to_le_bytes());
         }
@@ -339,15 +433,16 @@ fn encode_to<S: Sink>(
         e[76] = face.color.0;
         e[77..79].copy_from_slice(&(inst_len as u16).to_le_bytes());
         e[79..81].copy_from_slice(&(script_len as u16).to_le_bytes());
-        e[81..85].copy_from_slice(&(face.coverage().block().len() as u32).to_le_bytes());
+        e[81..85].copy_from_slice(&pools.cov_ids[face_idx].to_le_bytes());
         sink.write_all(&e)?;
     }
     Ok(())
 }
 
 /// The body of the file of `index`: what its records hold, wherever it
-/// lies, copied into one deduplicated text and one data, so equal indexes
-/// encode equally; an error for one past what [`decode`] accepts. O(n).
+/// lies, copied into one deduplicated text, one deduplicated coverage table,
+/// and one data, so equal indexes encode equally; an error for one past
+/// what [`decode`] accepts. O(n).
 #[cfg(test)]
 pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
     let mut payload = Writer::default();
@@ -359,17 +454,18 @@ pub(crate) fn encode(index: &Index) -> io::Result<Vec<u8>> {
 /// exact-sized reservation (zero `Vec` doubling, zero intermediate `Records` or
 /// `tables` buffer). O(n).
 pub(crate) fn encode_into(index: &Index, payload: &mut Writer) -> io::Result<()> {
-    let (pool, interned, data_len, total) = build_pool_and_sizes(index);
-    payload.0.reserve_exact(total);
-    encode_to(index, payload, &pool, &interned, data_len)
+    let pools = build_pools_and_sizes(index);
+    payload.0.reserve_exact(pools.total_len);
+    encode_to(index, payload, &pools)
 }
 
 /// Streams the encoded body of `index` directly to `stream` with only the
-/// deduplicated [`TextPool`] and `stream`'s 64 KiB buffer allocated. O(n).
+/// deduplicated text and coverage pools and `stream`'s 64 KiB buffer
+/// allocated. O(n).
 #[allow(dead_code)]
 pub(crate) fn encode_stream(index: &Index, stream: &mut StreamWriter) -> io::Result<()> {
-    let (pool, interned, data_len, _) = build_pool_and_sizes(index);
-    encode_to(index, stream, &pool, &interned, data_len)
+    let pools = build_pools_and_sizes(index);
+    encode_to(index, stream, &pools)
 }
 
 /// The index of a cache file's bytes, every field checked. O(n) for n
@@ -413,16 +509,17 @@ fn decode_owned(mut raw: Vec<u8>, body_start: usize) -> Result<Index, Corrupt> {
             body_start + rest_offset,
         )
     };
-    let tail = raw[rest_start..].to_vec();
-    let records = if raw.capacity().saturating_sub(data_len) >= COMPACT_SLACK {
+    if raw.capacity().saturating_sub(data_len) >= COMPACT_SLACK {
+        let tail = raw[rest_start..].to_vec();
         raw.copy_within(data_start..data_start + data_len, 0);
         raw.truncate(data_len);
         raw.shrink_to_fit();
-        Arc::new(Records::from_backed(text, raw, 0, data_len))
+        let records = Arc::new(Records::from_backed(text, raw, 0, data_len));
+        decode_tables(&tail, &records, &mut index)?;
     } else {
-        Arc::new(Records::from_backed(text, raw, data_start, data_len))
-    };
-    decode_tables(&tail, records, &mut index)?;
+        let records = Arc::new(Records::from_backed(text, raw, data_start, data_len));
+        decode_tables(records.raw_tail(rest_start), &records, &mut index)?;
+    }
     Ok(index)
 }
 
@@ -434,7 +531,7 @@ fn decode_impl(data: &[u8]) -> Result<Index, Corrupt> {
     let data_len = data_vec.len();
     let records = Arc::new(Records::from_backed(text, data_vec, 0, data_len));
     let tail = &data[data.len() - reader.left()..];
-    decode_tables(tail, records, &mut index)?;
+    decode_tables(tail, &records, &mut index)?;
     Ok(index)
 }
 
@@ -509,19 +606,41 @@ fn decode_header(reader: &mut Reader<'_>) -> Result<(Index, String), Corrupt> {
     Ok((index, text))
 }
 
-/// Decodes the file and face tables of an index against `records`. O(f + n)
-/// for f files and n faces.
-fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Result<(), Corrupt> {
+/// Decodes the coverage length table, file table, and face table of an index
+/// against `records`, enforcing canonical first-appearance ordering for
+/// deduplicated coverages. O(b + f + n) for b coverage bytes, f files, and n faces.
+fn decode_tables(tail: &[u8], records: &Arc<Records>, index: &mut Index) -> Result<(), Corrupt> {
     let mut reader = Reader::new(tail);
+    let data = records.data_slice();
+    let cov_count = reader.count(4, MAX_INDEX_FACES)?;
+    let mut cov_spans = Vec::with_capacity(cov_count.min(RESERVE));
+    let mut cov_end: u32 = 0;
+    for _ in 0..cov_count {
+        let len = reader.u32()?;
+        if len == 0 || len > COV_LEN_MASK {
+            return Err(Corrupt("coverage"));
+        }
+        let end = cov_end.checked_add(len).ok_or(Corrupt("coverage"))?;
+        let place = Span {
+            start: cov_end,
+            len,
+        };
+        let block = data.get(place.range()).ok_or(Corrupt("coverage"))?;
+        if !Coverage::valid(block) {
+            return Err(Corrupt("coverage"));
+        }
+        cov_spans.push(place);
+        cov_end = end;
+    }
     let expected_files: u32 = index.directories.iter().map(|d| d.files).sum();
     let count = reader.count(FILE, usize::MAX)?;
     if count != expected_files as usize {
         return Err(Corrupt("count"));
     }
     index.files.reserve(count.min(RESERVE));
-    let data = records.data_slice();
     let mut faces = 0;
-    let mut paths_end = 0;
+    let paths_start = cov_end;
+    let mut paths_end = paths_start;
     for _ in 0..count {
         let file: &[u8; FILE] = reader.take(FILE)?.try_into().expect("FILE bytes");
         let field = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("4 bytes"));
@@ -533,7 +652,7 @@ fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Resul
         if !is_path(path) {
             return Err(Corrupt("path"));
         }
-        paths_end += path_at.len;
+        paths_end = paths_end.checked_add(path_at.len).ok_or(Corrupt("path"))?;
         let size = u64::from_le_bytes(file[4..12].try_into().expect("8 bytes"));
         let mtime = i64::from_le_bytes(file[12..20].try_into().expect("8 bytes"));
         let ctime = i64::from_le_bytes(file[20..28].try_into().expect("8 bytes"));
@@ -551,7 +670,7 @@ fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Resul
             _ => return Err(Corrupt("unreadable file")),
         };
         index.files.push(FileEntry {
-            records: Arc::clone(&records),
+            records: Arc::clone(records),
             path_at,
             size,
             mtime,
@@ -565,7 +684,7 @@ fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Resul
             .filter(|&faces| faces as usize <= MAX_INDEX_FACES)
             .ok_or(Corrupt("count"))?;
     }
-    if has_zero_byte(&data[..paths_end as usize]) {
+    if has_zero_byte(&data[paths_start as usize..paths_end as usize]) {
         return Err(Corrupt("path"));
     }
     let count = faces as usize;
@@ -575,11 +694,19 @@ fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Resul
     index.faces.reserve_exact(count);
     let mut totals = Totals::default();
     let mut parts_end = paths_end;
+    let mut next_new_cov: u32 = 0;
     for file in &index.files {
         let mut last = None;
         for _ in 0..file.faces {
             let bytes = reader.take(FACE)?.try_into().expect("FACE bytes");
-            let face = read_record(bytes, &records, parts_end, file)?;
+            let face = read_record(
+                bytes,
+                records,
+                parts_end,
+                &cov_spans,
+                &mut next_new_cov,
+                file,
+            )?;
             parts_end = face.parts.data_end();
             // As a file's faces come: in ascending order, within the
             // collection limit, and within the index's limits.
@@ -593,6 +720,9 @@ fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Resul
             index.faces.push(face);
         }
     }
+    if next_new_cov as usize != cov_spans.len() {
+        return Err(Corrupt("coverage"));
+    }
     if reader.left() > 0 || parts_end as usize != data.len() {
         return Err(Corrupt("trailing bytes"));
     }
@@ -600,18 +730,15 @@ fn decode_tables(tail: &[u8], records: Arc<Records>, index: &mut Index) -> Resul
 }
 
 /// The face record of `file` in the [`FACE`] bytes `bytes`, its strings in
-/// `records`, and its lists and then its coverage in their data from
-/// `start` on, as the scan makes one: each name a string of at most
-/// [`MAX_NAME_BYTES`], at most [`MAX_NAMES`] family names, none repeated,
-/// [`MAX_INSTANCES`] named instances with values within ±[`FIXED_MAX`],
-/// and [`MAX_SCRIPTS`] script tags in ascending order; intervals in order
-/// within their values' ranges, a range only along an axis the face has,
-/// and an italic or oblique interval or both; and a valid [`Coverage`]
-/// block. O(its parts' bytes + n² × m) for n family names of m bytes.
+/// `records`, its private lists in their data from `start` on, and its
+/// coverage ID resolved in canonical first-appearance order against
+/// `cov_spans`. O(its parts' bytes + n² × m) for n family names of m bytes.
 fn read_record(
     bytes: &[u8; FACE],
     records: &Records,
     start: u32,
+    cov_spans: &[Span],
+    next_new_cov: &mut u32,
     file: &FileEntry,
 ) -> Result<FaceRecord, Corrupt> {
     let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
@@ -726,9 +853,19 @@ fn read_record(
         }
         previous = Some(tag);
     }
-    let coverage = match part(u32_at(81)) {
-        Some((place, block)) if Coverage::valid(block) => place,
-        _ => return Err(Corrupt("coverage")),
+    let cov_id = u32_at(81);
+    let coverage = if cov_id == u32::MAX {
+        Span { start: 0, len: 0 }
+    } else if cov_id <= *next_new_cov {
+        let Some(&span) = cov_spans.get(cov_id as usize) else {
+            return Err(Corrupt("coverage"));
+        };
+        if cov_id == *next_new_cov {
+            *next_new_cov += 1;
+        }
+        span
+    } else {
+        return Err(Corrupt("coverage"));
     };
     Ok(FaceRecord {
         index: u32_at(0),
@@ -896,5 +1033,179 @@ mod tests {
         assert_eq!(decode(&bad).err(), Some(Corrupt("directory link flag")));
         assert!(store::check(&[0u8; 4]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coverage_pool_dedups_and_validates_canonical_ids() {
+        // Build a minimal 18 B/word coverage block for 'A' (page 0, word 0).
+        let make_cov = |bit: u64| {
+            let mut b = Vec::with_capacity(3 + 18 + 32);
+            b.push(1);
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&1u64.to_le_bytes()); // present: page 0
+            b.extend_from_slice(&0u64.to_le_bytes()); // full: none
+            b.extend_from_slice(&0u16.to_le_bytes()); // rank: 0
+            b.extend_from_slice(&bit.to_le_bytes());
+            b.extend_from_slice(&[0u8; 24]);
+            b
+        };
+        let cov_a = make_cov(1u64 << 1);
+        let cov_b = make_cov(1u64 << 2);
+
+        let mut records = Records::default();
+        let path_at = records.push_bytes(b"/tmp/f.ttc");
+        let fam_name = records.push_str("Shared");
+        let sub = records.push_str("Regular");
+        let mut fam_buf = Vec::new();
+        fam_buf.extend_from_slice(&fam_name.start.to_le_bytes());
+        fam_buf.extend_from_slice(&fam_name.len.to_le_bytes());
+        let fam0 = records.push_bytes(&fam_buf);
+        let scr0 = records.push_bytes(&[]);
+        let c0 = records.push_bytes(&cov_a);
+        let fam1 = records.push_bytes(&fam_buf);
+        let scr1 = records.push_bytes(&[]);
+        let c1 = records.push_bytes(&cov_a); // duplicate of cov_a
+        let fam2 = records.push_bytes(&fam_buf);
+        let scr2 = records.push_bytes(&[]);
+        let c2 = records.push_bytes(&cov_b);
+        let fam3 = records.push_bytes(&fam_buf);
+        let scr3 = records.push_bytes(&[]);
+        let c3 = Span { start: 0, len: 0 }; // empty coverage -> u32::MAX
+        let shared = Arc::new(records);
+        let mk_face = |index: u32, fam: Span, scr: Span, cov: Span| FaceRecord {
+            index,
+            size: 1234,
+            mtime: 100,
+            weight: Interval::point(400.0),
+            width: Interval::point(100.0),
+            italic: Some(Interval::point(0.0)),
+            oblique: Some(Interval::point(0.0)),
+            bold: false,
+            axes: Axes::default(),
+            color: ColorFormats::default(),
+            morx_only: false,
+            outlines: true,
+            records: Arc::clone(&shared),
+            parts: Parts::from_spans(
+                path_at,
+                [fam_name, sub, Str::NONE, Str::NONE, Str::NONE, Str::NONE],
+                fam.len,
+                0,
+                scr.len,
+                cov,
+                fam.start,
+            ),
+        };
+        let index = Index {
+            directories: vec![Directory {
+                path: "/tmp".into(),
+                size: 4096,
+                mtime: 100,
+                ctime: 200,
+                is_link: false,
+                entries: Entries {
+                    names: b"f.ttc".to_vec(),
+                    ends: vec![(5, Kind::File)],
+                },
+                first_file: 0,
+                files: 1,
+            }],
+            files: vec![FileEntry {
+                records: Arc::clone(&shared),
+                path_at,
+                size: 1234,
+                mtime: 100,
+                ctime: 200,
+                first_face: 0,
+                faces: 4,
+                unreadable: false,
+            }],
+            faces: vec![
+                mk_face(0, fam0, scr0, c0),
+                mk_face(1, fam1, scr1, c1),
+                mk_face(2, fam2, scr2, c2),
+                mk_face(3, fam3, scr3, c3),
+            ],
+        };
+
+        let encoded = encode(&index).unwrap();
+        let decoded = decode(&encoded).unwrap();
+        assert_eq!(decoded, index);
+        // Faces 0 and 1 share the exact same coverage span in decoded data.
+        assert_eq!(
+            decoded.faces[0].parts.coverage_span(),
+            decoded.faces[1].parts.coverage_span()
+        );
+        // Face 3 has empty coverage (encoded as u32::MAX).
+        assert_eq!(decoded.faces[3].coverage().block(), &[]);
+        assert_eq!(decoded.faces[3].parts.coverage_span().len, 0);
+        // Canonical re-encode is byte-identical.
+        assert_eq!(encode(&decoded).unwrap(), encoded);
+
+        // Locate cov_count right before files + faces tables and face cov_id offsets.
+        let tail_start = encoded.len() - (4 + 8 + 4 + FILE + 4 * FACE);
+        let face_cov_at = |i: usize| encoded.len() - (4 - i) * FACE + 81;
+        assert_eq!(
+            u32::from_le_bytes(encoded[tail_start..tail_start + 4].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                encoded[face_cov_at(0)..face_cov_at(0) + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                encoded[face_cov_at(1)..face_cov_at(1) + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                encoded[face_cov_at(2)..face_cov_at(2) + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                encoded[face_cov_at(3)..face_cov_at(3) + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            u32::MAX
+        );
+
+        // Out-of-order coverage ID (face 0 uses 1 before 0) rejected.
+        let mut bad = encoded.clone();
+        bad[face_cov_at(0)..face_cov_at(0) + 4].copy_from_slice(&1u32.to_le_bytes());
+        bad[face_cov_at(2)..face_cov_at(2) + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode(&bad).err(), Some(Corrupt("coverage")));
+
+        // Unused coverage ID (face 2 also uses 0 so 1 is never referenced) rejected.
+        let mut bad = encoded.clone();
+        bad[face_cov_at(2)..face_cov_at(2) + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode(&bad).err(), Some(Corrupt("coverage")));
+
+        // Out-of-bounds coverage ID rejected.
+        let mut bad = encoded.clone();
+        bad[face_cov_at(2)..face_cov_at(2) + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(decode(&bad).err(), Some(Corrupt("coverage")));
+
+        // Zero-length coverage entry rejected.
+        let mut bad = encoded.clone();
+        bad[tail_start + 4..tail_start + 8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode(&bad).err(), Some(Corrupt("coverage")));
+
+        // Coverage length past data bounds rejected.
+        let mut bad = encoded;
+        bad[tail_start + 4..tail_start + 8].copy_from_slice(&(COV_LEN_MASK).to_le_bytes());
+        assert_eq!(decode(&bad).err(), Some(Corrupt("coverage")));
     }
 }

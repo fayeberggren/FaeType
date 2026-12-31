@@ -6017,6 +6017,8 @@ fn rejects_crafted_look_basis_and_clean_edge_cases() {
         let _ = reader.take(3 * entries).unwrap();
     }
     let _ = (reader.bytes().unwrap(), reader.bytes().unwrap());
+    let cov_count = reader.u32().unwrap() as usize;
+    let _ = reader.take(4 * cov_count).unwrap();
     let _ = (reader.u32().unwrap(), reader.u32().unwrap());
     let size_at = encoded.len() - reader.left();
     encoded[size_at..size_at + 8].copy_from_slice(&(MAX_FILE + 1).to_le_bytes());
