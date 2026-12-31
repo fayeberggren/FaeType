@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::raster::edges::trace::Trace;
-use super::tables::cff::{Cff, Cids, HintValues};
+use super::tables::cff::{Cff, HintValues};
 use super::tables::glyf::Loca;
 use super::tables::gvar::Gvar;
 use super::tables::metrics::{Head, Header, Metrics};
@@ -633,23 +633,6 @@ impl Outlines {
             })
     }
 
-    /// The glyph names of a name-keyed `CFF ` font's charset, `None` for any
-    /// other face. O(g + b) for g glyphs and names of b bytes together.
-    pub(crate) fn glyph_names<'a>(&'a self, data: &'a [u8]) -> Option<Vec<&'a [u8]>> {
-        self.cff(data).and_then(|(c, t)| c.glyph_names(t))
-    }
-
-    /// The built-in encoding of a name-keyed `CFF ` font, `None` for any
-    /// other face. O(g) for g glyphs.
-    pub(crate) fn encoding(&self, data: &[u8]) -> Option<[u16; 256]> {
-        self.cff(data).and_then(|(c, t)| c.encoding(t))
-    }
-
-    /// The glyphs of a CID-keyed `CFF ` font by CID, `None` for any other
-    /// face. O(g + m) for g glyphs and the largest CID, m.
-    pub(crate) fn cids(&self, data: &[u8]) -> Option<Cids> {
-        self.cff(data).and_then(|(c, t)| c.cids(t))
-    }
 
     /// The CFF font index of `glyph`, restricted to `CFF ` (not `CFF2`) when
     /// `cff1` is set. O(log r) for r FDSelect ranges.
