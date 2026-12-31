@@ -1336,10 +1336,19 @@ impl Units {
         its.tails |= edges.iter().any(|edge| edge.tail != Tail::None);
         let now_whole = its.whole;
         let has_tails = its.tails;
+        let has_singles = its.singles.is_some();
+        let v_script = its.script;
         if !was_whole && now_whole {
             self.clear_singles(voice);
         }
-        if has_tails && self.voices[usize::from(voice)].tail_second.is_none() {
+        // Only build the second-glyph bitset for voices that actually populate `singles`
+        // (non-joining, non-whole scripts with standalone >= 0xE3 glyphs such as CJK).
+        if has_tails
+            && has_singles
+            && !now_whole
+            && !joins(v_script)
+            && self.voices[usize::from(voice)].tail_second.is_none()
+        {
             self.ensure_tail_second(voice, asked.lay.instance.as_ref());
         }
         for nr in 1..parts.len() {
