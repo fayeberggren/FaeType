@@ -1738,6 +1738,81 @@ fn carets_split_at_bidi_boundaries() {
 }
 
 #[test]
+fn ascii_ligatures_and_streaming_hit_caret_match_row() {
+    // 1. ASCII ligature with and without GDEF carets (and at line end) matches Row bit-for-bit.
+    for caret in [None, Some(220)] {
+        let face = ligature_face(&['f', 'i', 'a', 'b', ' '], &[1, 2], caret);
+        let text = "afi fib fi";
+        let layout = small(text, &face, f32::INFINITY, None);
+        let (fast, full, _) = layout.hit_entry_rows(0);
+        for at in 0..=text.len() as u32 {
+            assert_eq!(
+                fast.caret(at),
+                full.caret(at),
+                "caret mismatch at {at} (gdef={caret:?})"
+            );
+        }
+        let max_x = crate::layout::marks::units((layout.width() + 2.0).into());
+        for step in -20..=200 {
+            let x = max_x * step / 200;
+            assert_eq!(
+                fast.hit(x),
+                full.hit(x),
+                "hit mismatch at x={x} (gdef={caret:?})"
+            );
+        }
+    }
+
+    // 2. Large (>128 lines) layout exercises streaming hit_test and caret against full Row.
+    let face = ligature_face(&['f', 'i', 'a', 'b', ' '], &[1, 2], Some(220));
+    let mut text = String::new();
+    for i in 0..160 {
+        if i % 3 == 0 {
+            text.push_str("afi fi bfi fi \n");
+        } else {
+            text.push_str("ab fi ba fib fi\n");
+        }
+    }
+    let layout = small(&text, &face, 400.0, None);
+    assert!(layout.line_count() > 128);
+    for nr in [0, 1, 17, 129, 159] {
+        let line = layout.line_by_index(nr);
+        let (_, full, edge) = layout.hit_entry_rows(nr);
+        let y = line.top + line.height() / 2.0;
+        let content_len = line.content_end() - line.range.start;
+        for rel in 0..=content_len {
+            let cursor = Cursor {
+                offset: line.range.start + rel,
+                affinity: Affinity::Downstream,
+            };
+            let got = layout.caret(cursor);
+            let (first, other) = full.caret(rel as u32);
+            let want_x = (edge + first.0 as f64 / crate::layout::walk::UNIT) as f32;
+            assert!(
+                (got.primary.x - want_x).abs() < 1e-4 && got.primary.rtl == first.1,
+                "streaming caret mismatch line {nr} rel {rel}: got {:?} want ({want_x}, {})",
+                got.primary,
+                first.1
+            );
+            assert!(
+                other.is_none(),
+                "unexpected secondary caret on plain LTR line {nr} rel {rel}"
+            );
+        }
+        for step in -10..=120 {
+            let x = line.x - 10.0 + (line.width + 20.0) * step as f32 / 120.0;
+            let got = layout.hit_test(x, y);
+            let want_rel = full.hit(crate::layout::marks::units(f64::from(x) - edge)) as usize;
+            assert_eq!(
+                got.offset,
+                line.range.start + want_rel,
+                "streaming hit mismatch line {nr} x={x}"
+            );
+        }
+    }
+}
+
+#[test]
 fn affinity_picks_the_line_at_a_soft_break() {
     let layout = mono("ab cd", 2.5);
     let at = |affinity| {

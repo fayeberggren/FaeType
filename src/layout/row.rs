@@ -115,9 +115,9 @@ impl HitRow {
         }
     }
 
-    /// Direct [`HitRow`] construction for plain single-part printable-ASCII LTR lines without
-    /// ligatures, bypassing [`Row`] allocation. Returns `None` if any cluster spans >1 byte.
-    /// O(glyphs).
+    /// Direct [`HitRow`] construction for plain single-part printable-ASCII LTR lines (including
+    /// ASCII ligatures with or without `GDEF` carets), bypassing [`Row`] allocation.
+    /// Returns `None` only if cluster offsets are out of order or exceed `until`. O(bytes + glyphs).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_ascii_fast(
         glyphs: &[Drawn],
@@ -131,9 +131,11 @@ impl HitRow {
         if parts.len() != 1 || parts[0].kind != Kind::Text || parts[0].back || parts[0].level != 0 {
             return None;
         }
-        let scale = road.lays[usize::from(parts[0].lay)].scale;
+        let lay = &road.lays[usize::from(parts[0].lay)];
+        let scale = lay.scale;
         let extra = usize::from(until < bytes);
         let mut cells = Vec::with_capacity(until as usize + extra);
+        let mut lig_buf: Vec<i64> = Vec::new();
         let mut i = 0;
         let mut expected: u32 = 0;
         let mut pen = indent;
@@ -143,6 +145,7 @@ impl HitRow {
             if c != expected {
                 return None;
             }
+            let start_gi = i;
             let mut adv = i64::from(glyphs[i].advance);
             i += 1;
             while i < glyphs.len() && glyphs[i].cluster == c {
@@ -150,17 +153,50 @@ impl HitRow {
                 i += 1;
             }
             let w = adv.saturating_mul(scale);
-            if w < 0 {
-                mono = false;
+            let next_c = glyphs.get(i).map_or(until, |g| g.cluster);
+            if next_c > until || next_c <= c {
+                return None;
             }
-            cells.push(HitCell {
-                x: pen,
-                width: w,
-                at: c,
-                end_back: c + 1,
-            });
+            let span = next_c - c;
+            if span == 1 {
+                if w < 0 {
+                    mono = false;
+                }
+                cells.push(HitCell {
+                    x: pen,
+                    width: w,
+                    at: c,
+                    end_back: next_c,
+                });
+            } else {
+                let carets = ascii_gdef_carets(
+                    lay,
+                    (span - 1) as usize,
+                    glyphs[start_gi..i].iter().map(|g| (g.glyph, g.x)),
+                    pen,
+                    w,
+                );
+                ligature_ends_from_carets(carets, scale, w, span, &mut lig_buf);
+                let mut cur_x = pen;
+                for k in 0..span {
+                    let next_x = lig_buf
+                        .get(k as usize)
+                        .map_or(pen.saturating_add(w), |&end| pen.saturating_add(end));
+                    let part_w = next_x - cur_x;
+                    if part_w < 0 {
+                        mono = false;
+                    }
+                    cells.push(HitCell {
+                        x: cur_x,
+                        width: part_w,
+                        at: c + k,
+                        end_back: c + k + 1,
+                    });
+                    cur_x = next_x;
+                }
+            }
             pen = pen.saturating_add(w);
-            expected = c + 1;
+            expected = next_c;
         }
         if expected != until {
             return None;
@@ -213,36 +249,77 @@ impl HitRow {
         at.min(self.until)
     }
 
-    /// Last cluster in text order starting at or before `at`. O(log clusters) for pure LTR or RTL,
+    /// Primary and optional secondary caret for line-relative byte offset `at`.
+    /// O(log clusters) with a single binary search for pure LTR or RTL lines, single-pass
     /// O(clusters) for mixed bidi lines.
-    #[inline]
-    fn holding(&self, at: u32) -> Option<HitCell> {
-        match self.order {
-            1 => self.cells[..self.cells.partition_point(|cell| cell.at <= at)]
-                .last()
-                .copied(),
-            2 => {
-                // Descending `at`: first element with `cell.at <= at` has the largest `at <= target`.
-                let idx = self.cells.partition_point(|cell| cell.at > at);
-                self.cells.get(idx).copied()
-            }
-            _ => self
-                .cells
-                .iter()
-                .filter(|cell| cell.at <= at)
-                .max_by_key(|cell| cell.at)
-                .copied(),
-        }
-    }
-
-    /// Primary and optional secondary caret for line-relative byte offset `at`. As [`HitRow::holding`].
     #[inline]
     pub(super) fn caret(&self, at: u32) -> ((i64, bool), Option<(i64, bool)>) {
         let at = at.min(self.until);
-        let at = self
-            .holding(at)
-            .filter(|_| at < self.bytes)
-            .map_or(at, |cell| cell.at);
+        let cells = &self.cells;
+        let (before_cell, after_cell) = match self.order {
+            1 => {
+                // Strictly ascending `at`: one binary search locates both neighbours.
+                let idx = cells.partition_point(|cell| cell.at <= at);
+                let after = (at < self.bytes && idx > 0).then(|| cells[idx - 1]);
+                let before = if at == 0 {
+                    None
+                } else if after.is_some() {
+                    idx.checked_sub(2).map(|i| cells[i])
+                } else if idx > 0 && cells[idx - 1].at < at {
+                    Some(cells[idx - 1])
+                } else {
+                    idx.checked_sub(2).map(|i| cells[i])
+                };
+                (before, after)
+            }
+            2 => {
+                // Strictly descending `at`: first element with `cell.at <= at` is largest `<= at`.
+                let idx = cells.partition_point(|cell| cell.at > at);
+                let after = (at < self.bytes).then(|| cells.get(idx).copied()).flatten();
+                let before = if at == 0 {
+                    None
+                } else if after.is_some() {
+                    cells.get(idx + 1).copied()
+                } else if let Some(&c) = cells.get(idx) {
+                    if c.at < at {
+                        Some(c)
+                    } else {
+                        cells.get(idx + 1).copied()
+                    }
+                } else {
+                    None
+                };
+                (before, after)
+            }
+            _ => {
+                let mut best: Option<HitCell> = None;
+                let mut prev: Option<HitCell> = None;
+                for &c in cells.iter() {
+                    if c.at <= at {
+                        match best {
+                            None => best = Some(c),
+                            Some(b) if c.at > b.at => {
+                                prev = Some(b);
+                                best = Some(c);
+                            }
+                            Some(b) if c.at < b.at && prev.is_none_or(|p| c.at > p.at) => {
+                                prev = Some(c);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let after = best.filter(|_| at < self.bytes);
+                let before = if at == 0 {
+                    None
+                } else if after.is_some() {
+                    prev
+                } else {
+                    best.filter(|c| c.at < at).or(prev)
+                };
+                (before, after)
+            }
+        };
         let (left, right) = if self.back {
             (-self.width, -self.indent)
         } else {
@@ -256,14 +333,8 @@ impl HitRow {
         let edge = |cell: HitCell, behind: bool| {
             cell.x + if behind != cell.back() { cell.width } else { 0 }
         };
-        let before = at
-            .checked_sub(1)
-            .and_then(|p| self.holding(p))
-            .map_or((start, self.back), |c| (edge(c, true), c.back()));
-        let after = self
-            .holding(at)
-            .filter(|_| at < self.bytes)
-            .map_or((end, self.back), |c| (edge(c, false), c.back()));
+        let before = before_cell.map_or((start, self.back), |c| (edge(c, true), c.back()));
+        let after = after_cell.map_or((end, self.back), |c| (edge(c, false), c.back()));
         let (first, other) = if before.1 == self.back || after.1 != self.back {
             (before, after)
         } else {
@@ -271,6 +342,69 @@ impl HitRow {
         };
         (first, (first.0 != other.0).then_some(other))
     }
+}
+
+/// Returns the first `GDEF` ligature caret list matching [`parted`]'s lookup order for an LTR
+/// cluster spanning `width` walk units from `left`, paired with `glyph.x - left`. O(glyphs).
+pub(super) fn ascii_gdef_carets(
+    lay: &Lay,
+    most: usize,
+    glyph_ids: impl Iterator<Item = (u16, i64)>,
+    left: i64,
+    width: i64,
+) -> Option<(i64, Vec<f32>)> {
+    if lay.up || (width as f64 / UNIT) as f32 <= 0.0 {
+        return None;
+    }
+    let instance = lay.instance.as_ref()?;
+    let face = instance.face();
+    let gdef = face.gdef()?;
+    let upem = face.units_per_em();
+    let scalars = instance.layout_scalars();
+    let mut ids = glyph_ids;
+    ids.find_map(|(id, gx)| {
+        let cs = gdef.lig_carets(id, most, lay.size, upem, scalars)?;
+        Some((gx - left, cs))
+    })
+}
+
+/// Populates `out` with the `span - 1` caret split offsets (in walk units from a cluster's left
+/// edge) for an LTR `span`-character cluster of `width` walk units where every character is a
+/// visible single-character grapheme. Matches [`parted`] bit-for-bit. O(span).
+pub(super) fn ligature_ends_from_carets(
+    carets: Option<(i64, Vec<f32>)>,
+    scale: i64,
+    width: i64,
+    span: u32,
+    out: &mut Vec<i64>,
+) {
+    out.clear();
+    let count = span - 1;
+    let w_px = (width as f64 / UNIT) as f32;
+    if let Some((gx_rel, cs)) = carets
+        && w_px > 0.0
+        && cs.len() == count as usize
+    {
+        let mut least = 0.0f32;
+        for c in cs {
+            let px = ((gx_rel + (f64::from(c) * scale as f64) as i64) as f64 / UNIT) as f32;
+            least = px.clamp(least, w_px);
+            out.push(units(least.into()));
+        }
+    } else {
+        let total = span as f32;
+        for k in 1..=count {
+            out.push(units((w_px * k as f32 / total).into()));
+        }
+    }
+}
+
+/// Single caret split offset (in walk units from left edge) for part index `k` (`1..span`) of an
+/// equal-division LTR ligature. Matches [`equally`] bit-for-bit with zero allocation. O(1).
+#[inline(always)]
+pub(super) fn ligature_equal_end(width: i64, span: u32, k: u32) -> i64 {
+    let w_px = (width as f64 / UNIT) as f32;
+    units((w_px * k as f32 / span as f32).into())
 }
 
 /// A line with all that is known of it.
