@@ -402,7 +402,8 @@ impl<'a> Flow<'a> {
     }
 
     /// Finds how far each image is ahead of the last, which nothing is, and which of
-    /// its rows are kept. O(n + r) for n images and r reads.
+    /// its rows are kept, then fuses single-consumer `AlphaScale` nodes and splits
+    /// wide blur-fed live ranges. O(n(n + r) + r log r) for n images and r reads.
     fn plan(&mut self) {
         let side = ROWS as i64;
         let floor = |row: i64| row.div_euclid(side) * side;
@@ -537,14 +538,13 @@ impl<'a> Flow<'a> {
                 continue;
             }
             // Collect `(read_index_opt, demanded_row)` for every consumer of `at`.
-            // When consumer `c` is itself split, its early pass demands `c.live[0]`
-            // and its late pass demands `c.late_live[0]` (no read_index rewrite
-            // needed for the late eval because `late_eval` always reads upstream
-            // split nodes from `late_images`).
+            // A consumer only reads upstream when new rows of `c` are created:
+            // `c_ahead - by + past` for its main pass, plus `c_late_ahead - by`
+            // if `c` itself split (`None` marks a late-eval demand).
             let mut demands: Vec<(Option<usize>, i64)> = Vec::new();
             for c in (at + 1)..n {
                 let cnode = &self.nodes[c];
-                let Some([c_ahead, c_kept]) = cnode.live else {
+                let Some([c_ahead, _]) = cnode.live else {
                     continue;
                 };
                 let past = match &cnode.does {
@@ -560,24 +560,26 @@ impl<'a> Flow<'a> {
                         .saturating_sub(i64::from(read.by[1]))
                         .saturating_add(past);
                     demands.push((Some(r_idx), row));
-                    if c_kept < c_ahead && past == 0 {
-                        let krow = c_kept.saturating_sub(i64::from(read.by[1]));
-                        demands.push((Some(r_idx), krow));
-                    }
-                    if let Some([c_late_ahead, c_late_kept]) = cnode.late_live {
+                    if let Some([c_late_ahead, _]) = cnode.late_live {
                         let lrow = c_late_ahead.saturating_sub(i64::from(read.by[1]));
                         demands.push((None, lrow));
-                        if c_late_kept < c_late_ahead {
-                            let lkrow = c_late_kept.saturating_sub(i64::from(read.by[1]));
-                            demands.push((None, lkrow));
-                        }
                     }
                 }
             }
-            if demands.len() < 2 {
+            if demands.is_empty() {
                 continue;
             }
             demands.sort_unstable_by_key(|&(_, row)| row);
+            let widen = |node: &mut Node, lo: i64, hi: i64| {
+                if let Some([ahead, kept]) = node.live {
+                    node.live = Some([ahead.max(ceil(hi)), kept.min(floor(lo))]);
+                }
+            };
+            let (lo, hi) = (demands[0].1, demands.last().expect("non-empty").1);
+            if demands.len() < 2 {
+                widen(&mut self.nodes[at], lo, hi);
+                continue;
+            }
             let mut best_gap = 0_i64;
             let mut split_at = 0usize;
             for i in 1..demands.len() {
@@ -588,13 +590,19 @@ impl<'a> Flow<'a> {
                 }
             }
             if best_gap <= min_gap {
+                widen(&mut self.nodes[at], lo, hi);
                 continue;
             }
-            let late_min = floor(demands[0].1);
+            let late_min = floor(lo);
             let late_max = ceil(demands[split_at - 1].1);
             let early_min = floor(demands[split_at].1);
-            let early_max = ceil(demands.last().expect("len >= 2").1);
-            if early_min <= late_max {
+            let early_max = ceil(hi);
+            // Do not split if any child's `late_eval` demand lands in the early
+            // half: `Read::look` routes `late_eval` to `late_images[at]` whenever
+            // `at` is split, so keep `at` unsplit and widen its live range instead.
+            let late_in_early = demands[split_at..].iter().any(|&(r, _)| r.is_none());
+            if early_min <= late_max || late_in_early {
+                widen(&mut self.nodes[at], lo, hi);
                 continue;
             }
             // Only split if two tiny live ranges strictly beat the single span.
@@ -604,6 +612,7 @@ impl<'a> Flow<'a> {
                 .saturating_add(late_max.saturating_sub(late_min))
                 .saturating_add(BAND as i64);
             if new_span >= old_span {
+                widen(&mut self.nodes[at], lo, hi);
                 continue;
             }
             let node = &mut self.nodes[at];
@@ -1597,16 +1606,20 @@ fn arithmetic_tile(
     for i in 0..count {
         let s = &above[i & amask].0;
         let d = &below[i & bmask].0;
-        let a =
-            lanes(|l| fraction(k[0] * s[3][l] * d[3][l] + k[1] * s[3][l] + k[2] * d[3][l] + k[3]));
+        let a = lanes(|l| {
+            fraction(((k[0] * s[3][l]) * d[3][l] + k[1] * s[3][l]) + k[2] * d[3][l] + k[3])
+        });
         let r = lanes(|l| {
-            fraction(k[0] * s[0][l] * d[0][l] + k[1] * s[0][l] + k[2] * d[0][l] + k[3]).min(a[l])
+            fraction(((k[0] * s[0][l]) * d[0][l] + k[1] * s[0][l]) + k[2] * d[0][l] + k[3])
+                .min(a[l])
         });
         let g = lanes(|l| {
-            fraction(k[0] * s[1][l] * d[1][l] + k[1] * s[1][l] + k[2] * d[1][l] + k[3]).min(a[l])
+            fraction(((k[0] * s[1][l]) * d[1][l] + k[1] * s[1][l]) + k[2] * d[1][l] + k[3])
+                .min(a[l])
         });
         let b = lanes(|l| {
-            fraction(k[0] * s[2][l] * d[2][l] + k[1] * s[2][l] + k[2] * d[2][l] + k[3]).min(a[l])
+            fraction(((k[0] * s[2][l]) * d[2][l] + k[1] * s[2][l]) + k[2] * d[2][l] + k[3])
+                .min(a[l])
         });
         own[i] = Block([r, g, b, a]);
     }
@@ -1676,10 +1689,13 @@ unsafe fn arithmetic_tile_avx512(
                 _mm512_max_ps(
                     _mm512_add_ps(
                         _mm512_add_ps(
-                            _mm512_mul_ps(vk0, _mm512_mul_ps(sa, da)),
-                            _mm512_mul_ps(vk1, sa),
+                            _mm512_add_ps(
+                                _mm512_mul_ps(_mm512_mul_ps(vk0, sa), da),
+                                _mm512_mul_ps(vk1, sa),
+                            ),
+                            _mm512_mul_ps(vk2, da),
                         ),
-                        _mm512_add_ps(_mm512_mul_ps(vk2, da), vk3),
+                        vk3,
                     ),
                     zero,
                 ),
@@ -1700,10 +1716,13 @@ unsafe fn arithmetic_tile_avx512(
                     _mm512_max_ps(
                         _mm512_add_ps(
                             _mm512_add_ps(
-                                _mm512_mul_ps(vk0, _mm512_mul_ps(sc, dc)),
-                                _mm512_mul_ps(vk1, sc),
+                                _mm512_add_ps(
+                                    _mm512_mul_ps(_mm512_mul_ps(vk0, sc), dc),
+                                    _mm512_mul_ps(vk1, sc),
+                                ),
+                                _mm512_mul_ps(vk2, dc),
                             ),
-                            _mm512_add_ps(_mm512_mul_ps(vk2, dc), vk3),
+                            vk3,
                         ),
                         zero,
                     ),
@@ -1758,10 +1777,13 @@ unsafe fn arithmetic_tile_avx2(
                 _mm256_max_ps(
                     _mm256_add_ps(
                         _mm256_add_ps(
-                            _mm256_mul_ps(vk0, _mm256_mul_ps(sa, da)),
-                            _mm256_mul_ps(vk1, sa),
+                            _mm256_add_ps(
+                                _mm256_mul_ps(_mm256_mul_ps(vk0, sa), da),
+                                _mm256_mul_ps(vk1, sa),
+                            ),
+                            _mm256_mul_ps(vk2, da),
                         ),
-                        _mm256_add_ps(_mm256_mul_ps(vk2, da), vk3),
+                        vk3,
                     ),
                     zero,
                 ),
@@ -1775,10 +1797,13 @@ unsafe fn arithmetic_tile_avx2(
                     _mm256_max_ps(
                         _mm256_add_ps(
                             _mm256_add_ps(
-                                _mm256_mul_ps(vk0, _mm256_mul_ps(sc, dc)),
-                                _mm256_mul_ps(vk1, sc),
+                                _mm256_add_ps(
+                                    _mm256_mul_ps(_mm256_mul_ps(vk0, sc), dc),
+                                    _mm256_mul_ps(vk1, sc),
+                                ),
+                                _mm256_mul_ps(vk2, dc),
                             ),
-                            _mm256_add_ps(_mm256_mul_ps(vk2, dc), vk3),
+                            vk3,
                         ),
                         zero,
                     ),
@@ -2107,23 +2132,25 @@ unsafe fn color_matrix_tile_avx512(
                         _mm256_loadu_ps(from[i + 1].0[3].as_ptr()),
                     );
                     let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, zero);
-                    let inv_a = _mm512_maskz_div_ps(pos, one, a);
-                    let r = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(pr, inv_a), zero), one);
-                    let g = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(pg, inv_a), zero), one);
-                    let b = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(pb, inv_a), zero), one);
+                    let r =
+                        _mm512_min_ps(_mm512_max_ps(_mm512_maskz_div_ps(pos, pr, a), zero), one);
+                    let g =
+                        _mm512_min_ps(_mm512_max_ps(_mm512_maskz_div_ps(pos, pg, a), zero), one);
+                    let b =
+                        _mm512_min_ps(_mm512_max_ps(_mm512_maskz_div_ps(pos, pb, a), zero), one);
                     let ca = _mm512_min_ps(_mm512_max_ps(a, zero), one);
                     let oa = _mm512_min_ps(
                         _mm512_max_ps(
                             _mm512_add_ps(
                                 _mm512_add_ps(
                                     _mm512_add_ps(
-                                        _mm512_mul_ps(vm[15], r),
-                                        _mm512_mul_ps(vm[16], g),
-                                    ),
-                                    _mm512_add_ps(
+                                        _mm512_add_ps(
+                                            _mm512_mul_ps(vm[15], r),
+                                            _mm512_mul_ps(vm[16], g),
+                                        ),
                                         _mm512_mul_ps(vm[17], b),
-                                        _mm512_mul_ps(vm[18], ca),
                                     ),
+                                    _mm512_mul_ps(vm[18], ca),
                                 ),
                                 vm[19],
                             ),
@@ -2136,13 +2163,13 @@ unsafe fn color_matrix_tile_avx512(
                         let v = _mm512_add_ps(
                             _mm512_add_ps(
                                 _mm512_add_ps(
-                                    _mm512_mul_ps(vm[base], r),
-                                    _mm512_mul_ps(vm[base + 1], g),
-                                ),
-                                _mm512_add_ps(
+                                    _mm512_add_ps(
+                                        _mm512_mul_ps(vm[base], r),
+                                        _mm512_mul_ps(vm[base + 1], g),
+                                    ),
                                     _mm512_mul_ps(vm[base + 2], b),
-                                    _mm512_mul_ps(vm[base + 3], ca),
                                 ),
+                                _mm512_mul_ps(vm[base + 3], ca),
                             ),
                             vm[base + 4],
                         );
@@ -2234,23 +2261,31 @@ unsafe fn color_matrix_tile_avx2(
                     let pb = _mm256_loadu_ps(from[i].0[2].as_ptr());
                     let a = _mm256_loadu_ps(from[i].0[3].as_ptr());
                     let pos = _mm256_cmp_ps::<_CMP_GT_OQ>(a, zero);
-                    let inv_a = _mm256_and_ps(pos, _mm256_div_ps(one, a));
-                    let r = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(pr, inv_a), zero), one);
-                    let g = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(pg, inv_a), zero), one);
-                    let b = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(pb, inv_a), zero), one);
+                    let r = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_and_ps(pos, _mm256_div_ps(pr, a)), zero),
+                        one,
+                    );
+                    let g = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_and_ps(pos, _mm256_div_ps(pg, a)), zero),
+                        one,
+                    );
+                    let b = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_and_ps(pos, _mm256_div_ps(pb, a)), zero),
+                        one,
+                    );
                     let ca = _mm256_min_ps(_mm256_max_ps(a, zero), one);
                     let oa = _mm256_min_ps(
                         _mm256_max_ps(
                             _mm256_add_ps(
                                 _mm256_add_ps(
                                     _mm256_add_ps(
-                                        _mm256_mul_ps(vm[15], r),
-                                        _mm256_mul_ps(vm[16], g),
-                                    ),
-                                    _mm256_add_ps(
+                                        _mm256_add_ps(
+                                            _mm256_mul_ps(vm[15], r),
+                                            _mm256_mul_ps(vm[16], g),
+                                        ),
                                         _mm256_mul_ps(vm[17], b),
-                                        _mm256_mul_ps(vm[18], ca),
                                     ),
+                                    _mm256_mul_ps(vm[18], ca),
                                 ),
                                 vm[19],
                             ),
@@ -2263,13 +2298,13 @@ unsafe fn color_matrix_tile_avx2(
                         let v = _mm256_add_ps(
                             _mm256_add_ps(
                                 _mm256_add_ps(
-                                    _mm256_mul_ps(vm[base], r),
-                                    _mm256_mul_ps(vm[base + 1], g),
-                                ),
-                                _mm256_add_ps(
+                                    _mm256_add_ps(
+                                        _mm256_mul_ps(vm[base], r),
+                                        _mm256_mul_ps(vm[base + 1], g),
+                                    ),
                                     _mm256_mul_ps(vm[base + 2], b),
-                                    _mm256_mul_ps(vm[base + 3], ca),
                                 ),
+                                _mm256_mul_ps(vm[base + 3], ca),
                             ),
                             vm[base + 4],
                         );
@@ -2312,7 +2347,7 @@ pub(super) fn offset_flat_rgba(src: &[u8], dst: &mut [u8], w: usize, h: usize, d
 fn color_matrix(m: &[f32; 20], p: [f32; 4]) -> [f32; 4] {
     let a = p[3];
     let c = if a > 0.0 {
-        [p[0] / a, p[1] / a, p[2] / a, a].map(|v| v.clamp(0.0, 1.0))
+        [p[0] / a, p[1] / a, p[2] / a, a].map(fraction)
     } else {
         [0.0; 4]
     };
@@ -2322,4 +2357,141 @@ fn color_matrix(m: &[f32; 20], p: [f32; 4]) -> [f32; 4] {
     };
     let out_a = row(3);
     [row(0) * out_a, row(1) * out_a, row(2) * out_a, out_a]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_blocks_bit_eq(a: &[Block], b: &[Block], count: usize, label: &str) {
+        for i in 0..count {
+            for c in 0..4 {
+                for l in 0..LANES {
+                    assert_eq!(
+                        a[i].0[c][l].to_bits(),
+                        b[i].0[c][l].to_bits(),
+                        "{label} mismatch at block {i} ch {c} lane {l}: {} vs {}",
+                        a[i].0[c][l],
+                        b[i].0[c][l]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_tile_kernels_are_bit_exact_including_subnormals() {
+        let sub = f32::MIN_POSITIVE * 0.5;
+        let samples: [Block; 4] = [
+            Block([
+                [0.13, 0.77, 0.0, 1.0, sub, 0.33, 0.91, f32::NAN],
+                [0.42, 0.29, 0.0, 0.5, 0.0, 0.61, 0.17, 0.25],
+                [0.88, 0.04, 0.0, 0.25, sub * 0.5, 0.19, 0.73, 0.5],
+                [0.93, 0.51, 0.0, 1.0, sub, 0.67, 0.89, 0.5],
+            ]),
+            Block([
+                [0.31, 0.59, 0.2, 0.0, 0.5, 0.11, 0.43, f32::INFINITY],
+                [0.64, 0.12, 0.0, 0.0, 0.25, 0.83, 0.29, 0.0],
+                [0.27, 0.95, 0.1, 0.0, 0.75, 0.47, 0.61, 0.0],
+                [0.71, 0.83, 0.3, 0.0, 1.0, 0.97, 0.67, 0.5],
+            ]),
+            Block([
+                [0.5, 0.25, 0.75, 0.125, 0.375, 0.625, 0.875, -0.0],
+                [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+                [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2],
+                [0.95, 0.85, 0.75, 0.65, 0.55, 0.45, 0.35, 0.25],
+            ]),
+            CLEAR,
+        ];
+        let below = [samples[1], samples[2], samples[0], samples[3]];
+        let k = [0.37f32, 0.73, 0.61, -0.19];
+        let matrix = [
+            0.31, 0.59, 0.11, -0.07, 0.05, 0.29, 0.61, 0.13, 0.03, -0.02, 0.17, 0.23, 0.67, 0.11,
+            0.04, 0.07, -0.05, 0.09, 1.15, 0.01,
+        ];
+        let color = [0.2f32, 0.4, 0.6, 0.8];
+
+        // Scalar reference.
+        let mut arith_ref = [CLEAR; COLUMNS * ROWS];
+        for i in 0..3 {
+            let s = &samples[i].0;
+            let d = &below[i].0;
+            let a = lanes(|l| {
+                fraction(((k[0] * s[3][l]) * d[3][l] + k[1] * s[3][l]) + k[2] * d[3][l] + k[3])
+            });
+            let r = lanes(|l| {
+                fraction(((k[0] * s[0][l]) * d[0][l] + k[1] * s[0][l]) + k[2] * d[0][l] + k[3])
+                    .min(a[l])
+            });
+            let g = lanes(|l| {
+                fraction(((k[0] * s[1][l]) * d[1][l] + k[1] * s[1][l]) + k[2] * d[1][l] + k[3])
+                    .min(a[l])
+            });
+            let b = lanes(|l| {
+                fraction(((k[0] * s[2][l]) * d[2][l] + k[1] * s[2][l]) + k[2] * d[2][l] + k[3])
+                    .min(a[l])
+            });
+            arith_ref[i] = Block([r, g, b, a]);
+        }
+        let mut mat_ref = [CLEAR; COLUMNS * ROWS];
+        for i in 0..3 {
+            mat_ref[i] = samples[i].map(|p| color_matrix(&matrix, p));
+        }
+        let mut ds_ref = [CLEAR; COLUMNS * ROWS];
+        for i in 0..3 {
+            let sh = &below[i].0[3];
+            let s = &samples[i].0;
+            ds_ref[i] = Block(std::array::from_fn(|c| {
+                lanes(|l| {
+                    let sa = fraction(sh[l]);
+                    let inv_a = 1.0 - s[3][l];
+                    fraction(s[c][l] + (color[c] * sa) * inv_a)
+                })
+            }));
+        }
+
+        for kernel in Kernel::supported() {
+            let mut got_a = [CLEAR; COLUMNS * ROWS];
+            let mut got_m = [CLEAR; COLUMNS * ROWS];
+            let mut got_d = [CLEAR; COLUMNS * ROWS];
+            arithmetic_tile(kernel, &samples, &below, &mut got_a, 3, k);
+            color_matrix_tile(kernel, &samples, &mut got_m, 3, &matrix);
+            drop_shadow_tile(kernel, &below, &samples, &mut got_d, 3, color);
+            assert_blocks_bit_eq(&got_a, &arith_ref, 3, &format!("arith {}", kernel.name()));
+            assert_blocks_bit_eq(&got_m, &mat_ref, 3, &format!("matrix {}", kernel.name()));
+            assert_blocks_bit_eq(&got_d, &ds_ref, 3, &format!("ds {}", kernel.name()));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut got_a = [CLEAR; COLUMNS * ROWS];
+            let mut got_m = [CLEAR; COLUMNS * ROWS];
+            let mut got_d = [CLEAR; COLUMNS * ROWS];
+            // SAFETY: AVX2 was detected right above.
+            unsafe {
+                arithmetic_tile_avx2(&samples, &below, &mut got_a[..3], 3, k);
+                color_matrix_tile_avx2(&samples, &mut got_m[..3], 3, &matrix, MatrixKind::General);
+                drop_shadow_tile_avx2(&below, &samples, &mut got_d[..3], 3, color);
+            }
+            assert_blocks_bit_eq(&got_a, &arith_ref, 3, "arith avx2");
+            assert_blocks_bit_eq(&got_m, &mat_ref, 3, "matrix avx2");
+            assert_blocks_bit_eq(&got_d, &ds_ref, 3, "ds avx2");
+        }
+
+        #[cfg(all(target_arch = "x86_64", has_avx512))]
+        if has_avx512() {
+            let mut got_a = [CLEAR; COLUMNS * ROWS];
+            let mut got_m = [CLEAR; COLUMNS * ROWS];
+            let mut got_d = [CLEAR; COLUMNS * ROWS];
+            // SAFETY: `has_avx512()` verified AVX-512F/BW/VL.
+            unsafe {
+                arithmetic_tile_avx512(&samples, &below, &mut got_a, 3, k);
+                color_matrix_tile_avx512(&samples, &mut got_m, 3, &matrix, MatrixKind::General);
+                drop_shadow_tile_avx512(&below, &samples, &mut got_d, 3, color);
+            }
+            assert_blocks_bit_eq(&got_a, &arith_ref, 3, "arith avx512");
+            assert_blocks_bit_eq(&got_m, &mat_ref, 3, "matrix avx512");
+            assert_blocks_bit_eq(&got_d, &ds_ref, 3, "ds avx512");
+        }
+    }
 }

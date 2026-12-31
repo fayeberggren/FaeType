@@ -387,8 +387,12 @@ pub(super) enum After {
 /// Fused multi-row vertical gather using raw pointers (zero fat-pointer arrays,
 /// zero inner bounds checks), non-FMA `mul + add` in exact ascending `t` order.
 /// O(n × n_taps).
+///
+/// # Safety
+/// Every pointer in `ptrs[..n_taps]` must be valid for reads of `dst.len()`
+/// contiguous `f32` values without mutably aliasing `dst`.
 #[inline(always)]
-fn gather_ptrs(
+unsafe fn gather_ptrs(
     kernel: Kernel,
     dst: &mut [f32],
     ptrs: &[*const f32; 2 * TAPS],
@@ -552,8 +556,12 @@ unsafe fn gather_ptrs_avx2(
 
 /// Fused multi-row vertical scatter: loads `src[i]` once and adds `src[i] * wt`
 /// into all `n_taps` active rows of `given_ring` (non-FMA). O(n × n_taps).
+///
+/// # Safety
+/// Every pointer in `ptrs[..n_taps]` must be valid for reads and writes of
+/// `src.len()` contiguous `f32` values without aliasing `src` or each other.
 #[inline(always)]
-fn scatter_ptrs(
+unsafe fn scatter_ptrs(
     kernel: Kernel,
     src: &[f32],
     ptrs: &[*mut f32; TAPS],
@@ -748,7 +756,9 @@ fn horiz_planar(
                     }
                 }
             }
-            gather_ptrs(kernel, dp, &ptrs, &wts, count);
+            // SAFETY: `base + tap + tgt_w <= samp_len <= h_line.len()`, and `h_line`
+            // does not alias `dp` (`dst`).
+            unsafe { gather_ptrs(kernel, dp, &ptrs, &wts, count) };
         }
         return;
     }
@@ -1256,6 +1266,9 @@ fn flush_strip_planar(
 }
 
 impl StreamState {
+    /// Emits all output rows `< end_y` whose vertical sample taps are ready in
+    /// `blurred_ring`, flushing complete tile strips into `result`.
+    /// O(rows_emitted × tgt_w × ch).
     fn emit_ready(
         &mut self,
         pass: &Pass,
@@ -1301,7 +1314,9 @@ impl StreamState {
                     count += 1;
                 }
             }
-            gather_ptrs(kernel, &mut self.out_row, &ptrs, &wts, count);
+            // SAFETY: each `ptrs[..count]` points to a distinct row of `blurred_ring`
+            // of length `rb == self.out_row.len()`, disjoint from `self.out_row`.
+            unsafe { gather_ptrs(kernel, &mut self.out_row, &ptrs, &wts, count) };
 
             if self.strip_len == 0 {
                 self.strip_base = out_y;
@@ -1327,6 +1342,9 @@ impl StreamState {
         }
     }
 
+    /// Advances the streaming blur state through output row `to`, pulling input
+    /// rows from `image` and writing ready tiles to `result`.
+    /// O(rows_read × in_w × ch + rows_emitted × tgt_w × ch).
     fn run(
         &mut self,
         pass: &Pass,
@@ -1450,7 +1468,10 @@ impl StreamState {
                     wts[count] = wt * y_scale;
                     count += 1;
                 }
-                scatter_ptrs(kernel, &self.in_row, &ptrs, &wts, count);
+                // SAFETY: each `ptrs[..count]` points to a distinct row slot of
+                // `given_ring` of length `in_rb == self.in_row.len()`, disjoint
+                // from `self.in_row` and from every other active tap row.
+                unsafe { scatter_ptrs(kernel, &self.in_row, &ptrs, &wts, count) };
             }
             self.read_y += 1;
             let complete_end = if self.read_y >= pass.from[1].end {
@@ -1481,6 +1502,9 @@ struct Rows<'r, 'a> {
 
 impl Task for Rows<'_, '_> {
     #[inline(always)]
+    /// Advances the streaming blur state through output row `to`, pulling input
+    /// rows from `image` and writing ready tiles to `result`.
+    /// O(rows_read × in_w × ch + rows_emitted × tgt_w × ch).
     fn run(self) {
         let blur = self.blur;
         let to = self.to.min(blur.pass.to[1].end);

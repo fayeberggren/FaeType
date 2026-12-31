@@ -392,6 +392,7 @@ impl<'a> Drawing<'a, '_, '_, '_> {
 
     /// Like [`Self::blend`], shifting `content` by whole pixels `by` and masking
     /// outside `moved_window` without materialising an intermediate copy layer.
+    /// O(p) for its p pixels, and as for [`Self::cover`].
     #[allow(clippy::too_many_arguments)]
     fn blend_moved(
         &mut self,

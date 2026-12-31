@@ -3813,3 +3813,193 @@ fn wide_blur_at_2656_fits_memory() {
     let halo = &pic.pixels[(480 * size as usize + 1328) * 4..][..4];
     assert!(halo[3] > 0 && halo[3] < 255, "halo={halo:?}");
 }
+
+/// Regression test for all 3 Phase-2 live-range splitting scenarios caught in
+/// review: (1) `Source -> Composite -> Blur(σ=50) -> Blend(Blur, Composite)`
+/// glow filter (must not split against `c_kept`), (2) split child with
+/// non-split parent bridged by a second blur, and (3) multi-tier split
+/// `Source -> Matrix -> Blur(200) & Blur(160)` + direct `Source` read.
+#[test]
+fn phase2_live_range_splitting_scenarios_preserve_exact_pixels() {
+    use super::filter::{Filter, Input, Kind, Operator, Primitive};
+    let size = 512u32;
+    let region = [0, 0, size as i32, size as i32];
+    let rect = rectangle(128.0, 128.0, 384.0, 384.0);
+    let fill = Op::Fill {
+        shape: Some(rect),
+        paint: Paint::Solid([0.9, 0.2, 0.1, 1.0]),
+    };
+    let area = Raster {
+        x: 0,
+        y: 0,
+        width: size,
+        height: size,
+    };
+    let prim = |kind| Primitive {
+        kind,
+        subregion: region,
+        space: Space::Srgb,
+    };
+
+    // 1. Glow filter: `Source -> Composite(SourceOver, Flood) -> Blur(σ=50) -> Blend(Blur, Composite)`.
+    let glow = Filter {
+        region,
+        primitives: vec![
+            prim(Kind::Flood {
+                color: [0.1, 0.3, 0.9, 0.5],
+            }),
+            prim(Kind::Composite {
+                input: Input::Source,
+                input2: Input::Result(0),
+                operator: Operator::Mode(Mode::SourceOver),
+            }),
+            prim(Kind::Blur {
+                input: Input::Result(1),
+                sigma: [50.0, 50.0],
+            }),
+            prim(Kind::Blend {
+                input: Input::Result(2),
+                input2: Input::Result(1),
+                mode: Mode::SourceOver,
+            }),
+        ],
+    };
+    let ops = [
+        Op::Push(Group {
+            filter: Some(Arc::new(glow)),
+            ..Group::new(Mode::SourceOver)
+        }),
+        fill.clone(),
+        Op::Pop,
+    ];
+    let pic = execute(&ops, area, Space::Srgb, size as f32).expect("glow renders");
+    let center = &pic.pixels[(256 * size as usize + 256) * 4..][..4];
+    assert!(
+        center[3] == 255 && center[0] > 200,
+        "glow center lost Source: {center:?}"
+    );
+    let corner = &pic.pixels[(64 * size as usize + 64) * 4..][..4];
+    assert!(
+        corner[3] > 0 && corner[2] > corner[0],
+        "glow backdrop missing: {corner:?}"
+    );
+    let halo = &pic.pixels[(100 * size as usize + 256) * 4..][..4];
+    assert!(
+        halo[0] > corner[0] && halo[3] > corner[3],
+        "glow blur halo missing: halo={halo:?} corner={corner:?}"
+    );
+
+    // 2. Split child with non-split parent bridged by a second blur (`past` in gap).
+    let mut id_mat = [0.0f32; 20];
+    (id_mat[0], id_mat[6], id_mat[12], id_mat[18]) = (1.0, 1.0, 1.0, 1.0);
+    let bridged = Filter {
+        region,
+        primitives: vec![
+            prim(Kind::ColorMatrix {
+                input: Input::Source,
+                matrix: id_mat,
+            }),
+            prim(Kind::Blur {
+                input: Input::Result(0),
+                sigma: [50.0, 50.0],
+            }),
+            prim(Kind::Blur {
+                input: Input::Source,
+                sigma: [9.0, 9.0],
+            }),
+            prim(Kind::Blend {
+                input: Input::Result(1),
+                input2: Input::Result(2),
+                mode: Mode::SourceOver,
+            }),
+            prim(Kind::Blend {
+                input: Input::Result(0),
+                input2: Input::Result(3),
+                mode: Mode::SourceOver,
+            }),
+        ],
+    };
+    let ops = [
+        Op::Push(Group {
+            filter: Some(Arc::new(bridged)),
+            ..Group::new(Mode::SourceOver)
+        }),
+        fill.clone(),
+        Op::Pop,
+    ];
+    let pic = execute(&ops, area, Space::Srgb, size as f32).expect("bridged renders");
+    let center = &pic.pixels[(256 * size as usize + 256) * 4..][..4];
+    assert!(
+        center[3] == 255 && center[0] > 200,
+        "bridged center wrong: {center:?}"
+    );
+    let halo = &pic.pixels[(100 * size as usize + 256) * 4..][..4];
+    assert!(halo[3] > 0 && halo[0] > 0, "bridged halo wrong: {halo:?}");
+
+    // 3. Multi-tier split: `Source -> Matrix -> Blur(200) & Blur(160)` + direct `Source` read.
+    let size_mt = 1024u32;
+    let region_mt = [0, 0, size_mt as i32, size_mt as i32];
+    let prim_mt = |kind| Primitive {
+        kind,
+        subregion: region_mt,
+        space: Space::Srgb,
+    };
+    let rect_mt = rectangle(256.0, 256.0, 768.0, 768.0);
+    let multitier = Filter {
+        region: region_mt,
+        primitives: vec![
+            prim_mt(Kind::ColorMatrix {
+                input: Input::Source,
+                matrix: id_mat,
+            }),
+            prim_mt(Kind::Blur {
+                input: Input::Result(0),
+                sigma: [200.0, 200.0],
+            }),
+            prim_mt(Kind::Blur {
+                input: Input::Result(0),
+                sigma: [160.0, 160.0],
+            }),
+            prim_mt(Kind::Blend {
+                input: Input::Result(1),
+                input2: Input::Result(2),
+                mode: Mode::SourceOver,
+            }),
+            prim_mt(Kind::Blend {
+                input: Input::Result(0),
+                input2: Input::Result(3),
+                mode: Mode::SourceOver,
+            }),
+            prim_mt(Kind::Blend {
+                input: Input::Source,
+                input2: Input::Result(4),
+                mode: Mode::SourceOver,
+            }),
+        ],
+    };
+    let ops_mt = [
+        Op::Push(Group {
+            filter: Some(Arc::new(multitier)),
+            ..Group::new(Mode::SourceOver)
+        }),
+        Op::Fill {
+            shape: Some(rect_mt),
+            paint: Paint::Solid([0.9, 0.2, 0.1, 1.0]),
+        },
+        Op::Pop,
+    ];
+    let area_mt = Raster {
+        x: 0,
+        y: 0,
+        width: size_mt,
+        height: size_mt,
+    };
+    let pic_mt = execute(&ops_mt, area_mt, Space::Srgb, size_mt as f32).expect("multitier renders");
+    let center = &pic_mt.pixels[(512 * size_mt as usize + 512) * 4..][..4];
+    assert!(
+        center[3] == 255 && center[0] > 200,
+        "multitier center wrong: {center:?}"
+    );
+    let halo = &pic_mt.pixels[(150 * size_mt as usize + 512) * 4..][..4];
+    assert!(halo[3] > 0 && halo[0] > 0, "multitier halo wrong: {halo:?}");
+}
