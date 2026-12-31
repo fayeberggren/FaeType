@@ -167,6 +167,9 @@ pub(super) struct Span {
 /// text a chain is for.
 type Key = (*const Style, Script, Presentation);
 
+/// Resolved fallback chain and its lazy glyph colour cache.
+type Entry = (Arc<Chain>, ColourGlyphs);
+
 /// The chains of a layout's styles, with their colour tests, resolved as
 /// clusters ask for them; a family list's come from its collection, which
 /// keeps them. A chain style's is under its address alone. Keeps up to two
@@ -174,17 +177,13 @@ type Key = (*const Style, Script, Presentation);
 /// single-style labels and paragraphs.
 #[derive(Default)]
 pub(super) struct Resolver {
-    inline: [Option<(Key, (Arc<Chain>, ColourGlyphs))>; 2],
-    overflow: Option<HashMap<Key, (Arc<Chain>, ColourGlyphs), Seed>>,
+    inline: [Option<(Key, Entry)>; 2],
+    overflow: Option<HashMap<Key, Entry, Seed>>,
 }
 
 impl Resolver {
     /// Resolves the chain entry for `style`, `script`, and `presentation`. O(as for [`FontCollection::chain`]).
-    fn make_entry(
-        style: &Style,
-        script: Script,
-        presentation: Presentation,
-    ) -> (Arc<Chain>, ColourGlyphs) {
+    fn make_entry(style: &Style, script: Script, presentation: Presentation) -> Entry {
         let chain = match &style.faces {
             Faces::Chain(chain) => {
                 let faces = chain.iter().cloned().map(Late::from).collect();
@@ -207,12 +206,7 @@ impl Resolver {
     /// its colour tests. O(1) after its first request, which costs
     /// [`FontCollection::chain`] for a family list.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    pub fn chain(
-        &mut self,
-        style: &Style,
-        script: Script,
-        presentation: Presentation,
-    ) -> &(Arc<Chain>, ColourGlyphs) {
+    pub fn chain(&mut self, style: &Style, script: Script, presentation: Presentation) -> &Entry {
         let address: *const Style = style;
         let key = match style.faces {
             Faces::Chain(_) => (address, Script::Common, Presentation::Text),

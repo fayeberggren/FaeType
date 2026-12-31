@@ -74,27 +74,17 @@ impl Machine {
     ) -> Result<Set, Hard> {
         let mut parts = std::mem::take(&mut self.parts_scratch);
         parts.clear();
-        let res = self.put_into(road, line, plainly, out, &mut parts);
-        let out_parts = if res.is_ok() && !parts.is_empty() {
+        let mut res = self.put_into(road, line, plainly, out, &mut parts);
+        if let Ok(ref mut set) = res
+            && !parts.is_empty()
+        {
             let mut exact = Vec::with_capacity(parts.len());
             exact.extend_from_slice(&parts);
-            exact
-        } else {
-            Vec::new()
-        };
+            set.parts = exact;
+        }
         parts.clear();
         self.parts_scratch = parts;
-        let (start, until, indent, width, cut, single_graphemes, ascii_only) = res?;
-        Ok(Set {
-            parts: out_parts,
-            start,
-            until,
-            indent,
-            width,
-            cut,
-            single_graphemes,
-            ascii_only,
-        })
+        res
     }
 
     /// Inner body of [`Machine::put`] writing parts into reusable `parts` scratch.
@@ -106,7 +96,7 @@ impl Machine {
         plainly: bool,
         out: &mut Vec<Drawn>,
         parts: &mut Vec<Part>,
-    ) -> Result<(usize, u32, i64, i64, bool, bool, bool), Hard> {
+    ) -> Result<Set, Hard> {
         let (start, end) = (line.start as usize, line.end as usize);
         let mut walk = self.walk(road, start, line.state);
         let rest = road.rest.filter(|_| line.then == Then::Cut);
@@ -369,15 +359,16 @@ impl Machine {
             });
             (walk.x, until) = (x, end);
         }
-        Ok((
+        Ok(Set {
+            parts: Vec::new(),
             start,
             until,
             indent,
-            walk.x,
-            rest.is_some(),
+            width: walk.x,
+            cut: rest.is_some(),
             single_graphemes,
             ascii_only,
-        ))
+        })
     }
 }
 
