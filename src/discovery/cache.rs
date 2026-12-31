@@ -81,47 +81,10 @@ impl Sink for Writer {
     }
 }
 
-/// Fixed 16 KiB batching sink over [`StreamWriter`] so small record writes are
-/// coalesced before entering `StreamWriter::write_all` and its incremental
-/// hasher.
-struct BufSink<'a> {
-    inner: &'a mut StreamWriter,
-    buf: Vec<u8>,
-}
-
-const SINK_BUF: usize = 16 << 10;
-
-impl<'a> BufSink<'a> {
-    fn new(inner: &'a mut StreamWriter) -> BufSink<'a> {
-        BufSink {
-            inner,
-            buf: Vec::with_capacity(SINK_BUF),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            self.inner.write_all(&self.buf)?;
-            self.buf.clear();
-        }
-        Ok(())
-    }
-}
-
-impl Sink for BufSink<'_> {
+impl Sink for StreamWriter {
     #[inline]
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.buf.len() + bytes.len() <= self.buf.capacity() {
-            self.buf.extend_from_slice(bytes);
-            return Ok(());
-        }
-        self.flush()?;
-        if bytes.len() >= self.buf.capacity() {
-            self.inner.write_all(bytes)
-        } else {
-            self.buf.extend_from_slice(bytes);
-            Ok(())
-        }
+        StreamWriter::write_all(self, bytes)
     }
 }
 
@@ -505,13 +468,11 @@ pub(crate) fn encode_into(index: &Index, payload: &mut Writer) -> io::Result<()>
 }
 
 /// Streams the encoded body of `index` directly to `stream` with only the
-/// deduplicated text and coverage pools, a 16 KiB coalescing buffer, and
-/// `stream`'s 64 KiB buffer allocated. O(n).
+/// deduplicated text and coverage pools and `stream`'s 64 KiB buffer
+/// allocated. O(n).
 pub(crate) fn encode_stream(index: &Index, stream: &mut StreamWriter) -> io::Result<()> {
     let pools = build_pools_and_sizes(index);
-    let mut sink = BufSink::new(stream);
-    encode_to(index, &mut sink, &pools)?;
-    sink.flush()
+    encode_to(index, stream, &pools)
 }
 
 /// The index of a cache file's bytes, every field checked. O(n) for n

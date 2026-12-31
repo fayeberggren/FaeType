@@ -203,7 +203,6 @@ impl Store {
     /// through a fixed 64 KiB buffer with an incremental [`Hasher`], then
     /// patching `(length, checksum)` at offset 8 with `pwrite` before atomic
     /// rename. Avoids holding the whole file in memory. O(n) for n bytes.
-    #[allow(dead_code)]
     pub fn write_stream(
         &self,
         kind: &str,
@@ -446,7 +445,12 @@ pub(super) struct StreamWriter {
     file: File,
     buf: Vec<u8>,
     hasher: Hasher,
-    payload_len: u64,
+    flushed_len: u64,
+    /// Start of payload bytes inside `buf` (`HEADER` before the first flush, `0` after).
+    payload_start: usize,
+    /// Remaining bytes that fit in `buf` without exceeding `buf.capacity()` or
+    /// `MAX_SIZE - HEADER as u64`.
+    room: usize,
 }
 
 const STREAM_BUF: usize = 64 << 10;
@@ -458,42 +462,72 @@ impl StreamWriter {
         buf.extend_from_slice(MAGIC);
         buf.extend_from_slice(&FORMAT.to_le_bytes());
         buf.extend_from_slice(&[0; 16]);
-        Ok(StreamWriter {
+        let mut writer = StreamWriter {
             file,
             buf,
             hasher: Hasher::default(),
-            payload_len: 0,
-        })
+            flushed_len: 0,
+            payload_start: HEADER,
+            room: 0,
+        };
+        writer.recompute_room();
+        Ok(writer)
     }
 
-    /// Appends payload `bytes`, flushing chunks once the buffer fills. O(bytes.len()).
+    /// Recomputes `room` from `flushed_len`, `payload_start`, and `buf` state.
+    #[inline]
+    fn recompute_room(&mut self) {
+        let payload_in_buf = (self.buf.len() - self.payload_start) as u64;
+        let payload_left = (MAX_SIZE - HEADER as u64) - (self.flushed_len + payload_in_buf);
+        let buf_free = self.buf.capacity() - self.buf.len();
+        self.room = buf_free.min(payload_left.min(usize::MAX as u64) as usize);
+    }
+
+    /// Appends payload `bytes`, flushing and hashing chunks once the buffer
+    /// fills (or directly on bypass writes). O(bytes.len()).
+    #[inline]
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let total = self
-            .payload_len
+        if bytes.len() <= self.room {
+            self.buf.extend_from_slice(bytes);
+            self.room -= bytes.len();
+            return Ok(());
+        }
+        self.write_slow(bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let payload_in_buf = (self.buf.len() - self.payload_start) as u64;
+        let total = (self.flushed_len + payload_in_buf)
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| io::Error::from(ErrorKind::FileTooLarge))?;
         if total > MAX_SIZE - HEADER as u64 {
             return Err(io::Error::from(ErrorKind::FileTooLarge));
         }
-        self.payload_len = total;
-        self.hasher.update(bytes);
-        if self.buf.len() + bytes.len() <= self.buf.capacity() {
-            self.buf.extend_from_slice(bytes);
-            return Ok(());
-        }
         self.flush()?;
         if bytes.len() >= self.buf.capacity() {
-            self.file.write_all(bytes)
+            self.file.write_all(bytes)?;
+            self.hasher.update(bytes);
+            self.flushed_len += bytes.len() as u64;
         } else {
             self.buf.extend_from_slice(bytes);
-            Ok(())
         }
+        self.recompute_room();
+        Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.buf.is_empty() {
             self.file.write_all(&self.buf)?;
+            let payload = &self.buf[self.payload_start..];
+            if !payload.is_empty() {
+                self.hasher.update(payload);
+                self.flushed_len += payload.len() as u64;
+            }
             self.buf.clear();
+            self.payload_start = 0;
+            self.recompute_room();
         }
         Ok(())
     }
@@ -501,7 +535,7 @@ impl StreamWriter {
     /// Flushes remaining bytes and returns `(file, payload_len, checksum)`. O(buffered).
     fn finish(mut self) -> io::Result<(File, u64, u64)> {
         self.flush()?;
-        Ok((self.file, self.payload_len, self.hasher.finish()))
+        Ok((self.file, self.flushed_len, self.hasher.finish()))
     }
 }
 
@@ -676,14 +710,51 @@ mod tests {
             key: Writer::default(),
         };
         let body: Vec<u8> = (0..150_000).map(|i| (i * 19 + 7) as u8).collect();
+        let exact_cap = |q: &[u8]| STREAM_BUF - HEADER - 4 - q.len();
+        let cases: &[(&[u8], &[usize])] = &[
+            (b"empty", &[]),
+            (b"small", &[1, 2, 13]),
+            (b"exact-hdr-buf", &[exact_cap(b"exact-hdr-buf")]),
+            (b"hdr-buf-plus-1", &[exact_cap(b"hdr-buf-plus-1") + 1]),
+            (b"bypass-after-hdr", &[STREAM_BUF]),
+            (b"bypass-then-small", &[STREAM_BUF, 37]),
+            (b"mixed", &[17, 70_000 - 17, 150_000 - 70_000]),
+            (
+                b"boundary-splits",
+                &[exact_cap(b"boundary-splits"), STREAM_BUF, 5],
+            ),
+        ];
+        for (query, lens) in cases {
+            let total: usize = lens.iter().sum();
+            let slice = &body[..total];
+            let sum = store
+                .write_stream(FACES, query, |out| {
+                    let mut at = 0;
+                    for &len in *lens {
+                        out.write_all(&slice[at..at + len])?;
+                        at += len;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let stored = store.read(FACES, query).unwrap().unwrap();
+            let mut expected = Writer::default();
+            expected.bytes(query);
+            expected.0.extend_from_slice(slice);
+            assert_eq!(sum, checksum(&expected.0), "query={query:?}");
+            assert_eq!(stored.sum, sum, "query={query:?}");
+            assert_eq!(stored.body(), slice, "query={query:?}");
+        }
+        // Small writes spanning multiple flushes.
         let sum = store
-            .write_stream(FACES, b"k", |out| {
-                out.write_all(&body[..17])?;
-                out.write_all(&body[17..70_000])?;
-                out.write_all(&body[70_000..])
+            .write_stream(FACES, b"multi-flush", |out| {
+                for chunk in body.chunks(997) {
+                    out.write_all(chunk)?;
+                }
+                Ok(())
             })
             .unwrap();
-        let stored = store.read(FACES, b"k").unwrap().unwrap();
+        let stored = store.read(FACES, b"multi-flush").unwrap().unwrap();
         assert_eq!(stored.sum, sum);
         assert_eq!(stored.body(), body.as_slice());
 
@@ -702,6 +773,23 @@ mod tests {
             .filter(|e| e.file_name().as_bytes().ends_with(b".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        // Enforces MAX_SIZE - HEADER via room + write_slow without modifying buf on error.
+        let limit_path = dir.join("limit.tmp");
+        let limit_file = File::create_new(&limit_path).unwrap();
+        let mut writer = StreamWriter::new(limit_file).unwrap();
+        writer.flushed_len = MAX_SIZE - HEADER as u64 - 3;
+        writer.recompute_room();
+        assert_eq!(writer.room, 3);
+        writer.write_all(b"abc").unwrap();
+        assert_eq!(writer.room, 0);
+        writer.write_all(b"").unwrap();
+        assert_eq!(
+            writer.write_all(b"d").unwrap_err().kind(),
+            ErrorKind::FileTooLarge
+        );
+        let (_, len, _) = writer.finish().unwrap();
+        assert_eq!(len, MAX_SIZE - HEADER as u64);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
