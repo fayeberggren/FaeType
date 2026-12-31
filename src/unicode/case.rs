@@ -34,10 +34,12 @@ pub fn to_uppercase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
 
 /// The full titlecase mapping of `text` (Unicode, R3): in each word of UAX
 /// #29, the first cased character to titlecase and the rest of the word to
-/// lowercase, the text itself where no character is cased. O(n).
+/// lowercase, the text itself where no character is cased. Uses raw UAX #29
+/// word boundaries because no Thai, Lao, Khmer, Myanmar, Han, hiragana, or
+/// katakana word character is `Cased=Yes`. O(n).
 pub fn to_titlecase<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
     let mut next = 0;
-    let mut titles = segment::words(text).filter_map(|end| {
+    let mut titles = segment::raw_words(text).filter_map(|end| {
         // A character before the first cased one has no lowercase mapping.
         while next < end {
             let at = next;
@@ -444,7 +446,23 @@ mod tests {
         assert_eq!(to_titlecase("ﬂour", ""), "Flour");
         // Letters of two bytes that follow one another change together, but no title.
         assert_eq!(to_titlecase("ΓΕΙΑ ΣΟΥ ΚΟΣΜΕ", ""), "Γεια Σου Κοσμε");
+        assert_eq!(to_titlecase("東京都hello wORLD ภาษาไทย", ""), "東京都Hello World ภาษาไทย");
         assert_eq!(to_titlecase("", ""), "");
+    }
+
+    #[test]
+    fn no_complex_script_word_character_is_cased() {
+        let mut buf = [0u8; 4];
+        for c in '\0'..=char::MAX {
+            let s = c.encode_utf8(&mut buf);
+            if crate::unicode::complex::is_complex_word_char(c) {
+                assert!(
+                    !props::get(c).cased,
+                    "complex-script word char U+{:04X} ({s:?}) is Cased=Yes",
+                    c as u32
+                );
+            }
+        }
     }
 
     #[test]

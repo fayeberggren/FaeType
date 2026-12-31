@@ -199,11 +199,187 @@ pub fn compose(first: char, second: char) -> Option<char> {
     found.ok().map(|at| pairs[at].1)
 }
 
-/// Whether `text` is in `form`: whether [`normalize`] returns it as it is. O(n)
-/// up to the first change.
+/// Returns the index of the first non-ASCII byte in `bytes`, or `bytes.len()`.
+/// O(n) bytes scanned.
+#[inline]
+fn skip_ascii(bytes: &[u8]) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: AVX2 is enabled for the build target.
+    unsafe {
+        skip_ascii_avx2(bytes)
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        if bytes.len() >= 32 && crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2 {
+            // SAFETY: `Kernel::chosen()` returned `Level::Avx2`, proving AVX2 support.
+            unsafe { skip_ascii_avx2(bytes) }
+        } else {
+            skip_ascii_sse2(bytes)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        skip_ascii_u64(bytes)
+    }
+}
+
+/// AVX2 32-byte ASCII prefix scan. O(n) bytes scanned.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn skip_ascii_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let mut i = 0;
+    while i + 32 <= bytes.len() {
+        // SAFETY: `i + 32 <= bytes.len()` ensures 32 valid bytes to read.
+        let chunk = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(i).cast::<__m256i>()) };
+        let mask = _mm256_movemask_epi8(chunk);
+        if mask != 0 {
+            return i + mask.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    while i < bytes.len() && bytes[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
+/// SSE2 16-byte ASCII prefix scan (baseline on all x86-64 targets).
+/// O(n) bytes scanned.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn skip_ascii_sse2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_movemask_epi8};
+    let mut i = 0;
+    while i + 16 <= bytes.len() {
+        // SAFETY: `i + 16 <= bytes.len()` ensures 16 valid bytes to read, and
+        // SSE2 is baseline on all x86-64 targets.
+        let mask = unsafe {
+            let chunk = _mm_loadu_si128(bytes.as_ptr().add(i).cast::<__m128i>());
+            _mm_movemask_epi8(chunk)
+        };
+        if mask != 0 {
+            return i + mask.trailing_zeros() as usize;
+        }
+        i += 16;
+    }
+    while i < bytes.len() && bytes[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
+/// Portable 8-byte ASCII prefix scan. O(n) bytes scanned.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn skip_ascii_u64(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().expect("8 bytes"));
+        if word & 0x8080_8080_8080_8080 != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && bytes[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
+/// Whether `text` is in `form`: whether [`normalize`] returns it as it is.
+/// Scans any ASCII prefix with SIMD, then checks non-ASCII characters directly
+/// through the 3-stage UTF-8 byte trie without `Places` pair false positives;
+/// falls back to [`Walk`] only for decomposing entries or Hangul in NFD/NFKD.
+/// O(n) up to the first change.
 pub fn is_normalized(text: &str, form: Form) -> bool {
-    let mut acts = Places::new(text, &data::PAIRS[form as usize]);
-    acts.is_empty() || !Walk::new(text, form).run(acts, true)
+    let bytes = text.as_bytes();
+    let start = skip_ascii(bytes);
+    if start == bytes.len() {
+        return true;
+    }
+    let set = data::set(form as usize);
+    let (index, words, values) = (set.index, set.words, set.values);
+    let composed = form.composed();
+    let mut last_rank = 0u32;
+    let mut prev_start = if start > 0 { start - 1 } else { usize::MAX };
+    let mut at = start;
+    while at < bytes.len() {
+        let b0 = bytes[at];
+        if b0 < 0x80 {
+            prev_start = at;
+            last_rank = 0;
+            at += 1;
+            continue;
+        }
+        // Valid UTF-8 guarantees the continuation bytes are in bounds.
+        let (block, bit, len) = if b0 < 0xE0 {
+            (
+                usize::from(b0 & 0x1F),
+                usize::from(bytes[at + 1] & 0x3F),
+                2,
+            )
+        } else if b0 < 0xF0 {
+            (
+                (usize::from(b0 & 0x0F) << 6) | usize::from(bytes[at + 1] & 0x3F),
+                usize::from(bytes[at + 2] & 0x3F),
+                3,
+            )
+        } else {
+            (
+                (usize::from(b0 & 0x07) << 12)
+                    | (usize::from(bytes[at + 1] & 0x3F) << 6)
+                    | usize::from(bytes[at + 2] & 0x3F),
+                usize::from(bytes[at + 3] & 0x3F),
+                4,
+            )
+        };
+        let Some(&slot) = index.get(block) else {
+            prev_start = at;
+            last_rank = 0;
+            at += len;
+            continue;
+        };
+        let slot = usize::from(slot);
+        if (words[slot] >> bit) & 1 == 0 {
+            prev_start = at;
+            last_rank = 0;
+            at += len;
+            continue;
+        }
+        let fate = Fate(values[(slot << 6) | bit]);
+        if fate.0 >= data::HANGUL {
+            let fallback_start = if prev_start == usize::MAX {
+                0
+            } else {
+                prev_start
+            };
+            let tail = &text[fallback_start..];
+            let mut acts = Places::new(tail, &data::PAIRS[form as usize]);
+            return acts.is_empty() || !Walk::new(tail, form).run(acts, true);
+        }
+        let rank = fate.rank();
+        if rank != 0 && rank < last_rank {
+            return false;
+        }
+        if composed
+            && fate.second()
+            && (last_rank == 0 || last_rank < rank)
+            && prev_start != usize::MAX
+        {
+            let c = char::from_u32(((block << 6) | bit) as u32).unwrap_or_default();
+            let prev = text[prev_start..].chars().next().unwrap_or_default();
+            if compose(before(prev, rank), c).is_some() {
+                return false;
+            }
+        }
+        if rank == 0 {
+            prev_start = at;
+        }
+        last_rank = rank;
+        at += len;
+    }
+    true
 }
 
 /// `text` in `form`, borrowed when it already is. O(n log k), k the most
@@ -688,5 +864,12 @@ mod tests {
         assert!(is_normalized("\u{DDA}\u{DCF}", Form::Nfc));
         assert!(is_normalized("a\u{323}\u{307}", Form::Nfd));
         assert!(!is_normalized("a\u{307}\u{323}", Form::Nfd));
+        // Devanagari nukta (U+093C) after क (U+0915) stays NFC because U+0958 is
+        // a composition exclusion; virama (U+094D, ccc 9) follows cleanly.
+        assert!(is_normalized("\u{915}\u{93C}", Form::Nfc));
+        assert!(is_normalized("\u{915}\u{93C}\u{94D}\u{915}", Form::Nfc));
+        assert!(!is_normalized("\u{915}\u{94D}\u{93C}", Form::Nfc));
+        assert!(is_normalized("abc\u{915}\u{93C}def", Form::Nfc));
+        assert!(!is_normalized("é\u{323}", Form::Nfc));
     }
 }

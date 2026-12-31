@@ -414,6 +414,15 @@ pub fn words(text: &str) -> impl Iterator<Item = usize> {
     words.map(|found| found.offset)
 }
 
+/// The raw UAX #29 word boundaries of `text`, without complex-script word
+/// segmentation. Callers that only inspect cased characters (`to_titlecase`)
+/// get identical boundaries because no complex-script word character is cased.
+/// O(1); iterating is O(n) for n bytes.
+#[inline]
+pub(super) fn raw_words(text: &str) -> impl Iterator<Item = usize> {
+    WORDS.boundaries::<true>(text).map(|found| found.offset)
+}
+
 /// The boundaries of `text`'s sentences (UAX #29, section 5.1.1). O(1);
 /// iterating is O(n) for n bytes.
 pub fn sentences(text: &str) -> impl Iterator<Item = usize> {

@@ -196,6 +196,23 @@ pub fn breaks(text: &str) -> impl Iterator<Item = usize> {
     })
 }
 
+/// Whether `c` is accepted as a letter or mark by any complex-script word
+/// segmenter (Thai, Lao, Khmer, Myanmar, or Han/kana). O(1).
+#[cfg(test)]
+pub(super) fn is_complex_word_char(c: char) -> bool {
+    let mut buf = [0u8; 4];
+    let bytes = c.encode_utf8(&mut buf).as_bytes();
+    [
+        Script::Thai,
+        Script::Lao,
+        Script::Khmer,
+        Script::Myanmar,
+        Script::HanKana,
+    ]
+    .into_iter()
+    .any(|script| script.class(bytes).0 != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
