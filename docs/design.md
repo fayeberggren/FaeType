@@ -713,7 +713,7 @@ Light mode takes its stems and zones from one of two sources:
 
 | Source | Used for | What it gives |
 |---|---|---|
-| Stem hints | CFF and CFF2 glyphs with usable hints | The charstring's horizontal stems, with `hintmask` selecting the active ones per segment. The alignment zones come from the font's hint settings, its Private DICT: `BlueValues`, `OtherBlues`, `BlueScale`, `BlueShift`, and `BlueFuzz`, clamped to the specification's ranges |
+| Stem hints | CFF and CFF2 glyphs with usable hints | The charstring's horizontal stems, with `hintmask` selecting the active ones per segment. The font's hint settings come from its Private DICT: `BlueValues`, `OtherBlues`, `BlueScale`, `BlueShift`, `BlueFuzz`, `StdHW`, and `StemSnapH` (including CFF2 `blend`), clamped and filtered to positive finite values |
 | Outline analysis | `glyf` faces, and CFF glyphs without usable hints | Stems and zones measured from the outlines themselves |
 
 Outline analysis works in two stages:
@@ -721,36 +721,54 @@ Outline analysis works in two stages:
 - **Per script:** it measures standard stem heights and the alignment zones,
   which autohinters call blue zones (baseline, x-height, cap height, ascender,
   descender), from reference characters of Latin, Greek, Cyrillic, Hebrew,
-  Arabic, Devanagari, CJK, and other scripts with such zones. The characters
-  are those that the ttfautohint manual (1.8.4) lists for FreeType's
-  autofitter, without its clusters and its subscript, superscript, and
-  Khmer-symbol styles, plus FæType's own CJK set. In a face without Latin
-  letters, the digits measure Latin's zones, and in one without digits either,
-  the first of the other scripts that it has.
-  Symbol faces, those whose best `cmap` subtable is 3/0 without a
+  Arabic, Devanagari, Han/Bopomofo, Hangul, Hiragana, Katakana, and other
+  scripts with such zones. The characters are those that the ttfautohint manual
+  (1.8.4) lists for FreeType's autofitter, without its clusters and its
+  subscript, superscript, and Khmer-symbol styles, plus FæType's own Han,
+  Hangul, Hiragana, and Katakana sets and flat Greek lowercase bottoms (`κν`).
+  In a face without Latin letters, the digits measure Latin's zones, and in one
+  without digits either, the first of the other scripts that it has. Symbol
+  faces, those whose best `cmap` subtable is 3/0 without a
   [font page](#cmap-characters-to-glyphs), have no reference characters.
 - **Per glyph:** it finds the outline's nearly horizontal stretches (segments),
   links those on opposite sides of the ink into stems, and groups those at one
-  height into edges.
+  height into edges. Explicit duplicate closing vertices are merged into the
+  contour's start vertex so closed contours never tear open.
 
 Segments, links, edges, and interpolation follow the published design of
 FreeType's auto-hinter (freetype.org/autohinting; Turner and Lemberg, TUGboat
-24:3), with FæType's own thresholds. FæType adds segments at curve extrema and
-at pointed tips at a glyph's top and bottom.
+24:3), with FæType's own thresholds. FæType adds local curve-extremum segments
+(using geometric peak/valley control ownership independent of contour winding,
+followed by clamped Bernstein control compensation) and pointed tips at a
+glyph's top and bottom.
 
-Edges snap to blue zones and the pixel grid, and the outline's points follow.
+Stems use a unified `DeadZone(0.15)` optical-width rule across both engines:
+sub-pixel stems keep their exact width, stems at least 1 px wide snap to an
+integer when within 0,15 px of one (otherwise keeping exact optical width), and
+one-edge-anchored stems pick the grid edge minimising midpoint displacement.
+Placed single blue edges and CFF `-20`/`-21`/`0` edge hints enter the stem
+solver as 0-width fixed barriers so dots and marks stay separated from stems. A
+single-pass optimality certificate places non-conflicting stems directly; on
+conflicts, a cold two-sided 1D Viterbi DP (or co-active DAG solver for
+overlapping multi-mask CFF stems) balances midpoint displacement, width
+fidelity, gap preservation, and counter survival.
+
 With stem hints, a point keeps its proportion between the nearest edges of the
-stems active where it is drawn, and one past the outermost edge moves with it.
-With outline analysis:
+stems active where it is drawn, and one past the outermost edge moves with it;
+closing endpoints stay synced to their contour's `Move` across `hintmask`
+switches so mid-contour mask changes never tear closed contours. With outline
+analysis:
 
 | Points | Move |
 |---|---|
-| Of a segment | With the segment's edge |
+| Of a segment | With the segment's edge (only locally claimed points for curve extrema) |
 | Strong: on-curve points elsewhere where the contour turns by more than about 4,8° | In proportion between the nearest edges below and above, or with the outermost edge when they lie past it |
 | Weak: control points and smooth on-curve points | In proportion between the nearest moved points of their contour, or with the nearer one when they lie outside both |
+| Curve extremum controls with unclaimed endpoints | Exact Bernstein compensation clamped to ±1 px |
 
-The cost is O(p log s + s log s) per glyph for p points and s segments or stems,
-and O(s) more for each `hintmask`, over 96 stems at most.
+The fast path is O(p log s + s log s) per glyph for p points and s segments or
+stems, and O(s) more for each `hintmask`, over 96 stems at most; the cold stem
+solver is O(k · C²) for k stems and C ≤ 4 candidates.
 
 Whoever draws a text says which reference characters fit a glyph, since the text
 tells its script and no search of the font does: `Mode::Light` holds them, and

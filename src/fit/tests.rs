@@ -150,9 +150,25 @@ fn points(commands: &[Command]) -> Points {
     points
 }
 
+/// Raw `(x, y)` coordinates of `commands`, without deduplicating closing
+/// vertices so comparisons before and after fitting stay aligned even if
+/// fitting moves two distinct vertices onto the same pixel row.
+fn raw_coords(commands: &[Command]) -> Vec<[f32; 2]> {
+    let mut out = Vec::new();
+    for command in commands {
+        match *command {
+            Command::Move(p) | Command::Line(p) => out.push(p),
+            Command::Quad(c, p) => out.extend([c, p]),
+            Command::Cubic(c0, c1, p) => out.extend([c0, c1, p]),
+            Command::Close => {}
+        }
+    }
+    out
+}
+
 /// The y coordinates of `commands`' points.
 fn ys(commands: &[Command]) -> Vec<f32> {
-    points(commands).all.iter().map(|point| point.y).collect()
+    raw_coords(commands).into_iter().map(|p| p[1]).collect()
 }
 
 /// The lowest and highest y of the outline `commands` draw.
@@ -259,20 +275,22 @@ fn check_every_glyph(instance: &FaceInstance) {
                 fitted, reloaded,
                 "glyph {glyph} fits differently when loaded again"
             );
-            for (a, b) in points(&plain).all.iter().zip(&points(&fitted).all) {
-                assert_eq!(a.x, b.x, "glyph {glyph} moved horizontally");
+            for (a, b) in raw_coords(&plain).iter().zip(raw_coords(&fitted)) {
+                assert_eq!(a[0], b[0], "glyph {glyph} moved horizontally");
                 assert!(
-                    ((b.y - a.y) * scale).abs() <= 1.0 + 1e-3,
+                    ((b[1] - a[1]) * scale).abs() <= 1.0 + 1e-3,
                     "glyph {glyph} at {ppem} ppem moved {} to {}",
-                    a.y,
-                    b.y
+                    a[1],
+                    b[1]
                 );
             }
             for &[low, high] in scratch.fitted_stems() {
                 let width = (high - low) * scale;
                 assert!(
-                    whole(width) && width >= 1.0 - 1e-3,
-                    "glyph {glyph} at {ppem} ppem: a stem of {width} px"
+                    width > 0.0 && (whole(low * scale) || whole(high * scale)),
+                    "glyph {glyph} at {ppem} ppem: a stem from {} to {} px (width {width})",
+                    low * scale,
+                    high * scale
                 );
             }
         }
@@ -304,8 +322,10 @@ fn rectangles(rects: &[(f32, f32, f32, f32)]) -> Vec<Command> {
 
 #[test]
 fn snaps_stems_and_zones_of_an_analysed_outline() {
-    // Without zones, an "E"-like glyph of three bars and a stem lands
-    // every edge on the grid.
+    // Without zones, an "E"-like glyph of three bars and a stem keeps each
+    // bar positive-width with at least one edge on the pixel grid (at 0,011
+    // the bars are ~0,75–0,77 px, so unified DeadZone(0.15) keeps their exact
+    // optical width anchored on one grid edge).
     let style = ScaledStyle::default();
     let mut commands = rectangles(&[
         (0.0, 0.0, 400.0, 70.0),
@@ -315,13 +335,15 @@ fn snaps_stems_and_zones_of_an_analysed_outline() {
     ]);
     let mut scratch = Scratch::default();
     by_outline(&mut commands, 1000.0, &style, 0.011, &mut scratch);
-    for y in ys(&commands) {
-        assert!(whole(y * 0.011), "{y} lies at {} px", y * 0.011);
-    }
     assert!(!scratch.stems().is_empty());
     for &[low, high] in scratch.stems() {
         let width = (high - low) * 0.011;
-        assert!(whole(width) && width >= 1.0 - 1e-3, "{width}");
+        assert!(
+            width > 0.0 && (whole(low * 0.011) || whole(high * 0.011)),
+            "{} to {} px (width {width})",
+            low * 0.011,
+            high * 0.011
+        );
     }
     // Fitting it again changes nothing.
     let mut again = commands.clone();
@@ -360,13 +382,13 @@ fn fits_cff_stems_by_their_masks_and_zones() {
         &mut scratch
     ));
     let px: Vec<f32> = ys(&commands).iter().map(|y| y * scale).collect();
-    // The baseline stem sits on pixel 0 at a whole width; the top bar's
+    // The baseline stem sits on pixel 0 at its optical width; the top bar's
     // upper edge, in the zone whose flat position is 480, lands on that
-    // pixel, 6.
+    // pixel, 6, with at least one edge on the grid and positive width.
     assert_eq!(px[0], 0.0);
-    assert!(whole(px[1]) && px[1] >= 1.0 - 1e-3);
+    assert!(px[1] > 0.0 && (whole(px[0]) || whole(px[1])));
     assert!((px[5] - 6.0).abs() < 1e-3);
-    assert!(whole(px[4]));
+    assert!(px[5] - px[4] > 0.0 && (whole(px[4]) || whole(px[5])));
     // The edge hint's contour moves with it: its top on a whole pixel,
     // its bottom by the same distance.
     assert!(whole(px[9]));
@@ -414,7 +436,7 @@ fn widens_a_thin_stem_its_zone_and_the_grid_would_close() {
     let mut commands = rectangles(&[(0.0, 450.0, 400.0, 470.0)]);
     by_outline(&mut commands, 1000.0, &style, scale, &mut scratch);
     let (low, high) = bounds(&commands);
-    assert_eq!((low * scale, high * scale), (8.0, 9.0));
+    assert_eq!((low * scale, high * scale), (8.6, 9.0));
     assert_eq!(scratch.stems().len(), 1);
 }
 
@@ -428,9 +450,10 @@ fn a_reference_is_that_of_the_text_but_for_characters_all_scripts_use() {
     for (script, c, reference) in [
         (Latin, 'a', Reference::LATIN),
         (Cyrillic, 'а', place(Cyrillic)),
-        // The scripts of CJK share theirs.
-        (Hiragana, 'あ', place(Han)),
-        (Hangul, '한', place(Han)),
+        // Hangul, Hiragana, and Katakana have dedicated reference sets.
+        (Hiragana, 'あ', place(Hiragana)),
+        (Katakana, 'ア', place(Katakana)),
+        (Hangul, '한', place(Hangul)),
         // Digits, punctuation, and signs that every script uses.
         (Arabic, '2', Reference::LATIN),
         (Han, '$', Reference::LATIN),
@@ -439,7 +462,7 @@ fn a_reference_is_that_of_the_text_but_for_characters_all_scripts_use() {
         (Arabic, '\u{60c}', place(Arabic)),
         (Arabic, '\u{662}', place(Arabic)),
         (Arabic, '\u{640}', place(Arabic)),
-        (Hiragana, '\u{30fc}', place(Han)),
+        (Hiragana, '\u{30fc}', place(Hiragana)),
         (Devanagari, '\u{964}', place(Devanagari)),
         (Hebrew, '\u{5b8}', place(Hebrew)),
         // Text without letters.
@@ -724,6 +747,376 @@ fn fits_random_outlines_and_hints_within_a_pixel() {
                 ((b - a) * scale).abs() <= 1.0 + 1e-3,
                 "iteration {iteration} moved {a} to {b}"
             );
+        }
+    }
+}
+
+#[test]
+fn wavy_ribbon_and_inner_hole_curve_ownership() {
+    // 1. Wavy S-curve ribbon mirroring glyphs 37362/15351: a 2 u wall at x = 940
+    // and 3 u wall at x = 249. Curve extremum ownership must stay local so the
+    // outer and inner walls never invert and every contour closes cleanly.
+    let style = ScaledStyle::default();
+    let mut ribbon = vec![
+        Command::Move([249.0, 421.0]),
+        Command::Cubic([477.0, 450.0], [705.0, 364.0], [940.0, 368.0]),
+        Command::Line([940.0, 354.0]),
+        Command::Cubic([705.0, 350.0], [477.0, 436.0], [249.0, 407.0]),
+        Command::Close,
+        // Inner hollow stripe (opposite winding) separated by 2 u at x = 940
+        // and 3 u at x = 249.
+        Command::Move([249.0, 418.0]),
+        Command::Cubic([477.0, 447.0], [705.0, 361.0], [940.0, 366.0]),
+        Command::Line([940.0, 356.0]),
+        Command::Cubic([705.0, 352.0], [477.0, 438.0], [249.0, 410.0]),
+        Command::Close,
+    ];
+    let scale = 16.0 / 1000.0;
+    by_outline(&mut ribbon, 1000.0, &style, scale, &mut Scratch::default());
+    let (y_940_outer_top, y_940_inner_top) = match (ribbon[1], ribbon[6]) {
+        (Command::Cubic(_, _, p), Command::Cubic(_, _, q)) => (p[1], q[1]),
+        _ => unreachable!(),
+    };
+    assert!(
+        y_940_outer_top >= y_940_inner_top - 1e-4,
+        "outer wall inverted below inner wall: {y_940_outer_top} < {y_940_inner_top}"
+    );
+    // 2. Opposite-winding inner hole curve: a geometric peak (y_ext > y0) on a
+    // clockwise hole must still claim the peak control point rather than the
+    // valley control point.
+    let mut hole = vec![
+        // Outer anticlockwise box.
+        Command::Move([0.0, 0.0]),
+        Command::Line([1000.0, 0.0]),
+        Command::Line([1000.0, 1000.0]),
+        Command::Line([0.0, 1000.0]),
+        Command::Close,
+        // Inner clockwise hole with an S-curve whose first half peaks upward.
+        Command::Move([100.0, 400.0]),
+        Command::Cubic([300.0, 600.0], [700.0, 200.0], [900.0, 400.0]),
+        Command::Line([900.0, 800.0]),
+        Command::Line([100.0, 800.0]),
+        Command::Close,
+    ];
+    let mut pts = Points::default();
+    pts.load(&hole);
+    let mut segs = segments::Scratch::default();
+    assert!(segs.find(&pts, 1.0, 4.0, |_| false));
+    assert!(
+        !segs.curves.is_empty(),
+        "expected curve bindings for hole S-curve"
+    );
+    for cb in &segs.curves {
+        let p0_y = pts.all[cb.pts[0] as usize].y;
+        let seg = segs.all[cb.seg as usize];
+        let pull_up = seg.pos > p0_y;
+        if pull_up {
+            // Peak control point (idx 1, y=600) must be claimed, not valley (idx 2, y=200).
+            assert_ne!(cb.claimed & (1 << 1), 0, "peak control not claimed");
+        } else {
+            assert_ne!(cb.claimed & (1 << 2), 0, "valley control not claimed");
+        }
+    }
+    by_outline(&mut hole, 1000.0, &style, scale, &mut Scratch::default());
+    if let Command::Cubic(c0, c1, _) = hole[6] {
+        assert!(c0[1] > c1[1], "hole S-curve folded: {c0:?} vs {c1:?}");
+    }
+}
+
+#[test]
+fn closed_contours_do_not_tear_under_autofit_or_cff_hintmask() {
+    // 1. Autofit closing duplicate vertex (Glyf/CFF style Move(P0)...Cubic(..., P0), Close).
+    let style = ScaledStyle::default();
+    let mut auto = vec![
+        Command::Move([100.0, 120.0]),
+        Command::Line([100.0, 500.0]),
+        Command::Line([400.0, 500.0]),
+        Command::Cubic([450.0, 300.0], [300.0, 80.0], [100.0, 120.0]),
+        Command::Close,
+    ];
+    by_outline(&mut auto, 1000.0, &style, 0.016, &mut Scratch::default());
+    let (Command::Move(m), Command::Cubic(_, _, end)) = (auto[0], auto[3]) else {
+        unreachable!()
+    };
+    assert_eq!(
+        m[1], end[1],
+        "autofit tore closed contour: {} != {}",
+        m[1], end[1]
+    );
+
+    // 2. CFF mid-contour hintmask switch between Move and closing Cubic.
+    let blues = Blues::new(&values(&[-15.0, 0.0, 480.0, 495.0], &[]), 16_000.0);
+    let mut cff = vec![
+        Command::Move([100.0, 10.0]),
+        Command::Line([400.0, 10.0]),
+        Command::Line([400.0, 488.0]),
+        Command::Cubic([300.0, 490.0], [200.0, 40.0], [100.0, 10.0]),
+        Command::Close,
+    ];
+    let mut m1 = [0; MAX_STEMS / 8];
+    m1[0] = 0b1000_0000;
+    let mut m2 = [0; MAX_STEMS / 8];
+    m2[0] = 0b0100_0000;
+    let mut hints = Hints {
+        stems: vec![
+            Stem {
+                horizontal: true,
+                position: 0.0,
+                width: 60.0,
+            },
+            Stem {
+                horizontal: true,
+                position: 420.0,
+                width: 68.0,
+            },
+        ],
+        masks: vec![(0, m1), (2, m2)],
+    };
+    assert!(by_hints(
+        &mut cff,
+        &mut hints,
+        &blues,
+        0.013,
+        &mut Scratch::default()
+    ));
+    let (Command::Move(m), Command::Cubic(_, _, end)) = (cff[0], cff[3]) else {
+        unreachable!()
+    };
+    assert_eq!(
+        m[1], end[1],
+        "CFF hintmask tore closed contour: {} != {}",
+        m[1], end[1]
+    );
+}
+
+#[test]
+fn blue_edge_barrier_separates_floating_dot_from_stem() {
+    // At 14 ppem (scale = 0,014), simulate an 'i'/'j' x-height top at 540 u
+    // (7,56 px -> blue zone 8,0 px) directly beneath a small dot stem at
+    // [585, 650] u (8,19..9,10 px). Without the 0-width blue barrier, the dot
+    // would round down to 8,0 px and weld onto the stem top.
+    let globals = Globals::new(1000, Vec::new());
+    let mut load = |c: char, points: &mut Points| {
+        if c == 'x' {
+            points.load(&rectangles(&[(0.0, 0.0, 400.0, 540.0)]));
+            true
+        } else {
+            false
+        }
+    };
+    let scale = 0.014;
+    let mut scratch = Scratch::default();
+    let style = globals
+        .style(Reference::LATIN, &mut scratch, &mut load)
+        .scaled(scale);
+    let mut commands = rectangles(&[
+        // Tall stem top ending at x-height (no horizontal stem of its own, just a blue-pinned top edge).
+        (100.0, 0.0, 200.0, 540.0),
+        // Floating dot right above the stem.
+        (100.0, 585.0, 200.0, 650.0),
+    ]);
+    by_outline(&mut commands, 1000.0, &style, scale, &mut scratch);
+    let stem_top = ys(&commands)[1] * scale;
+    let dot_bottom = ys(&commands)[4] * scale;
+    assert!(
+        dot_bottom > stem_top + 0.01,
+        "dot welded onto stem top: stem_top={stem_top}, dot_bottom={dot_bottom}"
+    );
+}
+
+#[test]
+fn global_dp_preserves_counters_and_bounds_upper_edge() {
+    // A tight stack of 4 bars inside [0, 1000] u at 12 ppem with pinned outer
+    // blue zones must keep every bar positive-width within its upper bound,
+    // and overlapping multi-mask wrapper stems must solve cleanly via DAG.
+    let blues = Blues::new(&values(&[-10.0, 0.0, 990.0, 1005.0], &[]), 16_000.0);
+    let scale = 0.012;
+    let mut commands = rectangles(&[
+        (0.0, 0.0, 400.0, 60.0),
+        (0.0, 300.0, 400.0, 360.0),
+        (0.0, 600.0, 400.0, 660.0),
+        (0.0, 930.0, 400.0, 995.0),
+    ]);
+    let mut hints = Hints {
+        stems: vec![
+            Stem {
+                horizontal: true,
+                position: 0.0,
+                width: 60.0,
+            },
+            Stem {
+                horizontal: true,
+                position: 300.0,
+                width: 60.0,
+            },
+            Stem {
+                horizontal: true,
+                position: 600.0,
+                width: 60.0,
+            },
+            Stem {
+                horizontal: true,
+                position: 930.0,
+                width: 65.0,
+            },
+            // Overlapping wrapper stem active in a separate mask (like CJK 鬱).
+            Stem {
+                horizontal: true,
+                position: 300.0,
+                width: 360.0,
+            },
+        ],
+        masks: {
+            let mut m0 = [0; MAX_STEMS / 8];
+            m0[0] = 0b1111_0000;
+            let mut m1 = [0; MAX_STEMS / 8];
+            m1[0] = 0b1000_1000;
+            vec![(0, m0), (15, m1)]
+        },
+    };
+    let mut scratch = Scratch::default();
+    assert!(by_hints(
+        &mut commands,
+        &mut hints,
+        &blues,
+        scale,
+        &mut scratch
+    ));
+    let mut prev_hi = f32::NEG_INFINITY;
+    for &[lo, hi] in scratch.stems().iter().filter(|[lo, hi]| hi - lo < 200.0) {
+        assert!(hi > lo, "collapsed stem {lo}..{hi}");
+        assert!(lo * scale >= prev_hi - 1e-3, "overlapping stems");
+        prev_hi = hi * scale;
+    }
+    assert!(
+        prev_hi <= 12.0 + 1e-3,
+        "top edge blew past upper bound: {prev_hi}"
+    );
+}
+
+#[test]
+fn cff_std_hw_and_stem_snap_h_filter_zero_and_dedup() {
+    use super::super::outline::cff::tests::cff1_private;
+    use super::super::tables::cff::Cff;
+    // Decode StdHW (op 10) = 31 and StemSnapH (op 12 12) = [0, 31, 67] (deltas 0, 31, 36).
+    let int_op = |v: i32| vec![28, (v >> 8) as u8, v as u8];
+    let mut fields = [int_op(31), vec![10]].concat();
+    fields.extend([int_op(0), int_op(31), int_op(36), vec![12, 12]].concat());
+    let table = cff1_private(&[vec![14]], &[], &[], &fields);
+    let cff = Cff::parse(&table, false).unwrap();
+    let decoded = cff.hint_values(&table, 0, &[]).unwrap();
+    assert_eq!(decoded.std_hw, Some(31.0));
+    assert_eq!(decoded.stem_snap_h, [0.0, 31.0, 67.0]);
+
+    // Blues::new filters 0.0, negatives, NaN, infinities, clamps to limit,
+    // deduplicates StdHW, and sorts ascending.
+    let blues = Blues::new(
+        &HintValues {
+            std_hw: Some(31.0),
+            stem_snap_h: vec![f32::NAN, -5.0, 0.0, 67.0, 31.0, 20000.0, f32::INFINITY],
+            ..HintValues::default()
+        },
+        16_000.0,
+    );
+    assert_eq!(blues.stem_snap_h, [31.0, 67.0, 16_000.0]);
+    // Sub-pixel stem never snaps upward across 1.0 px.
+    let (w, is_int) = stem_width_snaps(0.85, &[70.0], 16.0 / 1000.0);
+    assert!((w - 0.85).abs() < 1e-5 && !is_int);
+    // Stem inside DeadZone(0.15) snaps cleanly to integer.
+    let (w, is_int) = stem_width_snaps(1.12, &[70.0], 16.0 / 1000.0);
+    assert_eq!((w, is_int), (1.0, true));
+}
+
+#[test]
+fn hangul_kana_have_dedicated_blue_zones_and_greek_has_flat_bottom() {
+    use Script::*;
+    assert!(REFERENCES.len() < 63);
+    for (script, sample) in [(Hangul, '한'), (Hiragana, 'あ'), (Katakana, 'ア')] {
+        let r = Reference::of(script, sample);
+        assert!(REFERENCES[usize::from(r.0)].scripts.contains(&script));
+        let globals = Globals::new(1000, Vec::new());
+        let mut load = |c: char, points: &mut Points| {
+            let ok = super::super::unicode::props::get(c).script == script;
+            if ok {
+                points.load(&rectangles(&[(0.0, 0.0, 500.0, 800.0)]));
+            }
+            ok
+        };
+        let style = globals.style(r, &mut Scratch::default(), &mut load);
+        assert!(
+            !style.zones.is_empty() && style.standard.is_some(),
+            "{script:?} got no zones or standard stem"
+        );
+    }
+    let greek = Reference::of(Greek, 'α');
+    let bottom = REFERENCES[usize::from(greek.0)]
+        .zones
+        .iter()
+        .find(|z| !z.top && z.characters.contains('α'))
+        .unwrap();
+    assert!(bottom.characters.contains('κ') && bottom.characters.contains('ν'));
+}
+
+#[test]
+fn optimality_certificate_matches_unconditional_dp() {
+    // Non-conflicting stems where total_g < min_du must match solve_chain_dp_cold
+    // exactly.
+    let cases: &[&[(f32, f32, f32, bool)]] = &[
+        &[
+            (0.2, 0.9, 0.7, false),
+            (4.1, 5.2, 1.0, true),
+            (9.3, 10.6, 1.3, false),
+        ],
+        &[
+            (1.0, 2.0, 1.0, true),
+            (5.0, 6.0, 1.0, true),
+            (9.0, 10.0, 1.0, true),
+        ],
+        &[(0.1, 1.3, 1.2, false), (6.8, 7.6, 0.8, false)],
+    ];
+    let mut dp = DpScratch::default();
+    for &case in cases {
+        let mut fast = Vec::new();
+        let mut total_g = 0.0f32;
+        let mut min_du = f32::INFINITY;
+        let mut prev: Option<(f32, f32)> = None;
+        let mut conflict = false;
+        dp.specs.clear();
+        dp.order.clear();
+        for (i, &(lo, hi, w, is_int)) in case.iter().enumerate() {
+            let ((fl, fh), du) = place_free_unary(lo, hi, w, is_int);
+            fast.push((fl, fh));
+            min_du = min_du.min(du);
+            if let Some((phi, pfhi)) = prev {
+                let g_raw = lo - phi;
+                let g_fit = fl - pfhi;
+                if g_raw <= 1.0 / 1024.0 || g_fit < g_raw.min(0.5) {
+                    conflict = true;
+                } else {
+                    let dg = g_fit - g_raw;
+                    total_g += LAMBDA_G * dg * dg;
+                }
+            }
+            prev = Some((hi, fh));
+            dp.order.push(i);
+            dp.specs.push(StemSpec {
+                low: lo,
+                high: hi,
+                raw_width: hi - lo,
+                width: w,
+                pinned: None,
+                blue_low: None,
+                blue_high: None,
+            });
+        }
+        if !conflict && total_g < min_du - 1e-5 {
+            solve_chain_dp_cold(&mut dp);
+            for (a, b) in fast.iter().zip(&dp.solved) {
+                assert!(
+                    (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4,
+                    "fast {a:?} != dp {b:?}"
+                );
+            }
         }
     }
 }

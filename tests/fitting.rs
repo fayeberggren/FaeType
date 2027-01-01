@@ -8,16 +8,18 @@
 //!
 //! - **Zones:** of the letters of each script's blue zones that a face
 //!   has (Latin `xzvuoeHEO`, Cyrillic `хзоеПНО`, Greek `οεικΗΕΟ`, CJK
-//!   `王三工田口`), each top and bottom that lies in one of the face's
-//!   zones for the letter's script, within the 1/40 em that fitting
-//!   reaches, lands on a whole pixel.
+//!   `王三工田口`, Hangul `한글미음`, Hiragana `てこにえ`, Katakana `エニロユ`),
+//!   each top and bottom that lies in one of the face's zones for the
+//!   letter's script, within the 1/40 em that fitting reaches, lands on a
+//!   whole pixel.
 //! - **Every glyph:** fitting keeps the commands and x coordinates, moves
-//!   no point more than a pixel, places every stem at a whole number of
-//!   pixels and at least one, and fits alike when loaded again. Fitting
-//!   the fitted outline of a glyph with horizontal stem hints again, by
-//!   its fitted hints, moves nothing; for an analysed glyph each face
-//!   reports how many glyph sizes move when fitted again, where fitting
-//!   flattened a curve or closed a counter that analysis then reads anew.
+//!   no point more than a pixel, keeps every closed contour free of tears,
+//!   places every stem at a positive width with at least one edge on a
+//!   whole pixel, and fits alike when loaded again. Fitting the fitted
+//!   outline of a glyph with horizontal stem hints again, by its fitted
+//!   hints, moves nothing; for an analysed glyph each face reports how
+//!   many glyph sizes move when fitted again, where fitting flattened a
+//!   curve or closed a counter that analysis then reads anew.
 //!
 //! A face whose file is absent prints "not run".
 
@@ -33,7 +35,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use faetype::face::{Face, FaceInstance, Scratch};
-use faetype::fit::{self, Mode, Point, Points, Reference};
+use faetype::fit::{self, Mode, Points, Reference};
 use faetype::outline::{Command, IDENTITY};
 use faetype::unicode::props;
 
@@ -71,7 +73,7 @@ const FACES: &[&str] = &[
 ];
 
 /// The letters whose extent fitting puts on whole pixels.
-const ZONE_LETTERS: &str = "xzvuoeHEOхзоеПНОοεικΗΕΟ王三工田口";
+const ZONE_LETTERS: &str = "xzvuoeHEOхзоеПНОοεικΗΕΟ王三工田口한글미음てこにえエニロユ";
 
 #[derive(Default)]
 struct Report {
@@ -135,15 +137,70 @@ fn zones(
         else {
             continue;
         };
+        let hinted = !scratch.hints().stems.is_empty();
+        let blues = instance.fit_globals().blues(0);
         let zones = &instance.fit_style(reference).zones;
+        // Whether an analysed outline's extremal edge at `y` has only off-curve
+        // points at its ends (matching `segments.rs`'s `round` definition).
+        let plain_pts = points(&plain);
+        let is_round_extreme = |y: f32| {
+            let mut any_on = false;
+            let mut any_off = false;
+            for p in &plain_pts.all {
+                if (p.y - y).abs() < 1e-2 {
+                    if p.on {
+                        any_on = true;
+                    } else {
+                        any_off = true;
+                    }
+                }
+            }
+            if !any_on {
+                return true;
+            }
+            // If all on-curve points at y sit strictly between off-curve neighbours at y, it's round.
+            any_off
+                && plain_pts.contours.iter().all(|c| {
+                    let n = c.end - c.start;
+                    (0..n).all(|i| {
+                        let p = plain_pts.all[c.start + i];
+                        if !p.on || (p.y - y).abs() >= 1e-2 {
+                            return true;
+                        }
+                        let prev = plain_pts.all[c.start + (i + n - 1) % n];
+                        let next = plain_pts.all[c.start + (i + 1) % n];
+                        !prev.on || !next.on
+                    })
+                })
+        };
         let in_zone = |y: f32, top: bool| {
-            zones.iter().any(|zone| {
-                let (a, b) = (
-                    zone.reference.min(zone.overshoot),
-                    zone.reference.max(zone.overshoot),
-                );
-                zone.top == top && a - reach <= y && y <= b + reach
-            })
+            if hinted {
+                blues.zones.iter().any(|zone| {
+                    zone.top == top && zone.low - blues.fuzz <= y && y <= zone.high + blues.fuzz
+                })
+            } else {
+                let round = is_round_extreme(y);
+                zones.iter().any(|zone| {
+                    if zone.top != top {
+                        return false;
+                    }
+                    let (r, o) = (zone.reference, zone.overshoot);
+                    if !round {
+                        let (lo, hi) = if top {
+                            (r - reach, o.max(r + reach))
+                        } else {
+                            (o.min(r - reach), r + reach)
+                        };
+                        lo <= y && y <= hi
+                    } else if top {
+                        let lo = if o > r { r } else { r - reach };
+                        lo <= y && y <= o + reach
+                    } else {
+                        let hi = if o < r { r } else { r + reach };
+                        o - reach <= y && y <= hi
+                    }
+                })
+            }
         };
         for (y, fitted, top) in [(low, fitted_low, false), (high, fitted_high, true)] {
             if in_zone(y, top) && !whole(fitted * scale) {
@@ -199,31 +256,74 @@ fn every_glyph(
         if fitted != reloaded {
             return Err(format!("{} fits differently when loaded again", at()));
         }
-        let (before, after) = (points(&plain).all, points(&fitted).all);
+        let coords = |commands: &[Command]| -> Vec<[f32; 2]> {
+            let mut out = Vec::new();
+            for command in commands {
+                match *command {
+                    Command::Move(p) | Command::Line(p) => out.push(p),
+                    Command::Quad(c, p) => out.extend([c, p]),
+                    Command::Cubic(c0, c1, p) => out.extend([c0, c1, p]),
+                    Command::Close => {}
+                }
+            }
+            out
+        };
+        let (before, after) = (coords(&plain), coords(&fitted));
         let kept = plain
             .iter()
             .map(discriminant)
             .eq(fitted.iter().map(discriminant));
-        if !kept || !before.iter().map(|p| p.x).eq(after.iter().map(|p| p.x)) {
+        if !kept || !before.iter().map(|p| p[0]).eq(after.iter().map(|p| p[0])) {
             return Err(format!("{} changed commands or x coordinates", at()));
         }
         // Whether two outlines of these points move one by over `most` pixels.
-        let moves = |a: &[Point], b: &[Point], most: f32| {
+        let moves = |a: &[[f32; 2]], b: &[[f32; 2]], most: f32| {
             let mut pairs = a.iter().zip(b);
-            pairs.any(|(a, b)| ((b.y - a.y) * scale).abs() > most)
+            pairs.any(|(a, b)| ((b[1] - a[1]) * scale).abs() > most)
         };
         if moves(&before, &after, 1.0 + 1e-3) {
             return Err(format!("{} moved a point by over a pixel", at()));
         }
-        if let Some([low, high]) = stems
-            .iter()
-            .find(|[low, high]| !whole((high - low) * scale) || (high - low) * scale < 1.0 - 1e-3)
-        {
+        if let Some([low, high]) = stems.iter().find(|[low, high]| {
+            (high - low) * scale <= 0.0 || (!whole(low * scale) && !whole(high * scale))
+        }) {
             return Err(format!(
-                "{} placed a stem of {} px",
+                "{} placed a stem from {} to {} px",
                 at(),
-                number((high - low) * scale)
+                number(low * scale),
+                number(high * scale)
             ));
+        }
+        let end_pt = |cmd: &Command| match *cmd {
+            Command::Line(p) | Command::Quad(_, p) | Command::Cubic(_, _, p) => Some(p),
+            _ => None,
+        };
+        let mut start: Option<([f32; 2], f32)> = None;
+        let mut last: Option<([f32; 2], f32)> = None;
+        for (a, b) in plain.iter().zip(&fitted) {
+            match (a, b) {
+                (Command::Move(pa), Command::Move(pb)) => {
+                    start = Some((*pa, pb[1]));
+                    last = None;
+                }
+                (Command::Close, Command::Close) => {
+                    if let (Some((sa, sy)), Some((la, ly))) = (start.take(), last.take())
+                        && sa == la
+                        && (sy - ly).abs() * scale > 1e-4
+                    {
+                        return Err(format!(
+                            "{} tore a closed contour by {} px",
+                            at(),
+                            number((sy - ly).abs() * scale)
+                        ));
+                    }
+                }
+                _ => {
+                    if let (Some(pa), Some(pb)) = (end_pt(a), end_pt(b)) {
+                        last = Some((pa, pb[1]));
+                    }
+                }
+            }
         }
         let mut again = fitted.clone();
         let mut hints = hints;
@@ -234,7 +334,7 @@ fn every_glyph(
             let style = style.scaled(scale);
             fit::by_outline(&mut again, units, &style, scale, &mut fit_scratch);
         }
-        let refits = moves(&after, &points(&again).all, 1e-3);
+        let refits = moves(&after, &coords(&again), 1e-3);
         if hinted && refits {
             return Err(format!("{} moves when fitted again by its hints", at()));
         }
