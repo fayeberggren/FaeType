@@ -52,7 +52,7 @@ use std::ops::Range;
 use super::globals::ScaledStyle;
 use super::hinted;
 use super::points::{Point, Points};
-use super::segments::{self, FLAT_SLOPE, NONE, Segment};
+use super::segments::{self, FLAT_SLOPE, NO_CURVE, NONE, Segment};
 use super::{on_grid, place_from, place_stem, round, stem_width, within_a_pixel};
 
 /// How many neighbours in order of position a link search examines on
@@ -114,7 +114,7 @@ pub fn stem_heights(
     let Scratch {
         segments, order, ..
     } = scratch;
-    segments.find(points, LEVEL_UNITS, |_| true);
+    segments.find(points, LEVEL_UNITS, 0.0, |_| true);
     let segments = &mut segments.all;
     link(units_per_em, LEVEL_UNITS, segments, order);
     for (index, segment) in (0..).zip(&*segments).filter(|(_, segment)| !segment.top) {
@@ -139,14 +139,16 @@ pub fn fit(
     stems: &mut Vec<[f32; 2]>,
 ) -> bool {
     let level = LEVEL_PIXELS / scale;
-    let found = scratch.segments.find(points, level, |y| style.reaches(y));
+    let standard = style.standard;
+    let threshold = (0.25 / scale).min(standard.map_or(f32::MAX, |s| s / scale / 4.0));
+    let found = scratch
+        .segments
+        .find(points, level, threshold, |y| style.reaches(y));
     if !found {
         return false;
     }
     let segments = &mut scratch.segments.all;
     link(units_per_em, level, segments, &mut scratch.order);
-    let standard = style.standard;
-    let threshold = (0.25 / scale).min(standard.map_or(f32::MAX, |s| s / scale / 4.0));
     group(threshold, scratch);
     for edge in &mut scratch.edges {
         edge.original = edge.pos * scale;
@@ -507,9 +509,21 @@ fn align(points: &mut Points, scratch: &mut Scratch) {
             continue;
         }
         let shift = edge.fitted - edge.pos;
-        for part in segment.points(points) {
-            for point in points.all[part].iter_mut().filter(|point| !point.moved) {
-                (point.fitted, point.moved) = (point.y + shift, true);
+        if segment.curve != NO_CURVE {
+            let cb = segments.curves[usize::from(segment.curve)];
+            for k in 0..usize::from(cb.count) {
+                if (cb.claimed & (1 << k)) != 0 {
+                    let point = &mut points.all[cb.pts[k] as usize];
+                    if !point.moved {
+                        (point.fitted, point.moved) = (point.y + shift, true);
+                    }
+                }
+            }
+        } else {
+            for part in segment.points(points) {
+                for point in points.all[part].iter_mut().filter(|point| !point.moved) {
+                    (point.fitted, point.moved) = (point.y + shift, true);
+                }
             }
         }
     }
@@ -634,7 +648,7 @@ mod tests {
             (400.0, 510.0, 500.0, 800.0),
         ]);
         let mut scratch = Scratch::default();
-        assert!(scratch.segments.find(&points, 1.0, |_| false));
+        assert!(scratch.segments.find(&points, 1.0, 0.0, |_| false));
         link(1000.0, 1.0, &mut scratch.segments.all, &mut scratch.order);
         group(25.0, &mut scratch);
         let edges = scratch.sorted.iter().map(|&at| scratch.edges[at as usize]);

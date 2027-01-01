@@ -26,12 +26,26 @@ use super::points::{DEPTH, Extremum, Point, Points, next, previous};
 
 /// The place of nothing, past every segment, edge, or point.
 pub const NONE: u32 = u32::MAX;
+/// Sentinel indicating a segment is not backed by an out-of-line [`CurveBind`].
+pub const NO_CURVE: u16 = u16::MAX;
 /// A step runs horizontally when its rise is at most 1/12 of its run.
 pub const FLAT_SLOPE: f32 = 12.0;
 /// How far, in font units, a curve's extremum must lie past a run for the
 /// run to take the curve in, past the rounding of an extremum at the
 /// curve's end.
 const BEYOND: f32 = 0.05;
+
+/// Out-of-line curve binding for a segment created from an interior Bézier
+/// extremum, recording which points belong locally to the extremum so wide
+/// S-curves and opposite-winding holes never hijack distant endpoints.
+#[derive(Clone, Copy, Debug)]
+pub struct CurveBind {
+    pub seg: u32,
+    pub pts: [u32; 4],
+    pub count: u8,
+    pub claimed: u8,
+    pub t: f32,
+}
 
 /// Points in a row at one height.
 #[derive(Clone, Copy, Debug)]
@@ -58,12 +72,16 @@ pub struct Segment {
     pub best: u32,
     pub score: f32,
     pub edge: u32,
+    /// Index into `Scratch::curves`, or [`NO_CURVE`].
+    pub curve: u16,
 }
 
 #[derive(Debug, Default)]
 pub struct Scratch {
     /// The segments found, runs contour by contour before curves and tips.
     pub all: Vec<Segment>,
+    /// Out-of-line curve bindings for curve-extremum segments.
+    pub curves: Vec<CurveBind>,
     extrema: Vec<Extremum>,
     /// The points that may be tips, with their contours' indices.
     tips: Vec<(u32, u32)>,
@@ -76,16 +94,26 @@ impl Scratch {
     /// Finds the segments of `points`, not linked yet: curves whose
     /// extremum lies less than `shallow` font units past their ends count
     /// only at the glyph's top or bottom or where `zoned` holds for the
-    /// extremum's y. `false`, with no segment, when a coordinate is not
-    /// finite. O(p) for p points, and `zoned` once an extremum at most.
-    pub fn find(&mut self, points: &Points, shallow: f32, zoned: impl Fn(f32) -> bool) -> bool {
+    /// extremum's y; curve endpoints within `threshold` of the extremum are
+    /// claimed locally when their adjacent control point is claimed. `false`,
+    /// with no segment, when a coordinate is not finite. O(p) for p points,
+    /// and `zoned` once an extremum at most.
+    pub fn find(
+        &mut self,
+        points: &Points,
+        shallow: f32,
+        threshold: f32,
+        zoned: impl Fn(f32) -> bool,
+    ) -> bool {
         let Scratch {
             all: segments,
+            curves,
             extrema,
             tips,
             member,
         } = self;
         segments.clear();
+        curves.clear();
         extrema.clear();
         tips.clear();
         let mut area = 0.0;
@@ -120,7 +148,9 @@ impl Scratch {
         }
         for extremum in &*extrema {
             if extremum.depth >= shallow || extreme(extremum.y) || zoned(extremum.y) {
-                bend(points, extremum, clockwise, member, segments);
+                bend(
+                    points, extremum, clockwise, threshold, member, segments, curves,
+                );
             }
         }
         for &(contour, last) in &*tips {
@@ -250,40 +280,82 @@ impl Walk<'_> {
     }
 }
 
-/// Takes in the curve with `extremum` inside. A run of its direction
-/// holding one of its points takes the curve in when the extremum lies
-/// beyond the run, which then lies at it; a run holding one of its control
-/// points holds it anyway; otherwise the curve goes onto `segments` as its
-/// own. `member` tells each point's segment. O(1).
+/// Takes in the curve with `extremum` inside using pure geometric pull
+/// direction (`y_ext > p0.y`), independent of contour winding so inner holes
+/// never flip which control point(s) are claimed. Claims only controls
+/// pulling toward the extremum and endpoints within `threshold` of `y_ext`
+/// whose adjacent control is claimed, storing the local binding out-of-line
+/// in `curves`. O(1).
+#[cold]
 fn bend(
     points: &Points,
     extremum: &Extremum,
     clockwise: bool,
+    threshold: f32,
     member: &mut [u32],
     segments: &mut Vec<Segment>,
+    curves: &mut Vec<CurveBind>,
 ) {
-    let Extremum { first, last, y, .. } = *extremum;
+    let cnt = usize::from(extremum.count);
     let top = extremum.right == clockwise;
-    let curve = first as usize..=last as usize;
-    // The segment holding a point of the curve, a control point first.
-    let held = |point: usize| Some(member[point]).filter(|&segment| segment != NONE);
-    let by_control = (curve.start() + 1..*curve.end()).find_map(held);
-    let holder = by_control.or_else(|| held(*curve.start()).or_else(|| held(*curve.end())));
+    let pull_sign = if extremum.y > points.all[extremum.pts[0] as usize].y {
+        1.0
+    } else {
+        -1.0
+    };
+    let mut claimed = 0u8;
+    for k in 1..cnt - 1 {
+        if pull_sign * (points.all[extremum.pts[k] as usize].y - extremum.y) >= -1e-4 {
+            claimed |= 1 << k;
+        }
+    }
+    if claimed == 0 {
+        let best_k = (1..cnt - 1)
+            .max_by(|&a, &b| {
+                (pull_sign * points.all[extremum.pts[a] as usize].y)
+                    .total_cmp(&(pull_sign * points.all[extremum.pts[b] as usize].y))
+            })
+            .unwrap();
+        claimed |= 1 << best_k;
+    }
+    if (claimed & 2) != 0 && (points.all[extremum.pts[0] as usize].y - extremum.y).abs() <= threshold
+    {
+        claimed |= 1;
+    }
+    if (claimed & (1 << (cnt - 2))) != 0
+        && (points.all[extremum.pts[cnt - 1] as usize].y - extremum.y).abs() <= threshold
+    {
+        claimed |= 1 << (cnt - 1);
+    }
+    let by_control = (1..cnt - 1)
+        .filter(|&k| (claimed & (1 << k)) != 0)
+        .find_map(|k| Some(member[extremum.pts[k] as usize]).filter(|&m| m != NONE));
+    let holder = by_control.or_else(|| {
+        [0, cnt - 1]
+            .into_iter()
+            .filter(|&k| (claimed & (1 << k)) != 0)
+            .find_map(|k| Some(member[extremum.pts[k] as usize]).filter(|&m| m != NONE))
+    });
     if let Some(index) = holder {
         let run = &mut segments[index as usize];
-        let past = if top { y - run.pos } else { run.pos - y };
-        if run.top == top && past > BEYOND {
-            run.pos = y;
-            if (first + 1..=last).contains(&run.first) {
-                run.first = first;
-            }
-            if (first..last).contains(&run.last) {
-                run.last = last;
-            }
-            for point in curve {
-                member[point] = index;
-                run.min = run.min.min(points.all[point].x);
-                run.max = run.max.max(points.all[point].x);
+        let past = if top {
+            extremum.y - run.pos
+        } else {
+            run.pos - extremum.y
+        };
+        if run.curve == NO_CURVE
+            && run.top == top
+            && past > BEYOND
+            && claimed == (1u8 << cnt) - 1
+        {
+            run.pos = extremum.y;
+            for k in 0..cnt {
+                let p = extremum.pts[k] as usize;
+                member[p] = index;
+                (run.min, run.max) = (
+                    run.min.min(points.all[p].x),
+                    run.max.max(points.all[p].x),
+                );
             }
             return;
         }
@@ -291,15 +363,47 @@ fn bend(
             return;
         }
     }
-    let mut own = Segment::new(extremum.contour, first, extremum.right);
-    for point in curve {
-        own.add(&points.all[point], point as u32);
+    let Ok(cslot) = u16::try_from(curves.len()) else {
+        return;
+    };
+    if cslot == NO_CURVE {
+        return;
     }
+    let seg_i = segments.len() as u32;
+    let (mut min, mut max) = (extremum.x, extremum.x);
+    for k in 0..cnt {
+        if (claimed & (1 << k)) != 0 {
+            let p = extremum.pts[k] as usize;
+            if member[p] == NONE {
+                member[p] = seg_i;
+            }
+            (min, max) = (min.min(points.all[p].x), max.max(points.all[p].x));
+        }
+    }
+    curves.push(CurveBind {
+        seg: seg_i,
+        pts: extremum.pts,
+        count: extremum.count,
+        claimed,
+        t: extremum.t,
+    });
     segments.push(Segment {
-        pos: y,
+        contour: extremum.contour,
+        first: extremum.pts[0],
+        last: extremum.pts[cnt - 1],
+        min,
+        max,
+        low: extremum.y,
+        high: extremum.y,
+        right: extremum.right,
+        pos: extremum.y,
         top,
         round: true,
-        ..own
+        tip: false,
+        best: NONE,
+        score: f32::MAX,
+        edge: NONE,
+        curve: cslot,
     });
 }
 
@@ -326,6 +430,9 @@ fn tip(
         on |= point.on;
         free &= member.get(at).is_none_or(|&held| held == NONE);
         at = previous(at, contour);
+        if at == last as usize {
+            break point;
+        }
     };
     let after = &all[next(last as usize, contour)];
     if on && free && before.x != after.x {
@@ -362,6 +469,7 @@ impl Segment {
             best: NONE,
             score: f32::MAX,
             edge: NONE,
+            curve: NO_CURVE,
         }
     }
 
@@ -399,7 +507,7 @@ mod tests {
     fn find(commands: &[Command]) -> (Points, Vec<Segment>) {
         let (mut points, mut scratch) = (Points::default(), Scratch::default());
         points.load(commands);
-        assert!(scratch.find(&points, 0.0, |_| false));
+        assert!(scratch.find(&points, 0.0, 0.0, |_| false));
         (points, scratch.all)
     }
 
