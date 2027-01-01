@@ -33,8 +33,8 @@ first-runs-latin x86-64-v3 505853
 first-runs-devanagari x86-64-v3 1153910
 first-runs-arabic x86-64-v3 588847 over
 shape-cache-hit x86-64-v3 273
-outline-glyf x86-64-v3 1866
-outline-cff2 x86-64-v3 23350
+outline-glyf x86-64-v3 1702
+outline-cff2 x86-64-v3 21968
 fit-light x86-64-v3 13621
 rebreak x86-64-v3 15
 keystroke x86-64-v3 333
@@ -45,16 +45,16 @@ raster-latin x86-64-v3 28503
 raster-flagged x86-64-v3 44719
 raster-cjk x86-64-v3 180887
 stroke-icon x86-64-v3 59448
-strips x86-64-v3 113495
+strips x86-64-v3 111815
 gpu-cpu-side x86-64-v3 6249 over
-paint-emoji x86-64-v3 6090482
+paint-emoji x86-64-v3 5861343
 math-lookup x86-64-v3 161
-math-stretch x86-64-v3 1210
-discovery-cold x86-64-v3 35664
+math-stretch x86-64-v3 1150
+discovery-cold x86-64-v3 35339
 discovery-warm x86-64-v3 696751
-discovery-new x86-64-v3 2496946
-discovery-full x86-64-v3 2798949
-label-generic x86-64-v3 38034
+discovery-new x86-64-v3 2209822
+discovery-full x86-64-v3 2705012
+label-generic x86-64-v3 21226
 
 shape-latin x86-64-v2 299
 shape-devanagari x86-64-v2 374
@@ -63,28 +63,28 @@ first-runs-latin x86-64-v2 519898
 first-runs-devanagari x86-64-v2 1179370
 first-runs-arabic x86-64-v2 601274 over
 shape-cache-hit x86-64-v2 267
-outline-glyf x86-64-v2 2085
-outline-cff2 x86-64-v2 25237
+outline-glyf x86-64-v2 1910
+outline-cff2 x86-64-v2 22037
 fit-light x86-64-v2 14541
 rebreak x86-64-v2 17
 keystroke x86-64-v2 390
 atlas-hit x86-64-v2 93
 atlas-kept x86-64-v2 34
 shared-cache-hit x86-64-v2 429
-raster-latin x86-64-v2 53346
+raster-latin x86-64-v2 52125
 raster-flagged x86-64-v2 74339
 raster-cjk x86-64-v2 263290
 stroke-icon x86-64-v2 94914
 strips x86-64-v2 157582
 gpu-cpu-side x86-64-v2 12058 over
-paint-emoji x86-64-v2 9068268
+paint-emoji x86-64-v2 8891096
 math-lookup x86-64-v2 178
-math-stretch x86-64-v2 1347
-discovery-cold x86-64-v2 37369
+math-stretch x86-64-v2 1284
+discovery-cold x86-64-v2 37011
 discovery-warm x86-64-v2 700690
-discovery-new x86-64-v2 2611730
-discovery-full x86-64-v2 2884582
-label-generic x86-64-v2 38485
+discovery-new x86-64-v2 2279080
+discovery-full x86-64-v2 2760931
+label-generic x86-64-v2 21302
 
 outline-glyf armv8.2-a 2677
 outline-cff2 armv8.2-a 23512
