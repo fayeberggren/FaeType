@@ -71,7 +71,7 @@ keystroke x86-64-v2 390
 atlas-hit x86-64-v2 93
 atlas-kept x86-64-v2 34
 shared-cache-hit x86-64-v2 429
-raster-latin x86-64-v2 52125
+raster-latin x86-64-v2 53523
 raster-flagged x86-64-v2 74339
 raster-cjk x86-64-v2 263290
 stroke-icon x86-64-v2 94914

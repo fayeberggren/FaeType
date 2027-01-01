@@ -782,31 +782,48 @@ fn draws_end_to_end_cpu_figure_parity() {
     jobs += batch.jobs.len();
     ran += check_batch(&batch, &direct_expected, &strip_expected, 31);
 
-    // Sampled bundled glyphs at 18 px (direct) and 300 px (strips).
+    // Sampled bundled glyphs at 12, 16, and 18 px (direct) and 300 px (strips).
+    // Assert `scratch.fill()` equals both `Figure::draw()` and GPU `RasterBatch`
+    // byte-for-byte so `FaceInstance::raster() + Scratch::fill()` cannot diverge.
     let mut scratch = Scratch::default();
     for (face_i, face) in crate::test_fonts::bundled().into_iter().enumerate() {
         let instance = FaceInstance::new(face.clone(), &[]);
-        batch.clear();
-        direct_expected.clear();
-        strip_expected.clear();
-        for glyph in (0..face.glyph_count).step_by(7) {
-            let phase = [f32::from(glyph % 4) / 4.0, f32::from(glyph % 3) / 4.0];
-            let Some(raster) = instance.raster(glyph, 18.0, phase, Mode::None, &mut scratch) else {
-                continue;
-            };
-            let fig = scratch.figure();
-            if raster.width <= MAX_ENTRY && raster.height <= MAX_ENTRY {
-                let idx = batch.push(fig).expect("fits");
-                direct_expected.push((idx, fig_draw(fig)));
+        for (size_i, size) in [12.0, 16.0, 18.0].into_iter().enumerate() {
+            batch.clear();
+            direct_expected.clear();
+            strip_expected.clear();
+            for glyph in (0..face.glyph_count).step_by(7) {
+                let phase = [f32::from(glyph % 4) / 4.0, f32::from(glyph % 3) / 4.0];
+                let Some(raster) = instance.raster(glyph, size, phase, Mode::None, &mut scratch)
+                else {
+                    continue;
+                };
+                if raster.width <= MAX_ENTRY && raster.height <= MAX_ENTRY {
+                    let mut filled = vec![0; (raster.width * raster.height) as usize];
+                    scratch.fill(&mut filled, raster.width as usize);
+                    let fig = scratch.figure();
+                    assert_eq!(
+                        raster,
+                        fig.raster(),
+                        "face {face_i} glyph {glyph} at {size} px: raster differs from Figure::raster"
+                    );
+                    assert_eq!(
+                        filled,
+                        fig_draw(fig),
+                        "face {face_i} glyph {glyph} at {size} px: scratch.fill differs from Figure::draw"
+                    );
+                    let idx = batch.push(fig).expect("fits");
+                    direct_expected.push((idx, filled));
+                }
             }
+            jobs += batch.jobs.len();
+            ran += check_batch(
+                &batch,
+                &direct_expected,
+                &strip_expected,
+                100 + (face_i * 4 + size_i) as u64,
+            );
         }
-        jobs += batch.jobs.len();
-        ran += check_batch(
-            &batch,
-            &direct_expected,
-            &strip_expected,
-            100 + face_i as u64,
-        );
 
         batch.clear();
         direct_expected.clear();
