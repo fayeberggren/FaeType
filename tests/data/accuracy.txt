@@ -65,7 +65,7 @@ latinmodern-math.otf unfitted 24 0.420 2.139 3.868
 latinmodern-math.otf unfitted 48 0.442 2.628 3.937
 latinmodern-math.otf unfitted 96 0.441 2.530 4.138
 latinmodern-math.otf unfitted 288 0.447 2.772 4.717
-latinmodern-math.otf fitted 8 0.430 1.858 2.608
+latinmodern-math.otf fitted 8 0.432 1.858 2.608
 latinmodern-math.otf fitted 12 0.406 1.997 3.611
 latinmodern-math.otf fitted 16 0.422 1.988 3.376
 latinmodern-math.otf fitted 24 0.419 2.191 3.772

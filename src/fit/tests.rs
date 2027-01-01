@@ -1120,3 +1120,50 @@ fn optimality_certificate_matches_unconditional_dp() {
         }
     }
 }
+
+#[test]
+fn build_cands_includes_plus_two_anchor_just_below_integer() {
+    let spec = StemSpec {
+        low: 1.999_999,
+        high: 3.999_999,
+        raw_width: 2.0,
+        width: 2.0,
+        pinned: None,
+        blue_low: None,
+        blue_high: None,
+    };
+    let list = build_cands(&spec);
+    let has_plus_two = (0..usize::from(list.len)).any(|i| (list.cands[i].0 - 3.0).abs() < 1e-5);
+    assert!(
+        has_plus_two,
+        "expected lf + 2.0 = 3.0 candidate, got {:?}",
+        &list.cands[..usize::from(list.len)]
+    );
+
+    let frac = StemSpec {
+        low: 2.25,
+        high: 2.999_999,
+        raw_width: 0.75,
+        width: 0.8,
+        pinned: None,
+        blue_low: None,
+        blue_high: None,
+    };
+    let flist = build_cands(&frac);
+    let has_hf_plus_two =
+        (0..usize::from(flist.len)).any(|i| (flist.cands[i].1 - 4.0).abs() < 1e-5);
+    assert!(
+        has_hf_plus_two,
+        "expected hf + 2.0 = 4.0 candidate, got {:?}",
+        &flist.cands[..usize::from(flist.len)]
+    );
+}
+
+#[test]
+fn place_free_unary_evaluates_all_four_floor_ceil_anchors() {
+    let ((fl, fh), _) = place_free_unary(1.51, 4.49, 3.40, false);
+    assert!(
+        (fl - 1.0).abs() < 1e-5 && (fh - 4.40).abs() < 1e-5,
+        "expected (1.0, 4.40), got ({fl}, {fh})"
+    );
+}
