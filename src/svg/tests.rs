@@ -1949,6 +1949,139 @@ fn decodes_base64() {
 }
 
 #[test]
+fn decodes_base64_exhaustive_and_avx2_parity() {
+    fn reference(text: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buffer = 0u32;
+        let mut bits = 0u32;
+        let mut padding = false;
+        for &byte in text {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => {
+                    padding = true;
+                    continue;
+                }
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => continue,
+                _ => return None,
+            };
+            if padding {
+                return None;
+            }
+            buffer = buffer << 6 | u32::from(value);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
+        (bits < 6).then_some(out)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = crate::simd::Kernel::supported()
+        .iter()
+        .any(|k| k.name() == "avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = false;
+
+    let check = |input: &[u8]| {
+        let expected = reference(input);
+        assert_eq!(
+            image::base64_with(input, false),
+            expected,
+            "scalar mismatch on len={}",
+            input.len()
+        );
+        if has_avx2 {
+            assert_eq!(
+                image::base64_with(input, true),
+                expected,
+                "avx2 mismatch on len={}",
+                input.len()
+            );
+        }
+        assert_eq!(image::base64(input), expected);
+    };
+
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    // All 256 single-byte values at every position 0..32 in a 36-byte input.
+    let base = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345+/ab";
+    for pos in 0..32 {
+        for byte in 0..=255u8 {
+            let mut input = base;
+            input[pos] = byte;
+            check(&input);
+        }
+    }
+
+    // All lengths 0..=128.
+    let long: Vec<u8> = (0..128).map(|i| ALPHABET[i % 64]).collect();
+    for len in 0..=128 {
+        check(&long[..len]);
+        if len % 4 == 2 {
+            let mut padded = long[..len].to_vec();
+            padded.extend_from_slice(b"==");
+            check(&padded);
+        } else if len % 4 == 3 {
+            let mut padded = long[..len].to_vec();
+            padded.push(b'=');
+            check(&padded);
+        }
+    }
+
+    // 76-char space-separated (XML-normalised, like pyrenees.svg) and CRLF-separated streams.
+    for sep in [&b" "[..], &b"\r\n"[..]] {
+        let mut stream = Vec::new();
+        for line in 0..20 {
+            for col in 0..76 {
+                stream.push(ALPHABET[(line * 7 + col) % 64]);
+            }
+            stream.extend_from_slice(sep);
+        }
+        stream.extend_from_slice(b"aGVsbG8=");
+        check(&stream);
+    }
+
+    // All padding and whitespace edge forms.
+    let cases: &[&[u8]] = &[
+        b"",
+        b"=",
+        b"==",
+        b"===",
+        b"====",
+        b"a=",
+        b"ab=",
+        b"abc=",
+        b"aGVs=a",
+        b"ab==c",
+        b"aGVs bG8=",
+        b"aGVsbG8= \t\n\r\x0c",
+        b"aGVs\t\r\n\x0c  bG8=",
+        b"a==",
+        b"abc==",
+        b"aGVs= ",
+        b"aGVs =a",
+        b"aGVs==a",
+        b"ab c= ",
+        b"  \t\r\n\x0c  ",
+        // Longer than 32 bytes with whitespace inside 4-byte groups and after '='.
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345ab cd ef gh ij kl mn op qr st uv wx==",
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/== \t\r\n\x0c",
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=A",
+    ];
+    for case in cases {
+        check(case);
+    }
+}
+
+#[test]
 fn draws_embedded_png_and_jpeg_pixels() {
     // A 4 × 2 PNG of distinct translucent texels, drawn texel for pixel.
     let texels: Vec<u8> = (0..8u8)

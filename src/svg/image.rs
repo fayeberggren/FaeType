@@ -28,40 +28,179 @@ use crate::image::part::Part;
 use crate::image::{Encoded, Size};
 use crate::paint::{self, Affine, Extend, Image, ImagePaint, Op, invert, multiply};
 
-/// The bytes of base64 `text`, whitespace skipped and padding optional;
-/// `None` for any other character or a dangling one. O(n).
-pub(super) fn base64(text: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut buffer = 0u32;
-    let mut bits = 0;
-    let mut padding = false;
-    for &byte in text {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                padding = true;
-                continue;
-            }
-            b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => continue,
-            _ => return None,
-        };
-        if padding {
-            return None;
+/// Sentinel entries in [`DECODE`] for whitespace, padding, and invalid bytes.
+const SPACE: u8 = 0xFD;
+const PAD: u8 = 0xFE;
+const BAD: u8 = 0xFF;
+
+/// Maps each byte to its 6-bit base64 value (`0..=63`), [`SPACE`], [`PAD`], or [`BAD`].
+const DECODE: [u8; 256] = {
+    let mut table = [BAD; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        table[(b'A' + i) as usize] = i;
+        table[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut i = 0u8;
+    while i < 10 {
+        table[(b'0' + i) as usize] = i + 52;
+        i += 1;
+    }
+    table[b'+' as usize] = 62;
+    table[b'/' as usize] = 63;
+    table[b' ' as usize] = SPACE;
+    table[b'\t' as usize] = SPACE;
+    table[b'\n' as usize] = SPACE;
+    table[b'\r' as usize] = SPACE;
+    table[b'\x0c' as usize] = SPACE;
+    table[b'=' as usize] = PAD;
+    table
+};
+
+/// Decodes leading contiguous 32-byte runs of valid base64 bytes from `rem`
+/// into `out` using the Muła–Lemire AVX2 lookup and pack sequence, stopping at
+/// the first chunk containing any non-base64 byte or when fewer than 32 bytes
+/// remain. Leaves `out` holding only valid decoded bytes (each store writes 24
+/// decoded bytes plus 8 scratch bytes inside reserved capacity). O(n).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_avx2_run<'a>(mut rem: &'a [u8], out: &mut Vec<u8>) -> &'a [u8] {
+    use std::arch::x86_64::*;
+
+    // Low- and high-nibble bitmasks: a byte is invalid iff (lut_lo[lo] & lut_hi[hi]) != 0.
+    // Bit 0: '@'/'`' (hi 4,6 & lo 0). Bit 1: 0x5B..=0x5F / 0x7B..=0x7F (hi 5,7 & lo B..=F).
+    // Bit 2: 0x20..=0x2A (hi 2 & lo 0..=A). Bit 3: 0x2C..=0x2E (hi 2 & lo C..=E).
+    // Bit 4: hi in {0,1,8..=F} (all lo). Bit 5: 0x3A..=0x3F (hi 3 & lo A..=F).
+    let lut_lo = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0x15, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x34, 0x32, 0x3A, 0x3A, 0x3A,
+        0x32,
+    ));
+    let lut_hi = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0x10, 0x10, 0x0C, 0x20, 0x01, 0x02, 0x01, 0x02, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+        0x10,
+    ));
+    // Signed offset added to each valid byte, indexed by (hi_nibble + (byte == '/')).
+    // '/' (0x2F) maps to index 1, '+' (0x2B) to 2, '0'-'9' to 3, 'A'-'Z' to 4..=5, 'a'-'z' to 6..=7.
+    let lut_roll = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 16, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0,
+    ));
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let slash = _mm256_set1_epi8(b'/' as i8);
+    let merge_ab_and_bc = _mm256_set1_epi32(0x0140_0140);
+    let merge_abcd = _mm256_set1_epi32(0x0001_1000);
+    let pack_shuffle = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
+    ));
+    let pack_lanes = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 3, 7);
+
+    while rem.len() >= 32 {
+        // SAFETY: `rem.len() >= 32`, so 32 readable bytes start at `rem.as_ptr()`.
+        let input = unsafe { _mm256_loadu_si256(rem.as_ptr().cast()) };
+        let lo_nibble = _mm256_and_si256(input, mask_0f);
+        let hi_nibble = _mm256_and_si256(_mm256_srli_epi32::<4>(input), mask_0f);
+        let lo_mask = _mm256_shuffle_epi8(lut_lo, lo_nibble);
+        let hi_mask = _mm256_shuffle_epi8(lut_hi, hi_nibble);
+        if _mm256_testz_si256(lo_mask, hi_mask) == 0 {
+            break;
         }
-        buffer = buffer << 6 | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-            buffer &= (1 << bits) - 1;
+        let roll_idx = _mm256_add_epi8(hi_nibble, _mm256_cmpeq_epi8(input, slash));
+        let values = _mm256_add_epi8(input, _mm256_shuffle_epi8(lut_roll, roll_idx));
+        let merged = _mm256_maddubs_epi16(values, merge_ab_and_bc);
+        let grouped = _mm256_madd_epi16(merged, merge_abcd);
+        let shuffled = _mm256_shuffle_epi8(grouped, pack_shuffle);
+        let packed = _mm256_permutevar8x32_epi32(shuffled, pack_lanes);
+
+        if out.capacity() - out.len() < 32 {
+            out.reserve(32);
+        }
+        let len = out.len();
+        // SAFETY: `out` has at least 32 bytes of spare capacity above, and
+        // `packed` contains 24 valid decoded bytes followed by 8 zero bytes.
+        unsafe {
+            _mm256_storeu_si256(out.as_mut_ptr().add(len).cast(), packed);
+            out.set_len(len + 24);
+        }
+        rem = &rem[32..];
+    }
+    rem
+}
+
+/// Decodes base64 `text`, using the AVX2 fast path when `use_avx2` is true. O(n).
+pub(super) fn base64_with(text: &[u8], use_avx2: bool) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let extra = if use_avx2 && text.len() >= 32 { 32 } else { 0 };
+    let mut out = Vec::with_capacity((text.len() / 4).saturating_mul(3).saturating_add(extra));
+    let mut rem = text;
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    let mut padding = false;
+
+    // Loop invariant: `bits == 0 && !padding` at the top of each iteration.
+    while !rem.is_empty() {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && rem.len() >= 32 {
+            // SAFETY: callers pass `use_avx2 = true` only when `Level::Avx2`
+            // was detected on this CPU.
+            rem = unsafe { decode_avx2_run(rem, &mut out) };
+        }
+        while rem.len() >= 4 {
+            let v0 = DECODE[rem[0] as usize];
+            let v1 = DECODE[rem[1] as usize];
+            let v2 = DECODE[rem[2] as usize];
+            let v3 = DECODE[rem[3] as usize];
+            if (v0 | v1 | v2 | v3) >= 64 {
+                break;
+            }
+            let word = (u32::from(v0) << 18)
+                | (u32::from(v1) << 12)
+                | (u32::from(v2) << 6)
+                | u32::from(v3);
+            out.extend_from_slice(&[(word >> 16) as u8, (word >> 8) as u8, word as u8]);
+            rem = &rem[4..];
+        }
+        while let Some((&byte, rest)) = rem.split_first() {
+            rem = rest;
+            let value = DECODE[byte as usize];
+            if value < 64 {
+                if padding {
+                    return None;
+                }
+                buffer = buffer << 6 | u32::from(value);
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((buffer >> bits) as u8);
+                    buffer &= (1 << bits) - 1;
+                }
+                if bits == 0 && rem.len() >= 4 && DECODE[rem[0] as usize] < 64 {
+                    break;
+                }
+            } else if value == SPACE {
+                if bits == 0 && !padding && rem.len() >= 4 && DECODE[rem[0] as usize] < 64 {
+                    break;
+                }
+            } else if value == PAD {
+                padding = true;
+            } else {
+                return None;
+            }
         }
     }
     // Six leftover bits cannot end a byte.
     (bits < 6).then_some(out)
+}
+
+/// The bytes of base64 `text`, whitespace skipped and padding optional;
+/// `None` for any other character or a dangling one. O(n).
+pub(super) fn base64(text: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2;
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    base64_with(text, use_avx2)
 }
 
 /// The bytes of URI `text` with its percent-encoded octets decoded
