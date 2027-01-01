@@ -13,7 +13,10 @@
 //! file into a directory without a change of the link's directory; every file
 //! is checked by size and modification time, since a file overwritten in
 //! place leaves its directory's time alone, and only new or changed files
-//! are read. Directories and files are told apart by their status-change
+//! are read — except in package-managed directories under `/usr/share/`,
+//! where an unchanged directory keeps its previously indexed regular files
+//! without per-file stats (subdirectories and links are still walked and
+//! checked). Directories and files are told apart by their status-change
 //! times too, which the kernel moves with every change and no call sets,
 //! since a package store gives every one the same modification time.
 //!
@@ -860,11 +863,13 @@ pub(crate) fn walk(
             any(target_arch = "x86_64", target_arch = "aarch64")
         )))]
         let is_link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        let managed = super::in_managed_for_walk(&path);
         let mut stack = vec![Visit {
             path,
             look,
             place,
             is_link,
+            managed,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -899,6 +904,8 @@ struct Visit {
     place: Option<usize>,
     /// Whether the entry leading to this directory was a symlink.
     is_link: bool,
+    /// Whether this directory lies under `/usr/share/` (its links followed).
+    managed: bool,
     /// Parent directory descriptor for depth-1 `openat` (capped by `MAX_OPEN_DIRFDS`).
     #[cfg(all(
         target_os = "linux",
@@ -974,7 +981,13 @@ impl Walk<'_> {
     /// O(l) expected for the l bytes of its entries' paths, plus
     /// O(as for [`Walk::look_at`] and [`Walk::entry`]) for what it looks at.
     fn directory(&mut self, visit: Visit, mut watches: Option<&mut Watches>) -> Option<Vec<Visit>> {
-        let (path, look, mut place, is_link) = (visit.path, visit.look, visit.place, visit.is_link);
+        let (path, look, mut place, is_link, managed) = (
+            visit.path,
+            visit.look,
+            visit.place,
+            visit.is_link,
+            visit.managed,
+        );
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1043,23 +1056,34 @@ impl Walk<'_> {
             Some(new) => &new.entries,
             None => &self.old.directories[at?].entries,
         };
+        let dir_managed_unchanged = new.is_none()
+            && managed
+            && named.is_empty()
+            && at.is_some_and(|at| !is_constant(self.old.directories[at].ctime));
         let (mut below, files) = (Vec::new(), self.stats.indexed());
         // Joined with nothing, it ends in `/`.
         let dir = path.join("");
         for (name, kind) in entries.iter() {
             let old = (self.old).take_file(&mut old_files, dir.as_os_str(), name);
-            if look || named.contains(name) {
+            if dir_managed_unchanged
+                && kind == Kind::File
+                && let Some((old_at, old_path)) = old
+                && self.old.files[old_at].mtime != UNVERIFIED
+                && self.accept.is_none_or(|accept| accept(old_path))
+            {
+                self.keep(old_at);
+            } else if look || named.contains(name) {
                 let place = watches.as_deref_mut().zip(place);
                 #[cfg(all(
                     target_os = "linux",
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 ))]
-                let child = self.entry(&dir, name, kind, old, place, &mut dir_fd, depth);
+                let child = self.entry(&dir, name, kind, old, place, &mut dir_fd, depth, managed);
                 #[cfg(not(all(
                     target_os = "linux",
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )))]
-                let child = self.entry(&dir, name, kind, old, place);
+                let child = self.entry(&dir, name, kind, old, place, managed);
                 if let Some(visit) = child {
                     below.push(visit);
                 }
@@ -1068,11 +1092,17 @@ impl Walk<'_> {
                 // rejected here may be known as a root.
                 let path = dir.join(name);
                 if self.accept.is_none_or(|accept| accept(&path)) {
+                    let child_managed = if kind == Kind::Link {
+                        super::in_managed_for_walk(&path)
+                    } else {
+                        managed
+                    };
                     below.push(Visit {
                         path,
                         look,
                         place: None,
                         is_link: kind == Kind::Link,
+                        managed: child_managed,
                         #[cfg(all(
                             target_os = "linux",
                             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1264,6 +1294,7 @@ impl Walk<'_> {
         watched: Option<(&mut Watches, usize)>,
         dir_fd: &mut Option<Arc<linux_io::DirFd>>,
         depth: usize,
+        managed: bool,
     ) -> Option<Visit> {
         let joined;
         let path = match old {
@@ -1294,6 +1325,7 @@ impl Walk<'_> {
                 look: true,
                 place,
                 is_link: false,
+                managed,
                 parent_fd,
                 entry_name,
                 depth: depth + 1,
@@ -1423,6 +1455,7 @@ impl Walk<'_> {
             look: true,
             place,
             is_link: true,
+            managed: super::in_managed_for_walk(path),
             parent_fd: None,
             entry_name: None,
             depth: depth + 1,
@@ -1440,6 +1473,7 @@ impl Walk<'_> {
         kind: Kind,
         old: Option<(usize, &Path)>,
         watched: Option<(&mut Watches, usize)>,
+        managed: bool,
     ) -> Option<Visit> {
         let joined;
         let path = match old {
@@ -1487,6 +1521,11 @@ impl Walk<'_> {
             look: true,
             place,
             is_link: kind == Kind::Link,
+            managed: if kind == Kind::Link {
+                super::in_managed_for_walk(path)
+            } else {
+                managed
+            },
         })
     }
 
@@ -1725,5 +1764,11 @@ pub(crate) mod tests {
         /// Whether this thread's walks see the status-change times of a
         /// package store's image, which only root can mount.
         pub(crate) static IN_IMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+        /// Optional directory prefix treated as package-managed during
+        /// `scan::walk` on this thread, for unit testing `/usr/share/`
+        /// directory-only rescanning inside a temporary directory.
+        pub(crate) static MANAGED_PREFIX: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
     }
 }

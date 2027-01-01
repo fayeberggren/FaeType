@@ -6063,3 +6063,181 @@ fn rejects_crafted_look_basis_and_clean_edge_cases() {
     assert!(made.unwrap().success());
     clean_store.clean();
 }
+
+/// Restores `scan::tests::MANAGED_PREFIX` on drop.
+struct ManagedPrefix;
+
+impl ManagedPrefix {
+    fn set(path: &Path) -> ManagedPrefix {
+        let canonical = fs::canonicalize(path).unwrap();
+        scan::tests::MANAGED_PREFIX.with_borrow_mut(|slot| *slot = Some(canonical));
+        ManagedPrefix
+    }
+}
+
+impl Drop for ManagedPrefix {
+    fn drop(&mut self) {
+        scan::tests::MANAGED_PREFIX.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+/// Restores `watch::tests::LOOKED` on drop.
+struct LookedGuard;
+
+impl Drop for LookedGuard {
+    fn drop(&mut self) {
+        watch::tests::LOOKED.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+#[test]
+fn collection_ids_are_monotonic_and_unique() {
+    let root = TempDir::new("collection-ids");
+    let first = collection_of(&root, "", &[("a.ttf", font(&spec("Alpha", "a")))]);
+    let id1 = first.id();
+    drop(first);
+    let second = FontCollection::scan(options(root.path()));
+    let id2 = second.id();
+    assert!(id2 > id1, "expected {id2} > {id1}");
+    root.write("fonts/b.ttf", font(&spec("Beta", "b")));
+    let third = second.rescan().unwrap();
+    let id3 = third.id();
+    assert!(id3 > id2, "expected {id3} > {id2}");
+}
+
+#[test]
+fn families_returns_sorted_deduped_cached_display_names() {
+    // Empty collection returns `&[]` and caches the same slice pointer.
+    let empty_root = TempDir::new("families-empty");
+    fs::create_dir_all(empty_root.path().join("fonts")).unwrap();
+    let empty = collection_of(&empty_root, "", &[]);
+    assert_eq!(empty.families(), &[] as &[String]);
+    assert!(std::ptr::eq(empty.families(), empty.families()));
+
+    let root = TempDir::new("families");
+    let typographic = Spec {
+        family: "Beta Bold",
+        subfamily: "Bold",
+        typographic: Some("Beta"),
+        ..Spec::default()
+    };
+    let rejected = Spec {
+        family: "Rejected",
+        ..Spec::default()
+    };
+    let fonts = [
+        ("z.ttf", font(&spec("Zeta", "a"))),
+        ("b1.ttf", font(&spec("Beta", "a"))),
+        ("b2.ttf", font(&typographic)),
+        ("a.ttf", font(&spec("Alpha", "a"))),
+        ("r.ttf", font(&rejected)),
+    ];
+    let conf = "<selectfont><rejectfont><pattern>\
+                <patelt name=\"family\"><string>Rejected</string></patelt>\
+                </pattern></rejectfont></selectfont>";
+    let collection = collection_of(&root, conf, &fonts);
+    let first = collection.families();
+    assert_eq!(first, &["Alpha", "Beta", "Zeta"]);
+    let second = collection.families();
+    assert!(std::ptr::eq(first, second));
+}
+
+#[test]
+fn managed_directory_skips_file_stats_on_rescan_while_detecting_changes_and_links() {
+    let root = TempDir::new("managed-rescan");
+    let managed = root.path().join("share/fonts");
+    let sub = managed.join("sub");
+    let outside = root.path().join("outside");
+    let outside_sub = outside.join("dir");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&outside_sub).unwrap();
+
+    fs::write(managed.join("top.ttf"), font(&spec("Top", "a"))).unwrap();
+    fs::write(sub.join("nested.ttf"), font(&spec("Nested", "a"))).unwrap();
+    fs::write(outside.join("ext.ttf"), font(&spec("Ext", "a"))).unwrap();
+    fs::write(outside_sub.join("sub_ext.ttf"), font(&spec("SubExt", "a"))).unwrap();
+    std::os::unix::fs::symlink(outside.join("ext.ttf"), managed.join("link.ttf")).unwrap();
+    std::os::unix::fs::symlink(&outside_sub, managed.join("ext_dir")).unwrap();
+
+    let _managed = ManagedPrefix::set(&managed);
+    age(&managed);
+    age(&outside);
+
+    let first = FontCollection::scan(options(root.path()));
+    assert_eq!(first.families(), &["Ext", "Nested", "SubExt", "Top"]);
+
+    // Overwrite a regular file inside the unchanged managed directory: rescan
+    // must NOT stat regular files in the managed directory or notice the
+    // in-place overwrite.
+    fs::write(managed.join("top.ttf"), font(&spec("TopNew", "ab"))).unwrap();
+    let looked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+    let looked_ref = std::rc::Rc::clone(&looked);
+    let _looked_guard = LookedGuard;
+    watch::tests::LOOKED.with_borrow_mut(|slot| {
+        *slot = Some(Box::new(move |path| {
+            looked_ref.borrow_mut().push(path.to_owned());
+        }));
+    });
+    assert!(first.rescan().is_none());
+    let seen = looked.borrow().clone();
+    assert!(
+        !seen.contains(&managed.join("top.ttf")),
+        "managed file should not be stat'd: {seen:?}"
+    );
+    assert!(
+        !seen.contains(&sub.join("nested.ttf")),
+        "managed subdir file should not be stat'd: {seen:?}"
+    );
+    assert!(
+        seen.contains(&managed.join("link.ttf")),
+        "symlink in managed dir must still be stat'd: {seen:?}"
+    );
+    assert!(
+        seen.contains(&managed.join("ext_dir/sub_ext.ttf")),
+        "file under symlink to outside dir must still be stat'd: {seen:?}"
+    );
+    drop(_looked_guard);
+
+    // Overwriting the file behind the symlink to outside IS detected.
+    fs::write(outside.join("ext.ttf"), font(&spec("ExtUpdated", "ab"))).unwrap();
+    let second = first.rescan().unwrap();
+    assert!(second.families().contains(&"ExtUpdated".to_owned()));
+    assert!(!second.families().contains(&"Ext".to_owned()));
+
+    // Overwriting a file inside the symlinked outside directory IS detected.
+    age(&managed);
+    age(&outside);
+    let base = FontCollection::scan(options(root.path()));
+    fs::write(
+        outside_sub.join("sub_ext.ttf"),
+        font(&spec("SubExtUpdated", "ab")),
+    )
+    .unwrap();
+    let third = base.rescan().unwrap();
+    assert!(third.families().contains(&"SubExtUpdated".to_owned()));
+
+    // Adding, renaming, and removing a file inside the managed dir IS detected.
+    age(&managed);
+    age(&outside);
+    let base = FontCollection::scan(options(root.path()));
+    fs::write(managed.join("added.ttf"), font(&spec("Added", "a"))).unwrap();
+    let with_added = base.rescan().unwrap();
+    assert!(with_added.families().contains(&"Added".to_owned()));
+
+    age(&managed);
+    let base = FontCollection::scan(options(root.path()));
+    fs::rename(managed.join("added.ttf"), managed.join("renamed.ttf")).unwrap();
+    let renamed = base.rescan().unwrap();
+    assert!(
+        renamed
+            .faces()
+            .iter()
+            .any(|face| face.path().ends_with("renamed.ttf"))
+    );
+
+    age(&managed);
+    let base = FontCollection::scan(options(root.path()));
+    fs::remove_file(managed.join("renamed.ttf")).unwrap();
+    let removed = base.rescan().unwrap();
+    assert!(!removed.families().contains(&"Added".to_owned()));
+}

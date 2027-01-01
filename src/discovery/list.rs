@@ -42,6 +42,8 @@ pub(super) struct List {
     selected: Option<Vec<FaceRecord>>,
     config: OnceLock<Arc<Config>>,
     families: OnceLock<Families>,
+    /// Sorted, deduplicated display family names, computed on first call.
+    family_names: OnceLock<Vec<String>>,
     /// The faces that cover each page of code points.
     pages: OnceLock<Pages>,
 }
@@ -65,6 +67,7 @@ impl List {
             selected,
             config: OnceLock::new(),
             families: OnceLock::new(),
+            family_names: OnceLock::new(),
             pages: OnceLock::new(),
         }
     }
@@ -133,6 +136,24 @@ impl List {
     /// The faces by family name. O(as for [`Families::new`]) once.
     pub fn families(&self) -> &Families {
         self.families.get_or_init(|| Families::new(self.records()))
+    }
+
+    /// Sorted, deduplicated display family names of every kept face,
+    /// preferring the typographic family (name ID 16) over the legacy family
+    /// (name ID 1). Computed once on first call, allocating nothing when never
+    /// called. O(f log f) for f faces and their name bytes once; O(1)
+    /// thereafter.
+    pub fn family_names(&self) -> &[String] {
+        self.family_names.get_or_init(|| {
+            let mut names: Vec<&str> = self
+                .records()
+                .iter()
+                .filter_map(|face| face.typographic_family().or_else(|| face.family()))
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            names.into_iter().map(str::to_owned).collect()
+        })
     }
 
     /// The faces by the pages they cover. O(as for [`Pages::new`]) once.

@@ -40,7 +40,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use basis::Basis;
@@ -62,15 +62,38 @@ use watch::Watches;
 
 use crate::face::Face;
 
+/// Monotonic identifier source for [`FontCollection::id`]. Never reuses IDs.
+static NEXT_COLLECTION_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The directory whose fonts are mapped.
 const PACKAGE_MANAGED: &str = "/usr/share/";
+
+/// Whether `path`, its links followed, lies under `/usr/share/`.
+/// O(path length) plus the kernel's work.
+pub(super) fn in_package_managed(path: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|real| real.starts_with(PACKAGE_MANAGED))
+}
+
+/// Like [`in_package_managed`], honoring the test-only managed prefix hook
+/// during `scan::walk` so unit tests can exercise directory-only rescanning
+/// without touching `/usr/share/` or memory-mapping safety in `files.rs`.
+#[inline]
+pub(super) fn in_managed_for_walk(path: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(managed) = scan::tests::MANAGED_PREFIX.with_borrow(|p| {
+        p.as_ref()
+            .map(|prefix| fs::canonicalize(path).is_ok_and(|real| real.starts_with(prefix)))
+    }) {
+        return managed;
+    }
+    in_package_managed(path)
+}
 
 /// Whether the font at `path` may be mapped rather than read: it lies, its
 /// links followed, in a package-managed directory, on a target that maps
 /// files. O(path length) plus the kernel's work.
 pub(super) fn package_managed(path: &Path) -> bool {
-    cfg!(target_pointer_width = "64")
-        && fs::canonicalize(path).is_ok_and(|real| real.starts_with(PACKAGE_MANAGED))
+    cfg!(target_pointer_width = "64") && in_package_managed(path)
 }
 
 /// A face of a [`List`]: its place in [`List::records`].
@@ -281,6 +304,8 @@ fn scanned(
 /// The faces discovery found, and those loaded so far; `Send + Sync`, so a scan
 /// on any thread can hand it to others.
 pub struct FontCollection {
+    /// Monotonic identifier unique to this collection instance.
+    id: u64,
     options: Options,
     store: Option<Store>,
     /// What the cache rests on, where the collection came from there.
@@ -334,6 +359,7 @@ impl FontCollection {
             }
         };
         FontCollection {
+            id: NEXT_COLLECTION_ID.fetch_add(1, Ordering::Relaxed),
             store,
             basis,
             list,
@@ -350,9 +376,15 @@ impl FontCollection {
     /// changed. A directory or file modified within two seconds before a scan,
     /// or after it, is checked again on the next rescan because coarse
     /// timestamps can hide a write in the same moment, so a rescan can return a
-    /// new collection even when nothing changed since. O(d + f) stats for d
-    /// directories and f files, plus reading the configuration and new or
-    /// changed files. A [`Watcher`] looks only where something changed.
+    /// new collection even when nothing changed since. In package-managed
+    /// directories under `/usr/share/`, an unchanged directory (with settled
+    /// modification time and non-constant status-change time) keeps its
+    /// previously indexed regular files without per-file `stat` calls, so an
+    /// in-place overwrite there is noticed only once the directory changes;
+    /// subdirectories and links are still followed and checked. O(d + f) stats
+    /// for d directories and f files outside unchanged `/usr/share/` directories
+    /// (plus links), plus reading the configuration and new or changed files. A
+    /// [`Watcher`] looks only where something changed.
     pub fn rescan(&self) -> Option<FontCollection> {
         self.rescan_with(None)
     }
@@ -384,6 +416,7 @@ impl FontCollection {
         };
         let (new, report) = list::look(&self.options, self.store.as_ref(), before, watches)?;
         Some(FontCollection {
+            id: NEXT_COLLECTION_ID.fetch_add(1, Ordering::Relaxed),
             options: self.options.clone(),
             store: Store::new(&self.options),
             basis: None,
@@ -431,6 +464,13 @@ impl FontCollection {
         }
     }
 
+    /// Monotonic identifier unique to this [`FontCollection`] instance, never
+    /// reused after drop. O(1).
+    #[allow(dead_code)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The face of `record`, one of [`FontCollection::faces`], parsed on first
     /// use from its file's bytes, which the faces of one file share; `None` when
     /// the file cannot be read, has changed size or modification time since the
@@ -445,6 +485,16 @@ impl FontCollection {
     #[inline]
     pub fn faces(&self) -> &[FaceRecord] {
         self.list().records()
+    }
+
+    /// Sorted, deduplicated family names of every face `<selectfont>` keeps,
+    /// preferring the typographic family (name ID 16) over the legacy family
+    /// (name ID 1). Cached on the collection on first call, allocating nothing
+    /// when never called. O(f log f) for f faces and their name bytes once;
+    /// O(1) thereafter.
+    #[inline]
+    pub fn families(&self) -> &[String] {
+        self.list().family_names()
     }
 
     /// The faces of the family that has `name` among its names, in the order of
