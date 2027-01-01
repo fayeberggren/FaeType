@@ -317,16 +317,21 @@ impl Sample<'_> {
             return None;
         }
         let width = size.width as usize;
-        let first = *self.texels.get(top * width + left)?;
-        if *self.texels.get(top * width + right)? != first
-            || *self.texels.get(bottom * width + left)? != first
-            || *self.texels.get(bottom * width + right)? != first
-            || (right > left && *self.texels.get(top * width + left + 1)? != first)
+        let last = bottom.checked_mul(width)?.checked_add(right)?;
+        if last >= self.texels.len() {
+            return None;
+        }
+        let first = self.texels[top * width + left];
+        if (bottom > top || right - left > 1)
+            && (self.texels[top * width + right] != first
+                || self.texels[bottom * width + left] != first
+                || self.texels[last] != first
+                || (right > left && self.texels[top * width + left + 1] != first))
         {
             return None;
         }
         for row in top..=bottom {
-            let row = self.texels.get(row * width + left..=row * width + right)?;
+            let row = &self.texels[row * width + left..=row * width + right];
             let differs = |all, texel: &[u8; 4]| {
                 all | (u32::from_ne_bytes(*texel) ^ u32::from_ne_bytes(first))
             };
