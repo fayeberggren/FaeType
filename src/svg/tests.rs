@@ -1983,26 +1983,16 @@ fn decodes_base64_exhaustive_and_avx2_parity() {
         (bits < 6).then_some(out)
     }
 
-    #[cfg(target_arch = "x86_64")]
-    let has_avx2 = crate::simd::Kernel::supported()
-        .iter()
-        .any(|k| k.name() == "avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let has_avx2 = false;
+    let kernels = crate::simd::Kernel::supported();
 
     let check = |input: &[u8]| {
         let expected = reference(input);
-        assert_eq!(
-            image::base64_with(input, false),
-            expected,
-            "scalar mismatch on len={}",
-            input.len()
-        );
-        if has_avx2 {
+        for &kernel in &kernels {
             assert_eq!(
-                image::base64_with(input, true),
+                image::base64_with(input, kernel),
                 expected,
-                "avx2 mismatch on len={}",
+                "{} mismatch on len={}",
+                kernel.name(),
                 input.len()
             );
         }
@@ -2067,6 +2057,7 @@ fn decodes_base64_exhaustive_and_avx2_parity() {
         b"a==",
         b"abc==",
         b"aGVs= ",
+        b"aGVs= aaaa",
         b"aGVs =a",
         b"aGVs==a",
         b"ab c= ",

@@ -126,11 +126,19 @@ unsafe fn decode_avx2_run<'a>(mut rem: &'a [u8], out: &mut Vec<u8>) -> &'a [u8] 
     rem
 }
 
-/// Decodes base64 `text`, using the AVX2 fast path when `use_avx2` is true. O(n).
-pub(super) fn base64_with(text: &[u8], use_avx2: bool) -> Option<Vec<u8>> {
+/// Decodes base64 `text`, using the AVX2 fast path when `kernel` is
+/// [`crate::simd::Level::Avx2`]. O(n).
+pub(super) fn base64_with(text: &[u8], kernel: crate::simd::Kernel) -> Option<Vec<u8>> {
     if text.is_empty() {
         return Some(Vec::new());
     }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = kernel.level() == crate::simd::Level::Avx2;
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = {
+        let _ = kernel;
+        false
+    };
     let extra = if use_avx2 && text.len() >= 32 { 32 } else { 0 };
     let mut out = Vec::with_capacity((text.len() / 4).saturating_mul(3).saturating_add(extra));
     let mut rem = text;
@@ -142,8 +150,8 @@ pub(super) fn base64_with(text: &[u8], use_avx2: bool) -> Option<Vec<u8>> {
     while !rem.is_empty() {
         #[cfg(target_arch = "x86_64")]
         if use_avx2 && rem.len() >= 32 {
-            // SAFETY: callers pass `use_avx2 = true` only when `Level::Avx2`
-            // was detected on this CPU.
+            // SAFETY: `Kernel` only holds `Level::Avx2` after runtime AVX2
+            // detection (checked above via `kernel.level()`).
             rem = unsafe { decode_avx2_run(rem, &mut out) };
         }
         while rem.len() >= 4 {
@@ -196,11 +204,7 @@ pub(super) fn base64_with(text: &[u8], use_avx2: bool) -> Option<Vec<u8>> {
 /// The bytes of base64 `text`, whitespace skipped and padding optional;
 /// `None` for any other character or a dangling one. O(n).
 pub(super) fn base64(text: &[u8]) -> Option<Vec<u8>> {
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = crate::simd::Kernel::chosen().level() == crate::simd::Level::Avx2;
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2 = false;
-    base64_with(text, use_avx2)
+    base64_with(text, crate::simd::Kernel::chosen())
 }
 
 /// The bytes of URI `text` with its percent-encoded octets decoded
