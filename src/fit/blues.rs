@@ -10,8 +10,9 @@
 //! | `BlueScale` | Default 0,039625; a value that is not positive and finite takes the default; under 1 ÷ the tallest zone, so overshoots are suppressed only while every zone is under a pixel |
 //! | `BlueShift` | Default 7; at least 0 |
 //! | `BlueFuzz` | Default 1; at least 0, and at most (g − 1) ÷ 2 for the smallest gap g between zones, which must lie 2 × `BlueFuzz` + 1 apart |
+//! | `StdHW`, `StemSnapH` | Finite positive widths up to `limit`, at most 12 from `StemSnapH` plus `StdHW`, sorted ascending and deduplicated |
 
-use super::super::tables::cff::{HintValues, MAX_BLUE_VALUES, MAX_OTHER_BLUES};
+use super::super::tables::cff::{HintValues, MAX_BLUE_VALUES, MAX_OTHER_BLUES, MAX_STEM_SNAPS};
 use super::round;
 
 pub const DEFAULT_BLUE_SCALE: f32 = 0.039625;
@@ -34,13 +35,18 @@ impl Zone {
     }
 }
 
-/// A Private DICT's validated alignment zones, sorted by position.
+/// A Private DICT's validated alignment zones and horizontal stem snap
+/// widths, sorted by position and width respectively.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Blues {
     pub zones: Vec<Zone>,
     pub scale: f32,
     pub shift: f32,
     pub fuzz: f32,
+    /// Validated horizontal stem snap widths in font units (`StdHW` and
+    /// `StemSnapH`), finite, positive, clamped to `limit`, sorted ascending,
+    /// and deduplicated.
+    pub stem_snap_h: Vec<f32>,
 }
 
 impl Default for Blues {
@@ -50,13 +56,15 @@ impl Default for Blues {
             scale: DEFAULT_BLUE_SCALE,
             shift: DEFAULT_BLUE_SHIFT,
             fuzz: DEFAULT_BLUE_FUZZ,
+            stem_snap_h: Vec::new(),
         }
     }
 }
 
 impl Blues {
     /// `values` validated by the rules above, coordinates clamped to
-    /// ±`limit` font units. O(z log z) for z ≤ 12 zones.
+    /// ±`limit` font units. O(z log z + s log s) for z ≤ 12 zones and
+    /// s ≤ 13 stem snap widths.
     pub fn new(values: &HintValues, limit: f32) -> Blues {
         let mut zones = Vec::new();
         let pairs = |values: &[f32], max: usize| {
@@ -111,11 +119,26 @@ impl Blues {
         for pair in kept.windows(2) {
             fuzz = fuzz.min(((pair[1].low - pair[0].high - 1.0) / 2.0).max(0.0));
         }
+        let mut stem_snap_h = Vec::new();
+        for &w in values.stem_snap_h.iter().take(MAX_STEM_SNAPS) {
+            if w.is_finite() && w > 0.0 {
+                stem_snap_h.push(w.min(limit));
+            }
+        }
+        if let Some(hw) = values.std_hw.filter(|w| w.is_finite() && *w > 0.0) {
+            let hw = hw.min(limit);
+            if stem_snap_h.iter().all(|&s| (s - hw).abs() > 1e-4) {
+                stem_snap_h.push(hw);
+            }
+        }
+        stem_snap_h.sort_by(f32::total_cmp);
+        stem_snap_h.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
         Blues {
             zones: kept,
             scale,
             shift,
             fuzz,
+            stem_snap_h,
         }
     }
 

@@ -261,6 +261,7 @@ impl Globals {
             scale: blues::DEFAULT_BLUE_SCALE,
             shift: blues::DEFAULT_BLUE_SHIFT,
             fuzz: blues::DEFAULT_BLUE_FUZZ,
+            stem_snap_h: Vec::new(),
         };
         self.blues.get(font).unwrap_or(&NONE)
     }

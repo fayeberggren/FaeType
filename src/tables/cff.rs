@@ -112,6 +112,8 @@ pub mod op {
     pub const BLUE_SCALE: u16 = 1209;
     pub const BLUE_SHIFT: u16 = 1210;
     pub const BLUE_FUZZ: u16 = 1211;
+    pub const STD_HW: u16 = 10;
+    pub const STEM_SNAP_H: u16 = 1212;
     pub const CHARSET: u16 = 15;
     pub const ENCODING: u16 = 16;
     pub const CHAR_STRINGS: u16 = 17;
@@ -288,16 +290,18 @@ pub struct Private {
     pub dict: Option<(u32, u32)>,
 }
 
-/// The most values of `BlueValues` and of `OtherBlues` kept: 7 and 5
-/// pairs (Adobe Type 1 Font Format, sections 5.3 and 5.4, to which TN
-/// 5176's Private DICT refers).
+/// The most values of `BlueValues`, `OtherBlues`, and `StemSnapH` kept:
+/// 7 and 5 pairs and 12 stem widths (Adobe Type 1 Font Format, sections
+/// 5.3, 5.4, and 5.10, to which TN 5176's Private DICT refers).
 pub const MAX_BLUE_VALUES: usize = 14;
 pub const MAX_OTHER_BLUES: usize = 10;
+pub const MAX_STEM_SNAPS: usize = 12;
 
-/// The alignment-zone fields of a Private DICT (TN 5176, table 23) at an
-/// instance, as stored: the delta-encoded arrays decoded into absolute
-/// values, at most [`MAX_BLUE_VALUES`] and [`MAX_OTHER_BLUES`] of them,
-/// and the numbers when present. Grid fitting validates them.
+/// The alignment-zone and horizontal stem-width fields of a Private DICT
+/// (TN 5176, table 23) at an instance, as stored: the delta-encoded arrays
+/// decoded into absolute values, at most [`MAX_BLUE_VALUES`],
+/// [`MAX_OTHER_BLUES`], and [`MAX_STEM_SNAPS`] of them, and the numbers
+/// when present. Grid fitting validates them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HintValues {
     pub blue_values: Vec<f32>,
@@ -305,6 +309,8 @@ pub struct HintValues {
     pub blue_scale: Option<f32>,
     pub blue_shift: Option<f32>,
     pub blue_fuzz: Option<f32>,
+    pub std_hw: Option<f32>,
+    pub stem_snap_h: Vec<f32>,
 }
 
 /// The absolute values of the delta array `operands`, at most `limit`.
@@ -553,6 +559,8 @@ impl Cff {
                 op::BLUE_SCALE => values.blue_scale = first()?,
                 op::BLUE_SHIFT => values.blue_shift = first()?,
                 op::BLUE_FUZZ => values.blue_fuzz = first()?,
+                op::STD_HW => values.std_hw = first()?,
+                op::STEM_SNAP_H => values.stem_snap_h = deltas(&all()?, MAX_STEM_SNAPS),
                 _ => {}
             }
         }

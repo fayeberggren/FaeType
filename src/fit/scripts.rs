@@ -403,7 +403,7 @@ pub const REFERENCES: &[Characters] = &[
             // Top of small letters.
             zone(true, false, "αειοπστω"),
             // Bottom of small letters.
-            zone(false, false, "αειοπστω"),
+            zone(false, false, "αειοπστωκν"),
             // Bottom of descenders of small letters.
             zone(false, false, "βγημρφχψ"),
         ],
@@ -816,21 +816,48 @@ pub const REFERENCES: &[Characters] = &[
             zone(false, false, "𐺂𐺃𐺕𐺛𐺜𐺝𐺨"),
         ],
     },
-    // CJK ideographs, kana, bopomofo, and hangul.
+    // CJK ideographs and bopomofo.
     Characters {
-        scripts: &[
-            Script::Han,
-            Script::Hiragana,
-            Script::Katakana,
-            Script::Bopomofo,
-            Script::Hangul,
-        ],
-        standard: "田",
+        scripts: &[Script::Han, Script::Bopomofo],
+        standard: "田王三工正五",
         zones: &[
             // Top of ideographs.
             zone(true, true, "王三工正五百言目"),
             // Bottom of ideographs.
             zone(false, true, "王三工正五旦且皿"),
+        ],
+    },
+    // Hangul.
+    Characters {
+        scripts: &[Script::Hangul],
+        standard: "미음국명한글",
+        zones: &[
+            // Top of syllables.
+            zone(true, false, "가나다라마바사아자차카타파하한글미음"),
+            // Bottom of syllables.
+            zone(false, false, "가나다라마바사아자차카타파하한글미음"),
+        ],
+    },
+    // Hiragana.
+    Characters {
+        scripts: &[Script::Hiragana],
+        standard: "てこにえきさす",
+        zones: &[
+            // Top of kana.
+            zone(true, false, "てこにえきさすせそなぬねはひふまみめも"),
+            // Bottom of kana.
+            zone(false, false, "てこにえきさすせそなぬねはひふまみめも"),
+        ],
+    },
+    // Katakana.
+    Characters {
+        scripts: &[Script::Katakana],
+        standard: "エニロユヨコヒ",
+        zones: &[
+            // Top of kana.
+            zone(true, false, "エニロユヨコヒモキサテチトナヌネ"),
+            // Bottom of kana.
+            zone(false, false, "エニロユヨコヒモキサテチトナヌネ"),
         ],
     },
 ];

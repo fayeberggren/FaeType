@@ -35,7 +35,7 @@ use crate::fit::Mode;
 
 /// The strike format, in the directory name and the header; a change to
 /// what a file holds increments it.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 const MAGIC: &[u8; 4] = b"FTst";
 
