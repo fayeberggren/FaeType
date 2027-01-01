@@ -1167,3 +1167,79 @@ fn place_free_unary_evaluates_all_four_floor_ceil_anchors() {
         "expected (1.0, 4.40), got ({fl}, {fh})"
     );
 }
+
+#[test]
+fn both_blue_preserves_optical_stroke_and_baseline() {
+    // Thin stroke (0.38 px) with both edges mapped to 0.0 keeps width 0.38 at baseline 0.0.
+    let (thin, _, bl, bh) = super::place_both_blue(0.05, 0.43, 0.38, 0.38, false, 0.0, 0.0);
+    assert_eq!(thin, (0.0, 0.38));
+    assert_eq!((bl, bh), (Some(0.0), None));
+    // Light stroke (0.60 px) spanning zones 0 and 1 keeps optical width 0.60 (never bloated to 1.0).
+    let (light, _, bl, bh) = super::place_both_blue(0.05, 0.65, 0.60, 0.60, false, 0.0, 1.0);
+    assert!((light.1 - light.0 - 0.60).abs() < 1e-5);
+    assert!(bl.is_some() || bh.is_some());
+    // Medium stroke (1.40 px) spanning zones 0 and 1 keeps optical width 1.40 (never crushed to 1.0).
+    let (med, _, bl, bh) = super::place_both_blue(0.05, 1.45, 1.40, 1.40, false, 0.0, 1.0);
+    assert!((med.1 - med.0 - 1.40).abs() < 1e-5);
+    assert!(bl.is_some() || bh.is_some());
+    // Tall body span (4.50 px, 0.50 / 4.50 = 11.1% <= 15%) pins both zones 0 and 5.
+    let (body, du, bl, bh) = super::place_both_blue(0.05, 4.55, 4.50, 4.50, false, 0.0, 5.0);
+    assert_eq!(body, (0.0, 5.0));
+    assert!(du.is_infinite() && bl.is_none() && bh.is_none());
+}
+
+#[test]
+fn overshoot_suppressed_zone_rounds_optical_midpoint() {
+    let style = super::globals::Style {
+        zones: vec![
+            super::globals::Zone {
+                top: false,
+                reference: 0.0,
+                overshoot: -12.0,
+            },
+            super::globals::Zone {
+                top: true,
+                reference: 496.0,
+                overshoot: 508.0,
+            },
+        ],
+        standard: None,
+        reach: 25.0,
+    };
+    let scaled = style.scaled(0.011);
+    assert_eq!(scaled.place(0.0, false, false), Some(0.0));
+    // Midpoint 502 * 0.011 = 5.522 -> 6.0 (whereas raw reference 496 * 0.011 = 5.456 -> 5.0).
+    assert_eq!(scaled.place(496.0, true, false), Some(6.0));
+    let blues = Blues::new(&values(&[-12.0, 0.0, 496.0, 508.0], &[]), 1000.0);
+    assert_eq!(blues.place(0.0, false, 0.011), Some(0.0));
+    assert_eq!(blues.place(496.0, true, 0.011), Some(6.0));
+}
+
+#[test]
+fn pixel_row_contrast_separates_bleeding_and_adjacent_stems() {
+    // Same-row fractional bleed costs strictly more than adjacent rows with an empty gap.
+    let bleed = super::pair_cost(0.8, 1.3, 0.4, 0.8, 0.9, 1.3);
+    let adj = super::pair_cost(0.8, 1.3, 0.5, 0.9, 1.1, 1.5);
+    let sep = super::pair_cost(0.8, 1.3, 0.0, 0.4, 2.0, 2.4);
+    assert!(bleed > adj, "bleed={bleed} should exceed adj={adj}");
+    assert!(adj > sep, "adj={adj} should exceed sep={sep}");
+    // Mixed thick/thin stem pair with zero empty row costs more than separated rows.
+    let mixed_tight = super::pair_cost(1.0, 1.6, 0.0, 1.0, 1.0, 1.4);
+    let mixed_open = super::pair_cost(1.0, 1.6, 0.0, 1.0, 2.0, 2.4);
+    assert!(
+        mixed_tight > mixed_open,
+        "mixed_tight={mixed_tight} should exceed mixed_open={mixed_open}"
+    );
+}
+
+#[test]
+fn row_contrast_cost_clamps_thin_stems_and_orders_bleed() {
+    // Thin stem [1.5, 1.8] clamped to 0.30 (<= 0.35) against [2.0, 3.0] must cost 0.0.
+    assert_eq!(super::row_contrast_cost(0.5, 0.2, 1.5, 1.8, 2.0, 3.0), 0.0);
+    // Same-row bleed (k < c_a) > adjacent sub-pixel rows > separated rows (0.0).
+    let bleed = super::row_contrast_cost(0.5, 0.1, 0.4, 0.8, 0.9, 1.3);
+    let adj = super::row_contrast_cost(0.5, 0.2, 0.5, 0.9, 1.1, 1.5);
+    let sep = super::row_contrast_cost(0.5, 1.6, 0.0, 0.4, 2.0, 2.4);
+    assert!(bleed > adj, "bleed={bleed} should exceed adj={adj}");
+    assert!(adj > sep && sep == 0.0, "adj={adj}, sep={sep}");
+}

@@ -746,12 +746,20 @@ Stems use a unified `DeadZone(0.15)` optical-width rule across both engines:
 sub-pixel stems keep their exact width, stems at least 1 px wide snap to an
 integer when within 0,15 px of one (otherwise keeping exact optical width), and
 one-edge-anchored stems pick the grid edge minimising midpoint displacement.
-Placed single blue edges and CFF `-20`/`-21`/`0` edge hints enter the stem
-solver as 0-width fixed barriers so dots and marks stay separated from stems. A
-single-pass optimality certificate places non-conflicting stems directly; on
-conflicts, a cold two-sided 1D Viterbi DP (or co-active DAG solver for
-overlapping multi-mask CFF stems) balances midpoint displacement, width
-fidelity, gap preservation, and counter survival.
+When both edges of a stem lie in alignment zones, both stay pinned only if the
+zone span is at least `min(raw_w, 1 px)` and within `max(0,15 px, 15 %)` of the
+optical target width; otherwise the stem anchors to whichever zone minimises
+midpoint displacement (ties to the lower zone). While overshoot is suppressed,
+non-zero alignment zones round their optical midpoint (`0,5 × (flat + overshoot)`)
+and baseline `0` stays pinned at `0`. Placed single blue edges and CFF
+`-20`/`-21`/`0` edge hints enter the stem solver as 0-width fixed barriers so
+dots and marks stay separated from stems. A single-pass optimality certificate
+places non-conflicting stems directly (including exact pixel-row
+counter-contrast cost); on conflicts, a cold two-sided 1D Viterbi DP (or
+co-active DAG solver for overlapping multi-mask CFF stems) balances midpoint
+displacement, width fidelity, gap preservation, counter survival, and pixel-row
+counter contrast (penalising same-row fractional bleed, adjacent sub-pixel
+rows, and heavy ink facing an occupied row with no empty row between them).
 
 With stem hints, a point keeps its proportion between the nearest edges of the
 stems active where it is drawn, and one past the outermost edge moves with it;
