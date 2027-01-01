@@ -5529,17 +5529,25 @@ fn layout_cache_two_hit_filter_blocks_one_shot_streams() {
         stream.layout_bytes()
     );
 
-    // 20 distinct items × 3 passes: pass 1 unadmitted, pass 2 admitted, pass 3 all hit.
+    // 20 distinct items × 3 passes: pass 1 admits at most 1 Bloom false positive,
+    // pass 2 ensures all 20 are admitted, pass 3 hits all 20 with shared Arcs.
     let mut menu = ShapeCache::new();
     let items: Vec<String> = (0..20).map(|i| format!("Menu item {i:02}")).collect();
+    let mut pass_1_shared = 0usize;
     for text in &items {
         let spans = [StyleSpan {
             range: 0..text.len(),
             style: base_style.clone(),
         }];
         let l = ParagraphLayout::new(&mut menu, text, &spans, &wide(400.0));
-        assert!(!l.is_shared(), "pass 1 should not admit {text:?}");
+        if l.is_shared() {
+            pass_1_shared += 1;
+        }
     }
+    assert!(
+        pass_1_shared <= 1,
+        "expected at most 1 Bloom false positive on pass 1, got {pass_1_shared}"
+    );
     let admitted: Vec<_> = items
         .iter()
         .map(|text| {

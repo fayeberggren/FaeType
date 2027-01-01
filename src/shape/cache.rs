@@ -284,25 +284,35 @@ impl ShapeCache {
         if self.first_layout_hash == nonzero {
             return Err((hash, true));
         }
+        self.init_layout_doorkeeper(self.first_layout_hash, nonzero);
+        Err((hash, false))
+    }
+
+    /// Lazily allocates [`LayoutCache`] with its 2 KiB Bloom doorkeeper on the 2nd distinct
+    /// layout, outlined so the temporary stack frame never bloats hot callers. O(slots) worst-case.
+    #[cold]
+    #[inline(never)]
+    fn init_layout_doorkeeper(&mut self, first: u64, second: u64) {
         let overhead = LayoutCache::overhead_for(0);
         if overhead > LAYOUT_BUDGET || self.frame(0) + overhead > BUDGET {
-            return Err((hash, false));
+            return;
         }
         while self.frame(0) + self.held + overhead > BUDGET {
             if !self.evict_one_run() {
-                return Err((hash, false));
+                return;
             }
         }
         let mut lc = Box::new(LayoutCache::new());
-        lc.doorkeeper_mark_only(self.first_layout_hash);
-        lc.doorkeeper_mark_only(nonzero);
+        lc.doorkeeper_mark_only(first);
+        lc.doorkeeper_mark_only(second);
         self.layouts = Some(lc);
-        Err((hash, false))
     }
 
     /// Inserts a cached layout using a precomputed `hash` while enforcing
     /// `layout_bytes <= LAYOUT_BUDGET` and `self.bytes() <= BUDGET`.
     /// Returns `true` if the layout was inserted. O(slots) worst-case eviction.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn insert_layout(
         &mut self,
         hash: u64,

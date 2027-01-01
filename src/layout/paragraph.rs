@@ -1106,45 +1106,56 @@ impl ParagraphLayout {
             layout.again(&mut m, cache);
         }
         if admit && layout.lines.len() <= MAX_CACHED_LINES {
-            let line_count = layout.lines.len();
-            let bodies_limit = (text.len().saturating_mul(48) + line_count.saturating_mul(384))
-                .min(MAX_LINE_BODIES_BUDGET);
-            let extra_spans = (!prose_matches_input(&layout.prose, spans)).then(|| spans.into());
-            let entry_bytes = layout_base_bytes(
-                &layout.prose,
-                &layout.lines,
-                extra_spans.as_deref(),
-                line_count,
-            )
-            .saturating_add(bodies_limit);
-            let max_width = layout.max_width;
-            let content_width = layout.content_width;
-            let mode = layout.mode;
-            let align = layout.align;
-            let mut created_bodies = None;
-            let inserted = cache.insert_layout(hash, entry_bytes, || {
-                let line_bodies = Arc::new(LineBodies::new(line_count, bodies_limit));
-                created_bodies = Some(Arc::clone(&line_bodies));
-                LayoutEntry {
-                    hash,
-                    accounted_bytes: entry_bytes,
-                    style: norm,
-                    prose: layout.prose.share(empty_prose()),
-                    extra_spans,
-                    lines: layout.lines.share(Vec::new()),
-                    machine: Arc::clone(&layout.machine),
-                    line_bodies,
-                    max_width,
-                    content_width,
-                    mode,
-                    align,
-                }
-            });
-            if inserted {
-                layout.line_bodies = created_bodies;
-            }
+            layout.admit_layout(cache, hash, text, spans, norm);
         }
         layout
+    }
+
+    /// Admits `self` into `cache`'s [`LayoutCache`], outlined so admission setup never bloats
+    /// one-shot callers. O(spans) plus [`ShapeCache::insert_layout`].
+    #[cold]
+    #[inline(never)]
+    fn admit_layout(
+        &mut self,
+        cache: &mut ShapeCache,
+        hash: u64,
+        text: &str,
+        spans: &[StyleSpan],
+        norm: NormParagraphStyle,
+    ) {
+        let line_count = self.lines.len();
+        let bodies_limit = (text.len().saturating_mul(48) + line_count.saturating_mul(384))
+            .min(MAX_LINE_BODIES_BUDGET);
+        let extra_spans = (!prose_matches_input(&self.prose, spans)).then(|| spans.into());
+        let entry_bytes =
+            layout_base_bytes(&self.prose, &self.lines, extra_spans.as_deref(), line_count)
+                .saturating_add(bodies_limit);
+        let max_width = self.max_width;
+        let content_width = self.content_width;
+        let mode = self.mode;
+        let align = self.align;
+        let mut created_bodies = None;
+        let inserted = cache.insert_layout(hash, entry_bytes, || {
+            let line_bodies = Arc::new(LineBodies::new(line_count, bodies_limit));
+            created_bodies = Some(Arc::clone(&line_bodies));
+            LayoutEntry {
+                hash,
+                accounted_bytes: entry_bytes,
+                style: norm,
+                prose: self.prose.share(empty_prose()),
+                extra_spans,
+                lines: self.lines.share(Vec::new()),
+                machine: Arc::clone(&self.machine),
+                line_bodies,
+                max_width,
+                content_width,
+                mode,
+                align,
+            }
+        });
+        if inserted {
+            self.line_bodies = created_bodies;
+        }
     }
 
     fn fit(&mut self, max_width: f32) {
@@ -1974,23 +1985,14 @@ impl ParagraphLayout {
     /// The lines from the one at the height `y` on. O(log lines), and O(bytes) for each.
     pub fn lines_from(&self, y: f32) -> impl Iterator<Item = Line<'_>> {
         let width = self.width();
-        (self.line_at(y)..self.lines.len()).map(move |nr| self.line_at_index(nr, width))
+        let lines: &[Break] = &self.lines;
+        let first = line_at_slice(lines, self.mode, y);
+        (first..lines.len()).map(move |nr| self.line_at_index(nr, width))
     }
 
     /// The line at the height `y`, or the nearest one, which for no number is the last. O(log lines).
     fn line_at(&self, y: f32) -> usize {
-        use std::cmp::Ordering;
-        let above = |line: &Break| match self.mode {
-            WritingMode::VerticalLr => !matches!(
-                ((self.bottom() - line.bottom) as f32).partial_cmp(&y),
-                Some(Ordering::Less | Ordering::Equal)
-            ),
-            _ => !matches!(
-                (line.bottom as f32).partial_cmp(&y),
-                Some(Ordering::Greater)
-            ),
-        };
-        self.lines.partition_point(above).min(self.lines.len() - 1)
+        line_at_slice(&self.lines, self.mode, y)
     }
 
     /// Whether the line `nr` is to be as wide as the layout.
@@ -2732,6 +2734,24 @@ const MARKED: &str = "a paragraph that was laid out has the marks that it needs"
 
 fn height([ascent, descent, line_gap]: [f32; 3]) -> f32 {
     on_grid(ascent + descent + line_gap)
+}
+
+/// The line index in `lines` at height `y`, or the last line for non-finite/past-end `y`.
+/// O(log lines).
+fn line_at_slice(lines: &[Break], mode: WritingMode, y: f32) -> usize {
+    use std::cmp::Ordering;
+    let bottom = lines.last().map_or(0.0, |line| line.bottom);
+    let above = |line: &Break| match mode {
+        WritingMode::VerticalLr => !matches!(
+            ((bottom - line.bottom) as f32).partial_cmp(&y),
+            Some(Ordering::Less | Ordering::Equal)
+        ),
+        _ => !matches!(
+            (line.bottom as f32).partial_cmp(&y),
+            Some(Ordering::Greater)
+        ),
+    };
+    lines.partition_point(above).min(lines.len() - 1)
 }
 
 /// Returns the first index `m` in `start..px.len()` with `px[m] > goal`, or `px.len()` if none,
