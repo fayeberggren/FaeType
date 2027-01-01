@@ -6,7 +6,7 @@
 //!
 //! # What holds for every run
 //!
-//! [`shape`] can't fail: any face, text and features give a result. The same
+//! [`shape`] (and [`shape_into`]) can't fail: any face, text and features give a result. The same
 //! arguments give the same one on every thread, whatever was shaped before.
 //! Only a run that spends its work may come out otherwise (W5 of `engine.md`).
 //!
@@ -72,7 +72,7 @@ use std::sync::OnceLock;
 pub use self::cache::{BUDGET, ShapeCache};
 pub use self::read::is_default_ignorable;
 pub(crate) use self::run::{Kept, shape_direct, shape_units};
-pub use self::run::{ShapedRun, shape, shape_holding};
+pub use self::run::{ShapedRun, shape, shape_holding, shape_into};
 pub(crate) use self::script::joining::joins;
 pub(crate) use self::tags::digits_without_letters;
 pub use self::tags::{native_direction, own_shaper, script_tags};

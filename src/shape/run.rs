@@ -9,7 +9,7 @@ use super::apple::leave;
 use super::beside::beside;
 use super::held::Held;
 use super::kern::kern;
-use super::pieces::{Pieces, put_together, put_together_read, recipe_pieceable};
+use super::pieces::{Pieces, put_together_into, put_together_read_into, recipe_pieceable};
 use super::position::{place, settle};
 use super::read::read;
 use super::recipe::{DEFAULT, HEBREW, Question, records, shaped};
@@ -42,29 +42,43 @@ pub struct ShapedRun {
 /// begin at them), but for what the rules of the font cost, which
 /// the run's budget bounds (`engine.md`, 13).
 pub fn shape(instance: &FaceInstance, run: &Run, features: &[Feature]) -> ShapedRun {
+    let mut glyphs = Vec::new();
+    let units_per_em = shape_into(instance, run, features, &mut glyphs);
+    ShapedRun {
+        glyphs,
+        units_per_em,
+    }
+}
+
+/// Shapes `run` with the caller's `features` into `out`, reusing `out`'s allocation when its
+/// capacity suffices.
+///
+/// Clears `out`, writes the shaped glyphs in visual page order, and returns `units_per_em`.
+/// Provides the same guarantees, determinism, and time complexity as [`shape`]:
+/// O(characters × lookups that can begin at them), bounded by the run's work budget
+/// (`engine.md`, 13).
+pub fn shape_into(
+    instance: &FaceInstance,
+    run: &Run,
+    features: &[Feature],
+    out: &mut Vec<ShapedGlyph>,
+) -> u16 {
+    out.clear();
     let text = run.text.get(run.range.clone()).unwrap_or("");
     let face = instance.face();
     if text.is_empty() {
-        return ShapedRun {
-            glyphs: Vec::new(),
-            units_per_em: face.units_per_em(),
-        };
+        return face.units_per_em();
     }
     let kept = face.shaping();
     if kept.settled.load(Ordering::Relaxed) {
-        if let Some(glyphs) = kept.try_read_shape(instance, run, features) {
-            return ShapedRun {
-                glyphs,
-                units_per_em: face.units_per_em(),
-            };
+        if kept.try_read_shape_into(instance, run, features, out) {
+            return face.units_per_em();
         }
         kept.settled.store(false, Ordering::Relaxed);
     }
     let work = Work::of_run(text.chars().count());
-    ShapedRun {
-        glyphs: kept.shape(instance, run, features, &work),
-        units_per_em: face.units_per_em(),
-    }
+    kept.shape_into(instance, run, features, &work, out);
+    face.units_per_em()
 }
 
 /// As [`shape`], but keeping at most `most` bytes of what the run learns of the
@@ -623,45 +637,50 @@ impl Kept {
         }
     }
 
-    /// Read-lock fast path for warm settled runs. O(characters + glyphs) on hit,
-    /// O(features + coords + language) on miss.
-    fn try_read_shape(
+    /// Read-lock fast path for warm settled runs, writing into `out`.
+    /// O(characters + glyphs) on hit, O(features + coords + language) on miss.
+    fn try_read_shape_into(
         &self,
         instance: &FaceInstance,
         run: &Run,
         features: &[Feature],
-    ) -> Option<Vec<ShapedGlyph>> {
+        out: &mut Vec<ShapedGlyph>,
+    ) -> bool {
         let inner = read_lock(&self.inner);
-        let slot = inner.settled.as_ref()?;
+        let Some(slot) = inner.settled.as_ref() else {
+            return false;
+        };
         if slot.script != run.script || slot.directions[0] != run.direction {
-            return None;
+            return false;
         }
         if slot.features_empty {
             if !features.is_empty() {
-                return None;
+                return false;
             }
         } else if !features.iter().all(|f| f.range.is_none()) || *slot.features != *features {
-            return None;
+            return false;
         }
         if !slot.lang_matches(run.language) || !slot.size.is_none_or(|s| s == run.size) {
-            return None;
+            return false;
         }
         if slot.coords_empty {
             if !instance.coords().is_empty() {
-                return None;
+                return false;
             }
         } else if *slot.coords != *instance.coords() {
-            return None;
+            return false;
         }
         if slot.directions[1] != shaped(run) {
-            return None;
+            return false;
         }
         if !slot.no_feature_variations && slot.records != records(instance) {
-            return None;
+            return false;
         }
         let entry = &inner.entries[slot.entry];
         let its = &entry.boxes.at_rest[slot.at_rest];
-        let pieces = its.learnt.pieces.as_deref()?;
+        let Some(pieces) = its.learnt.pieces.as_deref() else {
+            return false;
+        };
         let asked = Asked {
             instance,
             run,
@@ -670,27 +689,35 @@ impl Kept {
         };
         let work = Work::of_run(run.range.len());
         let probe = work.share();
-        put_together_read(&asked, &probe, pieces)
+        put_together_read_into(&asked, &probe, pieces, out)
     }
 
-    /// The glyphs of `run`, whose text has characters: put together from what is
-    /// learnt of its text, or else from the lookups.
-    fn shape(
+    /// Writes the glyphs of `run`, whose text has characters, into `out`: put together from what
+    /// is learnt of its text, or else from the lookups. O(characters + glyphs) on piece hits,
+    /// else O(characters × lookups that can begin at them).
+    fn shape_into(
         &self,
         instance: &FaceInstance,
         run: &Run,
         features: &[Feature],
         work: &Work,
-    ) -> Vec<ShapedGlyph> {
+        out: &mut Vec<ShapedGlyph>,
+    ) {
         let learning = work.share();
         let share = learning.left();
         self.with_learnt(instance, run, features, true, |asked, learnt| {
-            put_together(asked, features, &learning, learnt).unwrap_or_else(|| {
+            if !put_together_into(asked, features, &learning, learnt, out) {
                 // What went into learning is part of the run's work.
                 work.pass(share - learning.left());
-                asked.with_job(features, work, learnt, from_text_to_page)
-            })
-        })
+                let glyphs = asked.with_job(features, work, learnt, from_text_to_page);
+                if out.capacity() >= glyphs.len() {
+                    out.clear();
+                    out.extend_from_slice(&glyphs);
+                } else {
+                    *out = glyphs;
+                }
+            }
+        });
     }
 
     /// Calls `then` with a job for `run`, whose text has characters.
@@ -1122,5 +1149,310 @@ mod tests {
                 assert!(ordered, "{path:?} {run:?} {glyphs:?}");
             }
         }
+    }
+
+    fn load_fixture(rel: &str) -> FaceInstance {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/shaping")
+            .join(rel);
+        let data = fs::read(path).unwrap();
+        let face = Arc::new(Face::parse(Cow::Owned(data), 0).unwrap());
+        FaceInstance::new(face, &[])
+    }
+
+    fn sentinel_glyph() -> ShapedGlyph {
+        ShapedGlyph {
+            glyph: 0xDEAD,
+            cluster: 0xBEEF,
+            x_advance: -999,
+            y_advance: -888,
+            x_offset: 777,
+            y_offset: 666,
+            unsafe_to_break: true,
+        }
+    }
+
+    fn dirty_out(cap: usize) -> Vec<ShapedGlyph> {
+        let mut out = Vec::with_capacity(cap);
+        out.resize(cap.min(8), sentinel_glyph());
+        out
+    }
+
+    #[test]
+    fn shape_into_matches_shape_and_clears_dirty_out() {
+        let latin = FaceInstance::new(bundled()[2].clone(), &[]);
+        let hebrew = load_fixture("apple/fonts/select-hebrew-gpos.ttf");
+        let arabic = load_fixture("letters/fonts/forms-arabic.ttf");
+        let deva = load_fixture("letters/fonts/indic-deva-new.ttf");
+        let vert = load_fixture("vertical/fonts/metrics.ttf");
+        let ranged = load_fixture("engine/fonts/ranges.ttf");
+
+        let hebrew_long = "\u{05D0}\u{05D1}".repeat(20);
+        assert!(hebrew_long.len() > 64);
+
+        let cases: Vec<(&FaceInstance, Run<'_>, Vec<Feature>)> = vec![
+            (&latin, run("AVATAR office To. We"), vec![]),
+            (
+                &hebrew,
+                Run {
+                    text: "\u{05D0}\u{05D1}",
+                    range: 0..4,
+                    script: Script::Hebrew,
+                    language: "",
+                    direction: Direction::RightToLeft,
+                    size: 16,
+                },
+                vec![],
+            ),
+            (
+                &hebrew,
+                Run {
+                    text: &hebrew_long,
+                    range: 0..hebrew_long.len(),
+                    script: Script::Hebrew,
+                    language: "",
+                    direction: Direction::RightToLeft,
+                    size: 16,
+                },
+                vec![],
+            ),
+            (
+                &arabic,
+                Run {
+                    text: "\u{0628}\u{0627}\u{0628}\u{0631}\u{0628}",
+                    range: 0..10,
+                    script: Script::Arabic,
+                    language: "",
+                    direction: Direction::RightToLeft,
+                    size: 16,
+                },
+                vec![],
+            ),
+            (
+                &deva,
+                Run {
+                    text: "\u{0930}\u{094D}\u{0915}\u{0941}\u{094D}",
+                    range: 0..15,
+                    script: Script::Devanagari,
+                    language: "",
+                    direction: Direction::LeftToRight,
+                    size: 16,
+                },
+                vec![],
+            ),
+            (
+                &latin,
+                Run {
+                    text: "\u{0E01}\u{0E33}\u{0E01}\u{0E38}",
+                    range: 0..12,
+                    script: Script::Thai,
+                    language: "",
+                    direction: Direction::LeftToRight,
+                    size: 16,
+                },
+                vec![],
+            ),
+            (
+                &vert,
+                Run {
+                    text: "ab",
+                    range: 0..2,
+                    script: Script::Latin,
+                    language: "",
+                    direction: Direction::TopToBottom,
+                    size: 16,
+                },
+                vec![],
+            ),
+            (
+                &vert,
+                Run {
+                    text: "ab",
+                    range: 0..2,
+                    script: Script::Latin,
+                    language: "",
+                    direction: Direction::BottomToTop,
+                    size: 16,
+                },
+                vec![],
+            ),
+            (
+                &ranged,
+                run("abcd"),
+                vec![Feature {
+                    tag: Tag::new(b"liga"),
+                    value: 1,
+                    range: Some(1..3),
+                }],
+            ),
+            // Empty, out-of-bounds, and mid-char UTF-8 boundary ranges.
+            (
+                &latin,
+                Run {
+                    range: 2..2,
+                    ..run("abcd")
+                },
+                vec![],
+            ),
+            (
+                &latin,
+                Run {
+                    range: 0..99,
+                    ..run("abcd")
+                },
+                vec![],
+            ),
+            (
+                &hebrew,
+                Run {
+                    text: "\u{05D0}\u{05D1}",
+                    range: 1..3,
+                    script: Script::Hebrew,
+                    language: "",
+                    direction: Direction::RightToLeft,
+                    size: 16,
+                },
+                vec![],
+            ),
+        ];
+
+        for (instance, run, features) in &cases {
+            let expected = shape(instance, run, features);
+            let mut out = dirty_out(32);
+            let units_per_em = shape_into(instance, run, features, &mut out);
+            assert_eq!(units_per_em, expected.units_per_em, "{run:?}");
+            assert_eq!(out, expected.glyphs, "{run:?}");
+            assert!(
+                !out.iter().any(|g| g.glyph == 0xDEAD),
+                "sentinel leaked for {run:?}"
+            );
+        }
+
+        // Fallback miss from a warmed settled run with dirty `out`.
+        for _ in 0..8 {
+            let _ = shape(&latin, &run("ababab"), &[]);
+        }
+        assert!(latin.face().shaping().settled.load(Ordering::Relaxed));
+        let ranged_features = [Feature {
+            tag: Tag::new(b"kern"),
+            value: 0,
+            range: Some(0..2),
+        }];
+        let miss_run = run("ababab");
+        let expected = shape(&latin, &miss_run, &ranged_features);
+        let mut out = dirty_out(32);
+        let units_per_em = shape_into(&latin, &miss_run, &ranged_features, &mut out);
+        assert_eq!(units_per_em, expected.units_per_em);
+        assert_eq!(out, expected.glyphs);
+        assert!(!out.iter().any(|g| g.glyph == 0xDEAD));
+    }
+
+    #[test]
+    fn shape_into_reuses_buffer_across_settled_paths() {
+        // (a) Latin LTR settled fast path.
+        let latin = FaceInstance::new(bundled()[2].clone(), &[]);
+        for _ in 0..8 {
+            let _ = shape(&latin, &run("ababab"), &[]);
+        }
+        assert!(latin.face().shaping().settled.load(Ordering::Relaxed));
+        let mut out = Vec::with_capacity(64);
+        let (ptr, cap) = (out.as_ptr(), out.capacity());
+        for text in ["ababab", "bbaaba", "bababb", "aaabbb"] {
+            let r = run(text);
+            let expected = shape(&latin, &r, &[]);
+            let upem = shape_into(&latin, &r, &[], &mut out);
+            assert_eq!(upem, expected.units_per_em);
+            assert_eq!(out, expected.glyphs);
+            assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+        }
+
+        // (b) Short Hebrew RTL (<= 64 B stack fast path).
+        let hebrew_short = load_fixture("apple/fonts/select-hebrew-gpos.ttf");
+        fn h_run(text: &str) -> Run<'_> {
+            Run {
+                text,
+                range: 0..text.len(),
+                script: Script::Hebrew,
+                language: "",
+                direction: Direction::RightToLeft,
+                size: 16,
+            }
+        }
+        for _ in 0..8 {
+            let _ = shape(&hebrew_short, &h_run("\u{05D0}\u{05D1}"), &[]);
+        }
+        assert!(
+            hebrew_short
+                .face()
+                .shaping()
+                .settled
+                .load(Ordering::Relaxed)
+        );
+        let mut out = Vec::with_capacity(64);
+        let (ptr, cap) = (out.as_ptr(), out.capacity());
+        for text in [
+            "\u{05D0}\u{05D1}",
+            "\u{05D1}\u{05D0}",
+            "\u{05D0}\u{05D1}\u{05D0}\u{05D1}",
+            "\u{05D1}\u{05D1}\u{05D0}\u{05D0}",
+        ] {
+            assert!(text.len() <= 64);
+            let r = h_run(text);
+            let expected = shape(&hebrew_short, &r, &[]);
+            let upem = shape_into(&hebrew_short, &r, &[], &mut out);
+            assert_eq!(upem, expected.units_per_em);
+            assert_eq!(out, expected.glyphs);
+            assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+        }
+
+        // (c) Long Hebrew RTL (> 64 B Steps::put fallback).
+        let hebrew_long = load_fixture("apple/fonts/select-hebrew-gpos.ttf");
+        let long_a = "\u{05D0}\u{05D1}".repeat(20);
+        let long_b = "\u{05D1}\u{05D0}".repeat(20);
+        let long_c = "\u{05D0}\u{05D1}\u{05D1}\u{05D0}".repeat(10);
+        assert!(long_a.len() > 64 && long_b.len() > 64 && long_c.len() > 64);
+        for _ in 0..8 {
+            let _ = shape(&hebrew_long, &h_run(&long_a), &[]);
+        }
+        assert!(hebrew_long.face().shaping().settled.load(Ordering::Relaxed));
+        let mut out = Vec::with_capacity(128);
+        let (ptr, cap) = (out.as_ptr(), out.capacity());
+        for text in [long_a.as_str(), long_b.as_str(), long_c.as_str()] {
+            let r = h_run(text);
+            let expected = shape(&hebrew_long, &r, &[]);
+            let upem = shape_into(&hebrew_long, &r, &[], &mut out);
+            assert_eq!(upem, expected.units_per_em);
+            assert_eq!(out, expected.glyphs);
+            assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+        }
+    }
+
+    #[test]
+    fn shape_into_reuses_buffer_on_write_lock_and_learned_whole_paths() {
+        let latin = FaceInstance::new(bundled()[2].clone(), &[]);
+        let r = run("AVATAR");
+        let mut out = Vec::with_capacity(64);
+        let (ptr, cap) = (out.as_ptr(), out.capacity());
+        // First call: cold write-lock fallback (no pieces yet).
+        assert!(!latin.face().shaping().settled.load(Ordering::Relaxed));
+        let upem1 = shape_into(&latin, &r, &[], &mut out);
+        assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+        let first_glyphs = out.clone();
+        // Second call: write-lock `put_together_into` -> `Learned::Whole` path.
+        assert!(!latin.face().shaping().settled.load(Ordering::Relaxed));
+        let upem2 = shape_into(&latin, &r, &[], &mut out);
+        assert_eq!(upem1, upem2);
+        assert_eq!(out, first_glyphs);
+        assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+        // Also dirty `out` on a direct `Learned::Whole` check.
+        let mut out = dirty_out(64);
+        let (ptr, cap) = (out.as_ptr(), out.capacity());
+        let fresh = FaceInstance::new(bundled()[2].clone(), &[]);
+        let _ = shape_into(&fresh, &r, &[], &mut out);
+        assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+        assert_eq!(out, first_glyphs);
+        let _ = shape_into(&fresh, &r, &[], &mut out);
+        assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+        assert_eq!(out, first_glyphs);
     }
 }

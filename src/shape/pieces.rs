@@ -142,21 +142,53 @@ fn resolve_link_read(pieces: &Pieces, prev_raw: Number, b_raw: Number) -> Option
         .or_else(|| pieces.link_of_sides(prev_raw, b_raw))
 }
 
-/// Fast read-only assembly of `asked` from already-known `pieces`. Returns `None` if any piece
-/// is missing, full, or cannot use pieces. Caller must ensure the recipe is piece-eligible and
-/// `run.direction == recipe.shaped` and all features are unranged. O(characters + glyphs).
-pub(super) fn put_together_read(
+/// Owns `dest`'s buffer for the duration of a call so LLVM can keep `(ptr, len, cap)` in
+/// registers without `&mut Vec` aliasing, and always restores it on drop.
+struct TakeVec<'a, T> {
+    dest: &'a mut Vec<T>,
+    buf: Vec<T>,
+}
+
+impl<'a, T> TakeVec<'a, T> {
+    #[inline(always)]
+    fn new(dest: &'a mut Vec<T>) -> Self {
+        let mut buf = std::mem::take(dest);
+        buf.clear();
+        Self { dest, buf }
+    }
+
+    #[inline(always)]
+    fn fail(&mut self) -> bool {
+        self.buf.clear();
+        false
+    }
+}
+
+impl<T> Drop for TakeVec<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        *self.dest = std::mem::take(&mut self.buf);
+    }
+}
+
+/// Fast read-only assembly of `asked` from already-known `pieces` into `out`, reusing `out`'s
+/// allocation when capacity suffices. Clears `out` on entry and leaves it empty on miss.
+/// Caller must ensure the recipe is piece-eligible, `run.direction == recipe.shaped`, and all
+/// features are unranged. O(characters + glyphs).
+pub(super) fn put_together_read_into(
     asked: &Asked,
     learning: &Work,
     pieces: &Pieces,
-) -> Option<Vec<ShapedGlyph>> {
+    out: &mut Vec<ShapedGlyph>,
+) -> bool {
+    out.clear();
     let run = asked.run;
     let text = &run.text[run.range.clone()];
     if text.is_empty()
         || !text.starts_with(begins_well)
         || (asked.recipe.part.shaper == Shaper::Indic && before(run).next().is_some_and(goes_on))
     {
-        return None;
+        return false;
     }
     let dir = asked.recipe.shaped;
     let rtl = dir == Direction::RightToLeft;
@@ -164,33 +196,37 @@ pub(super) fn put_together_read(
     let ends = asked.recipe.kern && rtl;
     if pieces.fast_shift != 0 && !down && !has_forms(asked.recipe, run) {
         if rtl && text.len() <= 64 {
-            match put_read_rtl_stack(text, pieces, ends) {
-                FastRead::Done(glyphs) => return Some(glyphs),
-                FastRead::Miss => return None,
-                FastRead::Fallback => {}
+            match put_read_rtl_stack_into(text, pieces, ends, out) {
+                FastReadInto::Done => return true,
+                FastReadInto::Miss => return false,
+                FastReadInto::Fallback => {}
             }
         } else if !rtl {
-            return put_read_ltr_fast(text, pieces);
+            return put_read_ltr_fast_into(text, pieces, out);
         }
     }
     let first = text.as_bytes()[0];
     let cap = estimate_glyphs(text.len(), first);
-    let mut glyphs = Vec::with_capacity(cap);
+    let mut taken = TakeVec::new(out);
+    taken.buf.reserve(cap);
     let mut walk = Walk::START;
     let mut doubt = None;
     let steps = Steps::new(asked, pieces, &walk, learning);
-    steps.put(down, &mut walk, &mut glyphs, &mut doubt).ok()?;
-    if glyphs.first().is_some_and(|first| first.cluster != 0) {
-        return None;
+    if steps
+        .put(down, &mut walk, &mut taken.buf, &mut doubt)
+        .is_err()
+        || taken.buf.first().is_some_and(|first| first.cluster != 0)
+    {
+        return taken.fail();
     }
     if rtl {
-        glyphs.reverse();
+        taken.buf.reverse();
     }
-    Some(glyphs)
+    true
 }
 
-enum FastRead {
-    Done(Vec<ShapedGlyph>),
+enum FastReadInto {
+    Done,
     Fallback,
     Miss,
 }
@@ -210,7 +246,12 @@ fn estimate_glyphs(len: usize, first: u8) -> usize {
 /// Stack-buffered reverse-emit fast path for short RTL settled runs (`text.len() <= 64`).
 /// Eliminates the dummy `EDGE` step, `text.is_ascii()` scan, `Ledger` hashes, `self.glyphs`
 /// indirection for inline pieces, and the post-loop `glyphs.reverse()`. O(characters).
-fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
+fn put_read_rtl_stack_into(
+    text: &str,
+    pieces: &Pieces,
+    ends: bool,
+    out: &mut Vec<ShapedGlyph>,
+) -> FastReadInto {
     const CAP: usize = 32;
     let shift = pieces.fast_shift;
     let dim = 1usize << shift;
@@ -226,10 +267,10 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         let b_raw = pieces.letters.get(u32::from(ch));
         let b = usize::from(b_raw & !SHUT);
         if b == 0 {
-            return FastRead::Miss;
+            return FastReadInto::Miss;
         }
         if (prev | b) >= dim {
-            return FastRead::Fallback;
+            return FastReadInto::Fallback;
         }
         let v = fast[(prev << shift) | b];
         let (flag, sum) = if v < 0x8000 {
@@ -237,16 +278,16 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         } else {
             match resolve_fast_slow(pieces, prev_raw, b_raw, v) {
                 Some(Link::Apart { flag, sum }) => (flag, sum),
-                Some(Link::Joined(_)) => return FastRead::Fallback,
-                None => return FastRead::Miss,
+                Some(Link::Joined(_)) => return FastReadInto::Fallback,
+                None => return FastReadInto::Miss,
             }
         };
         let piece = list[b];
         if !piece.is_known() {
-            return FastRead::Miss;
+            return FastReadInto::Miss;
         }
         if !piece.is_inline() {
-            return FastRead::Fallback;
+            return FastReadInto::Fallback;
         }
         if sum != 0 && !first_glyph {
             // SAFETY: `!first_glyph` guarantees `cursor < CAP`, so `buf[cursor]` was initialized.
@@ -256,7 +297,7 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
             }
         }
         if cursor == 0 {
-            return FastRead::Fallback;
+            return FastReadInto::Fallback;
         }
         cursor -= 1;
         buf[cursor].write(ShapedGlyph {
@@ -276,8 +317,8 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
     // Always check `(prev, EDGE)` for `Link::Joined` at run end (e.g. `Row::note`, `shrink-last`,
     // USE `fina`); apply end kerning only when `ends` is true.
     match resolve_link_read(pieces, prev_raw, EDGE) {
-        Some(Link::Joined(_)) => return FastRead::Fallback,
-        None if ends => return FastRead::Miss,
+        Some(Link::Joined(_)) => return FastReadInto::Fallback,
+        None if ends => return FastReadInto::Miss,
         Some(Link::Apart { sum, .. }) if ends && sum != 0 && !first_glyph => {
             // SAFETY: `!first_glyph` guarantees `cursor < CAP`, so `buf[cursor]` was initialized.
             unsafe {
@@ -292,12 +333,15 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         // SAFETY: `!first_glyph` guarantees `buf[CAP - 1]` (first logical glyph) was initialized.
         let first_cluster = unsafe { buf[CAP - 1].assume_init_ref().cluster };
         if first_cluster != 0 {
-            return FastRead::Miss;
+            return FastReadInto::Miss;
         }
     }
     let len = CAP - cursor;
-    let mut out = Vec::with_capacity(len);
-    // SAFETY: `buf[cursor..CAP]` holds exactly `len` initialized `ShapedGlyph` values.
+    out.clear();
+    out.reserve(len);
+    // SAFETY: `buf[cursor..CAP]` holds exactly `len` initialised `ShapedGlyph` values, `out` has
+    // length 0 with reserved capacity for at least `len` elements, and the stack array `buf` does
+    // not overlap `out`'s heap buffer.
     unsafe {
         std::ptr::copy_nonoverlapping(
             buf.as_ptr().add(cursor) as *const ShapedGlyph,
@@ -306,14 +350,15 @@ fn put_read_rtl_stack(text: &str, pieces: &Pieces, ends: bool) -> FastRead {
         );
         out.set_len(len);
     }
-    FastRead::Done(out)
+    FastReadInto::Done
 }
 
 /// Branch-minimal 1-piece delayed-emit fast path for LTR settled non-joining horizontal runs.
 /// Straight-line `Apart` hits in `fast_links` take one shift + one 16-bit L1d load with zero
 /// `Option`/`leads`/`EDGE` checks; `Joined`, out-of-bounds, and side links stay inline without
-/// discarding `out`. O(characters + glyphs).
-fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
+/// discarding `out`. Clears `out` on entry and on any miss return. O(characters + glyphs).
+fn put_read_ltr_fast_into(text: &str, pieces: &Pieces, out: &mut Vec<ShapedGlyph>) -> bool {
+    let mut taken = TakeVec::new(out);
     let shift = pieces.fast_shift;
     let dim = 1usize << shift;
     let fast = &pieces.fast_links;
@@ -321,12 +366,12 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
 
     let mut chars = text.char_indices();
     let Some((mut cur_at, first_ch)) = chars.next() else {
-        return Some(Vec::new());
+        return true;
     };
     let mut cur_raw = pieces.letters.get(u32::from(first_ch));
     let mut cur = usize::from(cur_raw & !SHUT);
     if cur == 0 {
-        return None;
+        return taken.fail();
     }
     let mut before_raw = EDGE;
     let mut cur_grown = false;
@@ -344,13 +389,13 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
         None => FAST_UNKNOWN,
     };
     let first = text.as_bytes()[0];
-    let mut out: Vec<ShapedGlyph> = Vec::with_capacity(estimate_glyphs(text.len(), first));
+    taken.buf.reserve(estimate_glyphs(text.len(), first));
 
     for (at, ch) in chars {
         let b_raw = pieces.letters.get(u32::from(ch));
         let b = usize::from(b_raw & !SHUT);
         if b == 0 {
-            return None;
+            return taken.fail();
         }
         // Hot straight-line path: un-grown `cur` and direct `Apart` hit in `fast_links`.
         let mut ahead = None;
@@ -360,15 +405,15 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
             if v < 0x8000 && cur_entry < 0x8000 {
                 let piece = list[cur];
                 if !piece.is_known() {
-                    return None;
+                    return taken.fail();
                 }
                 let (flag, sum) = unpack_fast_apart(cur_entry);
                 if sum != 0
-                    && let Some(last) = out.last_mut()
+                    && let Some(last) = taken.buf.last_mut()
                 {
                     last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
                 }
-                emit_piece(pieces, piece, cur_at as u32, flag, false, &mut out);
+                emit_piece(pieces, piece, cur_at as u32, flag, false, &mut taken.buf);
                 before_raw = cur_raw;
                 cur_raw = b_raw;
                 cur = b;
@@ -385,7 +430,7 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
             resolved = true;
         }
         // General path: `cur_grown`, out-of-bounds `(cur | b) >= dim`, `Joined`, `FAST_SIDE`,
-        // `FAST_UNKNOWN`, or `FAST_SPILL` — handled inline without discarding `out`.
+        // `FAST_UNKNOWN`, or `FAST_SPILL` — handled inline without discarding `taken.buf`.
         if !resolved && (!cur_grown || list[cur].leads()) {
             ahead = resolve_link_read(pieces, cur_raw, b_raw);
         }
@@ -397,7 +442,7 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
         }
         let piece = list[cur];
         if !piece.is_known() {
-            return None;
+            return taken.fail();
         }
         let (flag, sum) = if cur_grown {
             if before_raw == 0 {
@@ -408,7 +453,7 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
                     .or_else(|| resolve_link_read(pieces, before_raw, cur_raw))
                 {
                     Some(Link::Apart { flag, sum }) => (flag, sum),
-                    _ => return None,
+                    _ => return taken.fail(),
                 }
             }
         } else if cur_entry < 0x8000 {
@@ -417,15 +462,15 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
             // Includes `cur_entry == FAST_UNKNOWN` set when the previous piece was `cur_grown && !leads()`.
             match resolve_link_read(pieces, before_raw, cur_raw) {
                 Some(Link::Apart { flag, sum }) => (flag, sum),
-                _ => return None,
+                _ => return taken.fail(),
             }
         };
         if sum != 0
-            && let Some(last) = out.last_mut()
+            && let Some(last) = taken.buf.last_mut()
         {
             last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
         }
-        emit_piece(pieces, piece, cur_at as u32, flag, false, &mut out);
+        emit_piece(pieces, piece, cur_at as u32, flag, false, &mut taken.buf);
         before_raw = cur_raw;
         cur_raw = b_raw;
         cur = b;
@@ -448,7 +493,7 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
     }
     let piece = list[cur];
     if !piece.is_known() {
-        return None;
+        return taken.fail();
     }
     let (flag, sum) = if cur_grown {
         if before_raw == 0 {
@@ -459,7 +504,7 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
                 .or_else(|| resolve_link_read(pieces, before_raw, cur_raw))
             {
                 Some(Link::Apart { flag, sum }) => (flag, sum),
-                _ => return None,
+                _ => return taken.fail(),
             }
         }
     } else if cur_entry < 0x8000 {
@@ -467,20 +512,20 @@ fn put_read_ltr_fast(text: &str, pieces: &Pieces) -> Option<Vec<ShapedGlyph>> {
     } else {
         match resolve_link_read(pieces, before_raw, cur_raw) {
             Some(Link::Apart { flag, sum }) => (flag, sum),
-            _ => return None,
+            _ => return taken.fail(),
         }
     };
     if sum != 0
-        && let Some(last) = out.last_mut()
+        && let Some(last) = taken.buf.last_mut()
     {
         last.x_advance = last.x_advance.wrapping_add(i32::from(sum));
     }
-    emit_piece(pieces, piece, cur_at as u32, flag, false, &mut out);
+    emit_piece(pieces, piece, cur_at as u32, flag, false, &mut taken.buf);
 
-    if out.first().is_some_and(|first| first.cluster != 0) {
-        return None;
+    if taken.buf.first().is_some_and(|first| first.cluster != 0) {
+        return taken.fail();
     }
-    Some(out)
+    true
 }
 
 /// Whether `recipe` itself permits piece assembly (independent of run text or features). O(choices).
@@ -500,19 +545,24 @@ pub(super) fn recipe_pieceable(
             .all(|choice| choice.alternate.is_some())
 }
 
-/// The glyphs of the run that is asked for, put together from the pieces of text
-/// that are held. Those that aren't are learnt from lessons first, by the work that
-/// `learning` has. `None` if nothing is held yet, or the run is none for that.
+/// Writes the glyphs of the run that is asked for into `out`, put together from the pieces of
+/// text that are held and reusing `out`'s allocation when capacity suffices. Those that aren't
+/// are learnt from lessons first, by the work that `learning` has. Clears `out` on entry and
+/// leaves it empty when returning `false` (nothing held yet, or the run cannot use pieces).
 /// O(characters + glyphs), and what the lessons cost.
-pub(super) fn put_together(
+pub(super) fn put_together_into(
     asked: &Asked,
     features: &[Feature],
     learning: &Work,
     learnt: &mut Learnt,
-) -> Option<Vec<ShapedGlyph>> {
-    let pieces = learnt.pieces.as_mut()?;
+    out: &mut Vec<ShapedGlyph>,
+) -> bool {
+    let mut taken = TakeVec::new(out);
+    let Some(pieces) = learnt.pieces.as_mut() else {
+        return false;
+    };
     if !falls_into_pieces(asked, features) {
-        return None;
+        return false;
     }
     // The run that filled it went by its lookups.
     if pieces.is_full() {
@@ -521,7 +571,7 @@ pub(super) fn put_together(
     let run = asked.run;
     let text = &run.text[run.range.clone()];
     let first = text.as_bytes().first().copied().unwrap_or(0);
-    let mut glyphs = Vec::with_capacity(estimate_glyphs(text.len(), first));
+    taken.buf.reserve(estimate_glyphs(text.len(), first));
     let mut walk = Walk::START;
     // Where it stood at each unknown place so far and in front of the piece before it.
     let mut stops: Vec<Point> = Vec::new();
@@ -529,11 +579,13 @@ pub(super) fn put_together(
     // around the unknown ones have been with them.
     let (mut last, mut end, mut around, mut taught) = ((usize::MAX, false), 0, 0, false);
     loop {
-        let pieces = learnt.pieces.as_ref()?;
+        let Some(pieces) = learnt.pieces.as_ref() else {
+            return taken.fail();
+        };
         let mut doubt = None;
         let steps = Steps::new(asked, pieces, &walk, learning);
         let down = asked.recipe.shaped.is_vertical();
-        let known = match steps.put(down, &mut walk, &mut glyphs, &mut doubt) {
+        let known = match steps.put(down, &mut walk, &mut taken.buf, &mut doubt) {
             Ok(()) => break,
             Err(Stop::Unknown { known }) => known,
             Err(Stop::Astray) => {
@@ -541,8 +593,8 @@ pub(super) fn put_together(
                 while walk.at == here {
                     let point = stops.pop().unwrap_or(Point::START);
                     walk = point.walk;
-                    glyphs.truncate(point.glyphs);
-                    if let (Some(own), Some(last)) = (glyphs.last_mut(), point.last) {
+                    taken.buf.truncate(point.glyphs);
+                    if let (Some(own), Some(last)) = (taken.buf.last_mut(), point.last) {
                         *own = last;
                     }
                 }
@@ -552,13 +604,13 @@ pub(super) fn put_together(
             }
         };
         stops.extend(doubt);
-        stops.push(Point::of(&walk, &glyphs));
+        stops.push(Point::of(&walk, &taken.buf));
         learning.pass(ROUND);
         // A lesson that showed nothing of the place had too little around it.
         let here = (walk.at, known);
         around = match around {
             _ if here == last && around >= FARTHEST => {
-                return None;
+                return taken.fail();
             }
             _ if here == last => (2 * around).max(NEAREST),
             _ if walk.at >= end => 0,
@@ -571,7 +623,10 @@ pub(super) fn put_together(
         for part in &mut unknown {
             *part = widened(asked, part.clone(), around, learning);
         }
-        end = unknown.last()?.end;
+        let Some(last_part) = unknown.last() else {
+            return taken.fail();
+        };
+        end = last_part.end;
         let want_whole = walk.at == 0
             && walk.before == EDGE
             && unknown.len() == 1
@@ -579,11 +634,17 @@ pub(super) fn put_together(
             && unknown[0].end == text.len();
         taught = true;
         match learn_with_glyphs(asked, &unknown, learning, learnt, want_whole) {
-            Learned::Failed => return None,
+            Learned::Failed => return taken.fail(),
             Learned::Partial => {}
             Learned::Whole(direct) => {
                 learnt.quiet = 0;
-                return Some(direct);
+                if taken.buf.capacity() >= direct.len() {
+                    taken.buf.clear();
+                    taken.buf.extend_from_slice(&direct);
+                } else {
+                    taken.buf = direct;
+                }
+                return true;
             }
         }
     }
@@ -604,13 +665,24 @@ pub(super) fn put_together(
         }
     }
     // What takes out the run's first glyph hands its cluster on to the next one.
-    if glyphs.first().is_some_and(|first| first.cluster != 0) {
-        return None;
+    if taken.buf.first().is_some_and(|first| first.cluster != 0) {
+        return taken.fail();
     }
     if asked.recipe.shaped == Direction::RightToLeft {
-        glyphs.reverse();
+        taken.buf.reverse();
     }
-    Some(glyphs)
+    true
+}
+
+#[cfg(test)]
+pub(super) fn put_together(
+    asked: &Asked,
+    features: &[Feature],
+    learning: &Work,
+    learnt: &mut Learnt,
+) -> Option<Vec<ShapedGlyph>> {
+    let mut out = Vec::new();
+    put_together_into(asked, features, learning, learnt, &mut out).then_some(out)
 }
 
 /// The `part` of the run's text with `around` more letters on both sides. The form of
@@ -1775,9 +1847,13 @@ mod fast_tests {
         pieces.list[usize::from(a_end)].count = 1;
         pieces.put_link([EDGE, a], APART, true, [0, 0]);
         pieces.rebuild_fast_links();
+        let mut out = Vec::new();
         for ends in [false, true] {
             assert!(
-                matches!(put_read_rtl_stack("a", &pieces, ends), FastRead::Fallback),
+                matches!(
+                    put_read_rtl_stack_into("a", &pieces, ends, &mut out),
+                    FastReadInto::Fallback
+                ),
                 "expected Fallback when (a, EDGE) is Joined (ends={ends})"
             );
         }
