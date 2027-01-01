@@ -577,6 +577,40 @@ pub fn fit(
                     bh = b_hi;
                 }
                 (pair, du)
+            } else if lo_on
+                && !hi_on
+                && (hi_blue.is_none()
+                    || blues
+                        .place(orig_lo, false, scale)
+                        .is_some_and(|b0| within_a_pixel(b0, lo) == round(lo)))
+            {
+                let b = round(lo);
+                if let Some(t) = hi_blue.filter(|&t| both_blue_fits(raw_w, w, t - b)) {
+                    pinned = Some((b, t));
+                    ((b, t), f32::INFINITY)
+                } else {
+                    // Refit guard: preserve an already bottom-anchored optical
+                    // stem and never drag a blue-pinned on-grid edge off the grid.
+                    pinned = Some((b, b + raw_w));
+                    ((b, b + raw_w), f32::INFINITY)
+                }
+            } else if hi_on
+                && !lo_on
+                && (lo_blue.is_none()
+                    || blues
+                        .place(orig_hi, true, scale)
+                        .is_some_and(|t0| within_a_pixel(t0, hi) == round(hi)))
+            {
+                let t = round(hi);
+                if let Some(b) = lo_blue.filter(|&b| both_blue_fits(raw_w, w, t - b)) {
+                    pinned = Some((b, t));
+                    ((b, t), f32::INFINITY)
+                } else {
+                    // Refit guard: preserve an already top-anchored optical
+                    // stem and never drag a blue-pinned on-grid edge off the grid.
+                    pinned = Some((t - raw_w, t));
+                    ((t - raw_w, t), f32::INFINITY)
+                }
             } else if let Some(b) = lo_blue.and_then(|b| {
                 let fh = place_from(b, hi, w, true)?;
                 if !on_grid(fh)
@@ -621,16 +655,6 @@ pub fn fit(
                 };
                 pinned = Some(pair);
                 (pair, du)
-            } else if lo_on && !hi_on {
-                // Refit 1-ULP guard: preserve an already bottom-anchored optical stem.
-                let b = round(lo);
-                pinned = Some((b, b + raw_w));
-                ((b, b + raw_w), f32::INFINITY)
-            } else if hi_on && !lo_on {
-                // Refit 1-ULP guard: preserve an already top-anchored optical stem.
-                let t = round(hi);
-                pinned = Some((t - raw_w, t));
-                ((t - raw_w, t), f32::INFINITY)
             } else {
                 place_free_unary(lo, hi, w, is_int)
             };
@@ -1258,7 +1282,7 @@ mod tests {
         use crate::tables::cff::HintValues;
 
         let values = HintValues {
-            blue_values: vec![0.0, 10.0, 100.0, 120.0],
+            blue_values: vec![0.0, 10.0, 200.0, 220.0],
             other_blues: Vec::new(),
             blue_scale: Some(0.039625),
             blue_shift: Some(7.0),
@@ -1267,18 +1291,19 @@ mod tests {
             stem_snap_h: Vec::new(),
         };
         let blues = Blues::new(&values, 1000.0);
-        // Scale 0.01: stem [5, 105] -> [0.05, 1.05] px (width 1.00 px),
-        // bottom hits zone 0 (0 px), top hits zone 100 (1.0 px), spanning 1.0 px.
-        // Second stem [120, 220] -> [1.20, 2.20] presses against its top.
+        // Scale 0.01: stem [5, 205] -> [0.05, 2.05] px (width 2.00 px),
+        // bottom hits zone 0 (0 px), top hits zone 200 (2.0 px), spanning 2.0 px
+        // (a genuinely relaxable height > 1.0 px).
+        // Second stem [220, 320] -> [2.20, 3.20] presses against its top.
         let mut hints = Hints {
             stems: vec![
                 Stem {
                     position: 5.0,
-                    width: 100.0,
+                    width: 200.0,
                     horizontal: true,
                 },
                 Stem {
-                    position: 120.0,
+                    position: 220.0,
                     width: 100.0,
                     horizontal: true,
                 },
@@ -1287,8 +1312,8 @@ mod tests {
         };
         let mut cmds = vec![
             Command::Move([0.0, 5.0]),
-            Command::Line([100.0, 105.0]),
-            Command::Line([100.0, 220.0]),
+            Command::Line([100.0, 205.0]),
+            Command::Line([100.0, 320.0]),
             Command::Close,
         ];
         let mut scratch = Scratch::default();
@@ -1470,5 +1495,61 @@ mod tests {
             "expected stem 1 separated to (2.0, 2.3), got {:?}",
             got_b[1]
         );
+    }
+
+    #[test]
+    fn double_blue_optical_fallback_refits_idempotently() {
+        use crate::outline::Stem;
+        use crate::tables::cff::HintValues;
+
+        let blues = Blues::new(
+            &HintValues {
+                blue_values: vec![-15.0, 0.0, 125.0, 140.0],
+                other_blues: Vec::new(),
+                blue_scale: Some(0.039625),
+                blue_shift: Some(7.0),
+                blue_fuzz: Some(1.0),
+                std_hw: None,
+                stem_snap_h: Vec::new(),
+            },
+            1000.0,
+        );
+        let mut hints = Hints {
+            stems: vec![Stem {
+                position: 1.0,
+                width: 139.0,
+                horizontal: true,
+            }],
+            masks: Vec::new(),
+        };
+        let mut cmds = vec![
+            Command::Move([0.0, 1.0]),
+            Command::Line([100.0, 140.0]),
+            Command::Line([100.0, 1.0]),
+            Command::Close,
+        ];
+        let mut scratch = Scratch::default();
+        let mut out_stems = Vec::new();
+        assert!(fit(
+            &mut cmds,
+            &mut hints,
+            &blues,
+            0.01,
+            &mut scratch,
+            &mut out_stems
+        ));
+        let pass1_cmds = cmds.clone();
+        let pass1_hints = hints.clone();
+        assert!(fit(
+            &mut cmds,
+            &mut hints,
+            &blues,
+            0.01,
+            &mut scratch,
+            &mut out_stems
+        ));
+        assert_eq!(cmds, pass1_cmds, "refit moved double-blue fallback outline");
+        assert_eq!(hints.stems[0].position, pass1_hints.stems[0].position);
+        assert_eq!(hints.stems[0].width, pass1_hints.stems[0].width);
     }
 }

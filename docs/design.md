@@ -747,8 +747,8 @@ sub-pixel stems keep their exact width, stems at least 1 px wide snap to an
 integer when within 0,15 px of one (otherwise keeping exact optical width), and
 one-edge-anchored stems pick the grid edge minimising midpoint displacement.
 When both edges of a stem lie in alignment zones, both stay pinned only if the
-zone span is at least `min(raw_w, 1 px)` and within `max(0,15 px, 15 %)` of the
-optical target width; otherwise the stem anchors to whichever zone minimises
+zone span is at least `min(raw_w, 1 px)` and within `max(0,15 px, 15 % of
+raw width)` of the optical target width; otherwise the stem anchors to whichever zone minimises
 midpoint displacement (ties to the lower zone). While overshoot is suppressed,
 non-zero alignment zones round their optical midpoint (`0,5 × (flat + overshoot)`)
 and baseline `0` stays pinned at `0`. Placed single blue edges and CFF

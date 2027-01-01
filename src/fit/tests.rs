@@ -1242,4 +1242,68 @@ fn row_contrast_cost_clamps_thin_stems_and_orders_bleed() {
     let sep = super::row_contrast_cost(0.5, 1.6, 0.0, 0.4, 2.0, 2.4);
     assert!(bleed > adj, "bleed={bleed} should exceed adj={adj}");
     assert!(adj > sep && sep == 0.0, "adj={adj}, sep={sep}");
+    // Descender negative coordinates behave identically to shifted positive coordinates.
+    let neg_bleed = super::row_contrast_cost(0.5, 0.1, -2.6, -2.2, -2.1, -1.7);
+    let neg_sep = super::row_contrast_cost(0.5, 1.6, -3.0, -2.6, -1.0, -0.6);
+    assert!(
+        (neg_bleed - bleed).abs() < 1e-5 && neg_sep == 0.0,
+        "neg_bleed={neg_bleed} vs bleed={bleed}, neg_sep={neg_sep}"
+    );
+    // NaN inputs return 0.0 rather than falling through to the cold penalty path.
+    assert_eq!(
+        super::row_contrast_cost(f32::NAN, 0.2, 0.4, 0.8, 0.9, 1.3),
+        0.0
+    );
+    assert_eq!(
+        super::row_contrast_cost(0.5, f32::NAN, 0.4, 0.8, 0.9, 1.3),
+        0.0
+    );
+}
+
+#[test]
+fn solve_dag_cold_refreshes_cur_i_across_multiple_below_neighbours() {
+    // Masks: A=1, B=2, C=4. Stems 0 (mask A) and 1 (mask B) both precede stem 2
+    // (mask A|B) and do not share a mask with each other, so below_bits[2] == {0, 1}.
+    // Stem 0 is strongly stressed against stem 2 at unary and pushes stem 2 up;
+    // stem 1 must then compare against stem 2's refreshed choice, never its stale one.
+    let specs = vec![
+        StemSpec {
+            low: 0.40,
+            high: 0.80,
+            raw_width: 0.40,
+            width: 0.40,
+            pinned: None,
+            blue_low: None,
+            blue_high: None,
+        },
+        StemSpec {
+            low: 1.00,
+            high: 1.40,
+            raw_width: 0.40,
+            width: 0.40,
+            pinned: None,
+            blue_low: None,
+            blue_high: None,
+        },
+        StemSpec {
+            low: 1.70,
+            high: 2.10,
+            raw_width: 0.40,
+            width: 0.40,
+            pinned: None,
+            blue_low: None,
+            blue_high: None,
+        },
+    ];
+    let masks = vec![1u64, 2, 1 | 2];
+    let mut dp = DpScratch {
+        specs,
+        masks,
+        order: vec![0, 1, 2],
+        ..DpScratch::default()
+    };
+    solve_dag_cold(&mut dp, true, &[0, 1, 2], &[]);
+    // No pair in the co-active graph (0,2) and (1,2) may overlap.
+    assert!(dp.solved[2].0 >= dp.solved[0].1 - 1e-4, "{:?}", dp.solved);
+    assert!(dp.solved[2].0 >= dp.solved[1].1 - 1e-4, "{:?}", dp.solved);
 }

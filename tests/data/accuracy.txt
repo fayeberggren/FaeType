@@ -179,7 +179,7 @@ NotoNaskhArabic-Regular.ttf unfitted 96 0.464 2.622 7.572
 NotoNaskhArabic-Regular.ttf unfitted 288 0.518 2.966 8.771
 NotoNaskhArabic-Regular.ttf fitted 8 0.411 1.741 3.264
 NotoNaskhArabic-Regular.ttf fitted 12 0.418 2.084 10.228
-NotoNaskhArabic-Regular.ttf fitted 16 0.401 1.965 4.856
+NotoNaskhArabic-Regular.ttf fitted 16 0.402 2.007 5.334
 NotoNaskhArabic-Regular.ttf fitted 24 0.407 2.158 6.718
 NotoNaskhArabic-Regular.ttf fitted 48 0.444 2.599 7.306
 NotoNaskhArabic-Regular.ttf fitted 96 0.460 2.590 7.207

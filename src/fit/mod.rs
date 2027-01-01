@@ -641,17 +641,20 @@ pub(crate) fn row_contrast_cost(
     b_fl: f32,
     b_fh: f32,
 ) -> f32 {
-    if g_raw < 0.25 || g_fit >= 2.0 {
-        return 0.0;
+    if g_raw >= 0.25 && g_fit < 2.0 {
+        let k = (b_fl + GRID_EPS).floor();
+        let c_a = (a_fh - GRID_EPS).ceil();
+        if k <= c_a {
+            return row_contrast_cost_cold(g_raw, g_fit, k, c_a, a_fl, a_fh, b_fl, b_fh);
+        }
     }
-    let k = (b_fl + GRID_EPS).floor();
-    let c_a = (a_fh - GRID_EPS).ceil();
-    if k > c_a {
-        return 0.0;
-    }
-    row_contrast_cost_cold(g_raw, g_fit, k, c_a, a_fl, a_fh, b_fl, b_fh)
+    0.0
 }
 
+/// Pairwise transition cost between adjacent fitted stems `[a_fl, a_fh]` and
+/// `[b_fl, b_fh]` with original edges `a_high` and `b_low`: gap drift,
+/// counter-collapse penalty, overlap barrier, and pixel-row counter contrast.
+/// Always non-negative for finite inputs. O(1).
 #[inline(always)]
 pub(crate) fn pair_cost(
     a_high: f32,
@@ -1195,8 +1198,6 @@ pub(crate) fn solve_dag_cold(
                 continue;
             }
             let i_spec = dp.ordered[i];
-            let cur_i = dp.choice[i];
-            let (cur_i_fl, cur_i_fh) = dp.cands[i].cands[cur_i];
             let mut bm = dp.below_bits[i];
             while bm != 0 {
                 let j = bm.trailing_zeros() as usize;
@@ -1205,6 +1206,8 @@ pub(crate) fn solve_dag_cold(
                 if n_j <= 1 {
                     continue;
                 }
+                let cur_i = dp.choice[i];
+                let (cur_i_fl, cur_i_fh) = dp.cands[i].cands[cur_i];
                 let j_spec = dp.ordered[j];
                 let cur_j = dp.choice[j];
                 let (cur_j_fl, cur_j_fh) = dp.cands[j].cands[cur_j];

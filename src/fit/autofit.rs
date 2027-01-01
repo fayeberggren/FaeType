@@ -76,6 +76,9 @@ struct Edge {
     /// placed, and then in font units after fitting.
     original: f32,
     fitted: f32,
+    /// Its clamped blue-zone target in pixels, preserved across pass 1 so
+    /// `resolve_dp_cold` never reads a pass-1 placement as a blue zone.
+    blue_pos: f32,
     top: bool,
     round: bool,
     /// Of tips alone, unplaced unless a blue zone aligns it.
@@ -96,7 +99,8 @@ struct Edge {
 pub struct Scratch {
     segments: segments::Scratch,
     /// The segments in order of position, equal ones as they were found:
-    /// each one's index below its position's [`total_key`].
+    /// each one's `(index << 1) | u64::from(segment.top)` below its
+    /// position's [`total_key`].
     order: Vec<u64>,
     edges: Vec<Edge>,
     /// The edges in order of position.
@@ -165,7 +169,8 @@ pub fn fit(
             continue;
         }
         if let Some(zone) = zone {
-            (edge.fitted, edge.placed) = (within_a_pixel(zone, edge.original), true);
+            let bp = within_a_pixel(zone, edge.original);
+            (edge.blue_pos, edge.fitted, edge.placed) = (bp, bp, true);
         }
     }
     place(scratch, standard);
@@ -288,6 +293,7 @@ fn group(threshold: f32, scratch: &mut Scratch) {
                 pos: segment.pos,
                 original: 0.0,
                 fitted: 0.0,
+                blue_pos: 0.0,
                 top: segment.top,
                 round: segment.round,
                 tip: segment.tip,
@@ -405,26 +411,26 @@ fn place(scratch: &mut Scratch, standard: Option<f32>) {
                     raw_w,
                     w,
                     is_int,
-                    lo.fitted,
-                    hi.fitted,
+                    lo.blue_pos,
+                    hi.blue_pos,
                 );
                 (pair, du)
             }
-            (true, false) => place_from(lo.fitted, hi.original, w, true).map_or_else(
+            (true, false) => place_from(lo.blue_pos, hi.original, w, true).map_or_else(
                 || place_free_unary(lo.original, hi.original, w, is_int),
                 |fh| {
                     (
-                        (lo.fitted, fh),
-                        pinned_du(lo.original, hi.original, w, lo.fitted, fh, true),
+                        (lo.blue_pos, fh),
+                        pinned_du(lo.original, hi.original, w, lo.blue_pos, fh, true),
                     )
                 },
             ),
-            (false, true) => place_from(hi.fitted, lo.original, w, false).map_or_else(
+            (false, true) => place_from(hi.blue_pos, lo.original, w, false).map_or_else(
                 || place_free_unary(lo.original, hi.original, w, is_int),
                 |fl| {
                     (
-                        (fl, hi.fitted),
-                        pinned_du(lo.original, hi.original, w, fl, hi.fitted, false),
+                        (fl, hi.blue_pos),
+                        pinned_du(lo.original, hi.original, w, fl, hi.blue_pos, false),
                     )
                 },
             ),
@@ -517,7 +523,7 @@ fn resolve_dp_cold(edges: &mut [Edge], sorted: &[u32], standard: Option<f32>, dp
                     high: e.original,
                     raw_width: 0.0,
                     width: 0.0,
-                    pinned: Some((e.fitted, e.fitted)),
+                    pinned: Some((e.blue_pos, e.blue_pos)),
                     blue_low: None,
                     blue_high: None,
                 });
@@ -543,34 +549,31 @@ fn resolve_dp_cold(edges: &mut [Edge], sorted: &[u32], standard: Option<f32>, dp
         let (mut pinned, mut bl, mut bh) = (None, None, None);
         match (lo.blue, hi.blue) {
             (true, true) => {
-                let (pair, _, b_lo, b_hi) = place_both_blue(
+                let (pair, du, b_lo, b_hi) = place_both_blue(
                     lo.original,
                     hi.original,
                     raw_w,
                     w,
                     is_int,
-                    lo.fitted,
-                    hi.fitted,
+                    lo.blue_pos,
+                    hi.blue_pos,
                 );
-                if b_lo.is_some()
-                    || b_hi.is_some()
-                    || super::both_blue_fits(raw_w, w, hi.fitted - lo.fitted)
-                {
+                if b_lo.is_some() || b_hi.is_some() || du.is_infinite() {
                     pinned = Some(pair);
                     bl = b_lo;
                     bh = b_hi;
                 }
             }
             (true, false) => {
-                if let Some(fh) = place_from(lo.fitted, hi.original, w, true) {
-                    pinned = Some((lo.fitted, fh));
-                    bl = Some(lo.fitted);
+                if let Some(fh) = place_from(lo.blue_pos, hi.original, w, true) {
+                    pinned = Some((lo.blue_pos, fh));
+                    bl = Some(lo.blue_pos);
                 }
             }
             (false, true) => {
-                if let Some(fl) = place_from(hi.fitted, lo.original, w, false) {
-                    pinned = Some((fl, hi.fitted));
-                    bh = Some(hi.fitted);
+                if let Some(fl) = place_from(hi.blue_pos, lo.original, w, false) {
+                    pinned = Some((fl, hi.blue_pos));
+                    bh = Some(hi.blue_pos);
                 }
             }
             (false, false) => {}
@@ -953,6 +956,7 @@ mod tests {
             original: 0.3,
             pos: 0.3,
             fitted: 0.3,
+            blue_pos: 0.0,
             top: false,
             round: false,
             tip: false,
@@ -968,6 +972,44 @@ mod tests {
             (edge.fitted - 1.3).abs() < 1e-5,
             "expected clamp to 1.3 without -1.0 jump, got {}",
             edge.fitted
+        );
+    }
+
+    #[test]
+    fn resolve_dp_cold_preserves_original_blue_target_after_optical_fallback() {
+        let mk_edge = |orig: f32, blue_pos: f32, blue: bool, link: u32| Edge {
+            pos: orig,
+            original: orig,
+            fitted: blue_pos,
+            blue_pos,
+            top: false,
+            round: false,
+            tip: false,
+            blue,
+            placed: blue,
+            in_stem: false,
+            link,
+            serif: NONE,
+            longest: [0.0; 2],
+        };
+        let mut scratch = Scratch {
+            edges: vec![
+                mk_edge(0.05, 0.0, true, 1),
+                mk_edge(1.45, 1.0, true, 0),
+                // Neighbour forces conflict so resolve_dp_cold runs.
+                mk_edge(1.70, 0.0, false, 3),
+                mk_edge(2.20, 0.0, false, 2),
+            ],
+            sorted: vec![0, 1, 2, 3],
+            ..Scratch::default()
+        };
+        scratch.edges[1].top = true;
+        scratch.edges[3].top = true;
+        place(&mut scratch, None);
+        let s0 = scratch.dp.specs[0];
+        assert!(
+            s0.blue_low == Some(0.0) || s0.blue_high == Some(1.0),
+            "expected original blue target preserved for DP relaxation, got {s0:?}"
         );
     }
 }
