@@ -267,7 +267,7 @@ fn hash_layout(seed: &Seed, text: &str, spans: &[StyleSpan], style: &NormParagra
     let pair = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
     let mut mix = seed.mix();
     let mode_dir_align = (style.writing_mode as u32)
-        | (style.direction.map_or(2, |d| d as u32) << 4)
+        | (style.direction.map_or(4, |d| d as u32) << 4)
         | ((style.align as u32) << 8);
     mix.pair(
         pair(mode_dir_align, style.max_width),
@@ -580,7 +580,7 @@ impl LayoutCache {
     pub(crate) fn overhead_for(more: usize) -> usize {
         size_of::<LayoutCache>()
             + Table::<u32>::default().bytes(more)
-            + usize::from(more > 0) * 8 * size_of::<LayoutSlot>()
+            + usize::from(more > 0) * 16 * size_of::<LayoutSlot>()
     }
 
     /// Bytes of `places` and `slots` with room for `more` entries (0 or 1). O(1).
@@ -1356,6 +1356,14 @@ impl ParagraphLayout {
         }
     }
 
+    /// Stores `lines` back into `self.lines`, reusing the existing unique `Arc` when possible. O(1).
+    fn store_lines(&mut self, lines: Vec<Break>) {
+        match Arc::get_mut(&mut self.lines) {
+            Some(slot) => *slot = lines,
+            None => self.lines = Arc::new(lines),
+        }
+    }
+
     /// Re-breaks all paragraphs using the precomputed SoA atom table, falling back to `paragraph()`
     /// for any ineligible, unsafe-cut, or single-atom-overflowing paragraph. O(lines × log(atoms/line))
     /// when monotone, else O(atoms).
@@ -1381,7 +1389,7 @@ impl ParagraphLayout {
             let mut bottom = lines.last().map_or(0.0, |line| line.bottom);
             self.paragraph_into(m, cache, para.start as usize, &mut bottom, &mut lines);
         }
-        self.lines = Arc::new(lines);
+        self.store_lines(lines);
         self.update_content_width();
     }
 
@@ -1730,7 +1738,7 @@ impl ParagraphLayout {
         while let Some(at) = start {
             start = self.paragraph_into(machine, cache, at, &mut bottom, &mut lines);
         }
-        self.lines = Arc::new(lines);
+        self.store_lines(lines);
         self.update_content_width();
         machine.units.rest();
     }
