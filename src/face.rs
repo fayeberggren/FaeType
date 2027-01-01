@@ -889,13 +889,13 @@ impl Face {
             .unwrap_or(0)
     }
 
-    /// The `MATH` table, `None` when the face has none or a malformed one,
-    /// which is ignored for the face. O(n) on the first call to check its n
-    /// bytes ([`math::check`]), O(1) after.
+    /// The `MATH` table, `None` when the face has none or its header is
+    /// malformed. Subtables are validated lazily on read. O(1) to check the
+    /// header ([`math::check_header`]).
     fn math(&self) -> Option<&[u8]> {
         let range = self.math.get_or_init(|| {
             self.font()
-                .valid(tag::MATH, |table| math::check(table).is_ok())
+                .valid(tag::MATH, |table| math::check_header(table).is_ok())
         });
         self.bytes(range)
     }
@@ -1668,11 +1668,11 @@ impl FaceInstance {
     }
 
     /// The face's `MATH` table at the instance and `size` device pixels
-    /// per em ([`MathTable`]), `None` when the face has none or a
-    /// malformed one. O(n) on the face's first call, which checks the
-    /// table's n bytes, and at a varied instance O(r × a) on its first
-    /// call for the region scalars of `GDEF`'s store
-    /// ([`FaceInstance::layout_scalars`]); O(1) after.
+    /// per em ([`MathTable`]), `None` when the face has none or its header
+    /// is malformed. Subtables are validated lazily on read. O(1) on the
+    /// face's first call to check the 10-byte header, and at a varied
+    /// instance O(r × a) on its first call for the region scalars of
+    /// `GDEF`'s store ([`FaceInstance::layout_scalars`]); O(1) after.
     pub fn math(&self, size: f32) -> Option<MathTable<'_>> {
         let face = &self.0.face;
         let data = face.math()?;

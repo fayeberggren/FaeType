@@ -3,11 +3,12 @@
 //! and [`MathTable::stretch`], which picks a size variant or builds a glyph
 //! assembly for a target size.
 //!
-//! [`check`] validates a table once per face; a face ignores a malformed
-//! one. A [`MathTable`] reads a face's table at a size and variation
-//! instance: every length is the font's value in font units plus its
-//! `MathValueRecord`'s device table delta, scaled to the size by size /
-//! units per em. A
+//! [`check_header`] validates the 10-byte header once per face when a face
+//! opens its `MATH` table; each subtable is validated lazily on read.
+//! [`check`] validates the whole table eagerly. A [`MathTable`] reads a face's
+//! table at a size and variation instance: every length is the font's value in
+//! font units plus its `MathValueRecord`'s device table delta, scaled to the
+//! size by size / units per em. A
 //! hinting device table applies at the size rounded to whole pixels per em,
 //! its pixels converted to font units as `GPOS`'s are
 //! ([`layout::device`]); a VariationIndex table takes its delta from
@@ -18,7 +19,7 @@
 
 use super::layout::{self, offset16};
 use super::var::Store;
-use super::{Error, Result, from, slice, u16_at, word};
+use super::{Error, Result, TRUNCATED, from, slice, u16_at, word};
 
 /// A length constant of `MathConstants`, in table order: its two `UFWORD`
 /// minimum heights, then its 51 `MathValueRecord`s. The three percentages
@@ -210,7 +211,7 @@ impl Scale<'_> {
     fn value(&self, base: &[u8], at: usize) -> f32 {
         // Both fields in one read; a record the data's end cuts short
         // keeps the value it holds, without a device table.
-        let (value, offset) = match base.get(at..at + 4) {
+        let (value, offset) = match at.checked_add(4).and_then(|end| base.get(at..end)) {
             Some(record) => (
                 i16::from_be_bytes([record[0], record[1]]),
                 u16::from_be_bytes([record[2], record[3]]),
@@ -243,7 +244,8 @@ impl Scale<'_> {
 
 /// The value of the `MathValueRecord` at `at` of `base` that the data's
 /// end cuts short, 0 when it does not hold the whole value. Cold, as
-/// [`check`] accepts no table with one. O(1).
+/// [`check`] accepts no table with one; a lazily opened table may still
+/// hold one. O(1).
 #[cold]
 fn cut_short(base: &[u8], at: usize) -> i16 {
     word(base, at).map_or(0, |value| value as i16)
@@ -265,9 +267,10 @@ pub struct MathTable<'a> {
 }
 
 impl<'a> MathTable<'a> {
-    /// The table `data`, which [`check`] accepted, of a face of `upem`
-    /// units per em at `size` device pixels per em, its VariationIndex
-    /// deltas from `store` under the instance's region `scalars`. O(1).
+    /// The table `data`, which [`check_header`] (or [`check`]) accepted,
+    /// of a face of `upem` units per em at `size` device pixels per em, its
+    /// VariationIndex deltas from `store` under the instance's region
+    /// `scalars`. O(1).
     pub fn new(
         data: &'a [u8],
         upem: u16,
@@ -299,10 +302,12 @@ impl<'a> MathTable<'a> {
         }
     }
 
-    /// `MathConstants`, `None` when the table has none. O(1).
+    /// `MathConstants`, `None` when the table has none or it is truncated.
+    /// O(1).
     pub fn constants(&self) -> Option<MathConstants<'a>> {
+        let data = self.constants.filter(|data| data.len() >= CONSTANTS_SIZE)?;
         Some(MathConstants {
-            data: self.constants?,
+            data,
             scale: self.scale,
         })
     }
@@ -415,13 +420,25 @@ struct Indexed<'a> {
 
 impl<'a> Indexed<'a> {
     /// The table at the 16-bit offset at `at` of `parent`, `None` when it,
-    /// its coverage, or its count is absent, when no glyph has a record. O(1).
+    /// its coverage, or its count is absent, or its coverage format is
+    /// invalid or truncated. O(1).
     fn new(parent: &'a [u8], at: usize) -> Option<Indexed<'a>> {
         let table = subtable(parent, at)?;
+        let coverage = subtable(table, 0)?;
+        let count = word(table, 2)?;
+        let covered = usize::from(word(coverage, 2)?);
+        let valid = match word(coverage, 0)? {
+            1 => coverage.len() >= 4 + 2 * covered,
+            2 => coverage.len() >= 4 + 6 * covered,
+            _ => false,
+        };
+        if !valid {
+            return None;
+        }
         Some(Indexed {
             table,
-            coverage: subtable(table, 0)?,
-            count: word(table, 2)?,
+            coverage,
+            count,
         })
     }
 
@@ -474,15 +491,20 @@ impl<'a> MathGlyphInfo<'a> {
             .is_some_and(|extended| layout::coverage(extended, glyph).is_some())
     }
 
-    /// The kern list of `glyph` at `corner`, `None` when it has none.
-    /// O(log c).
+    /// The kern list of `glyph` at `corner`, `None` when it has none or is
+    /// truncated. O(log c).
     #[inline]
     pub fn kern(&self, glyph: u16, corner: Corner) -> Option<MathKern<'a>> {
         let kerns = self.kerns?;
         let data = subtable(kerns.table, kerns.record(glyph, 8)? + 2 * corner as usize)?;
+        let heights = word(data, 0)?;
+        let needed = 2 + 4 * (2 * usize::from(heights) + 1);
+        if data.len() < needed {
+            return None;
+        }
         Some(MathKern {
             data,
-            heights: word(data, 0)?,
+            heights,
             scale: self.scale,
         })
     }
@@ -599,7 +621,9 @@ pub struct MathGlyphConstruction<'a> {
 
 impl<'a> MathGlyphConstruction<'a> {
     pub fn variant_count(&self) -> u16 {
-        word(self.data, 2).unwrap_or(0)
+        let raw = word(self.data, 2).unwrap_or(0);
+        let avail = self.data.len().saturating_sub(4) / 4;
+        raw.min(avail.min(usize::from(u16::MAX)) as u16)
     }
 
     /// Size variant `index`. O(1).
@@ -654,7 +678,9 @@ impl<'a> GlyphAssembly<'a> {
     }
 
     pub fn part_count(&self) -> u16 {
-        word(self.data, 4).unwrap_or(0)
+        let raw = word(self.data, 4).unwrap_or(0);
+        let avail = self.data.len().saturating_sub(6) / 10;
+        raw.min(avail.min(usize::from(u16::MAX)) as u16)
     }
 
     /// Part `index`. O(1).
@@ -958,6 +984,9 @@ fn assemble_many<'a>(
         counts.add(item);
         parsed.push(item);
     }
+    if parsed.is_empty() {
+        return None;
+    }
     let repeat = repeat_count(counts, o, t)?;
     let mut kinds = Vec::with_capacity(2 * parsed.len());
     joints(parsed.into_iter(), repeat.0, |full, count| {
@@ -996,6 +1025,9 @@ fn assemble<'a>(
             len += 1;
         }
     }
+    if len == 0 {
+        return None;
+    }
     let repeat = repeat_count(counts, o, t)?;
     // SAFETY: the loop above initialized every slot in `buf[..len]`,
     // `len <= buf.len()`, and `MaybeUninit<GlyphPart>` is `#[repr(transparent)]`
@@ -1017,6 +1049,26 @@ fn assemble<'a>(
     // `#[repr(transparent)]` over `(f64, f64)`.
     let kinds = unsafe { std::slice::from_raw_parts(kinds.as_ptr().cast::<(f64, f64)>(), count) };
     Some(solve_assembly(assembly, counts, o, t, repeat, kinds))
+}
+
+/// Checks the 10-byte `MATH` header: major version 1 and that every
+/// non-zero subtable offset (`MathConstants`, `MathGlyphInfo`,
+/// `MathVariants`) lies within `data`. Subtables are validated lazily on
+/// read. O(1).
+pub(crate) fn check_header(data: &[u8]) -> Result<()> {
+    if data.len() < 10 {
+        return Err(TRUNCATED);
+    }
+    if u16_at(data, 0)? != 1 {
+        return Err(Error::Unsupported("MATH version"));
+    }
+    for at in [4, 6, 8] {
+        let offset = u16_at(data, at)?;
+        if offset != 0 && usize::from(offset) > data.len() {
+            return Err(TRUNCATED);
+        }
+    }
+    Ok(())
 }
 
 /// Checks that every subtable, record array, coverage table, and device
@@ -1985,10 +2037,151 @@ mod tests {
         ];
         for (name, table) in malformed {
             assert!(check(&table).is_err(), "{name}");
+            let header_ok = check_header(&table).is_ok();
             let opened = instance(table);
             assert_eq!(opened.advance(3, &mut Scratch::default()), 400.0, "{name}");
-            assert!(opened.math(16.0).is_none(), "{name}");
+            match (header_ok, opened.math(16.0)) {
+                (false, None) => {}
+                (true, Some(math)) => {
+                    let info = math.glyph_info();
+                    let variants = math.variants();
+                    if name == "truncated constants" {
+                        assert!(math.constants().is_none(), "{name}");
+                    } else if let Some(constants) = math.constants() {
+                        for constant in Constant::ALL {
+                            let _ = constants.get(constant);
+                        }
+                    }
+                    assert!(
+                        name != "a device past the end"
+                            || near(
+                                math.constants().unwrap().get(Constant::SubscriptTopMax),
+                                60.0 * 16.0 / 1000.0
+                            ),
+                        "{name}"
+                    );
+                    if name == "a coverage of format 3" {
+                        assert_eq!(info.italic_correction(2), 0.0, "{name}");
+                        assert!(!info.is_extended_shape(2), "{name}");
+                    }
+                    for glyph in [0, 2, 3, 9] {
+                        let _ = info.italic_correction(glyph);
+                        let _ = info.top_accent_attachment(glyph, 400.0);
+                        let _ = info.is_extended_shape(glyph);
+                        for corner in [
+                            Corner::TopRight,
+                            Corner::TopLeft,
+                            Corner::BottomRight,
+                            Corner::BottomLeft,
+                        ] {
+                            if name == "a kern list past the end" {
+                                assert!(info.kern(glyph, corner).is_none(), "{name}");
+                                assert_eq!(info.kern_at(glyph, corner, 50.0), 0.0, "{name}");
+                            } else if let Some(kern) = info.kern(glyph, corner) {
+                                for i in 0..=kern.height_count() {
+                                    let _ = kern.height(i);
+                                    let _ = kern.value(i);
+                                }
+                                let _ = kern.at(50.0);
+                            }
+                        }
+                        for axis in [Axis::Vertical, Axis::Horizontal] {
+                            if let Some(c) = variants.construction(glyph, axis) {
+                                let _ = c.variant_count();
+                                let _ = c.variant(0);
+                                let _ = c.variants().count();
+                                if let Some(a) = c.assembly() {
+                                    let _ = a.italic_correction();
+                                    let _ = a.part_count();
+                                    let _ = a.part(0);
+                                    let _ = a.parts().count();
+                                }
+                            }
+                            let _ = math.stretch(glyph, axis, 50.0);
+                        }
+                    }
+                    if name == "parts past the end" {
+                        assert!(matches!(
+                            math.stretch(1, Axis::Vertical, -10.0),
+                            Stretched::Unchanged
+                        ));
+                    }
+                }
+                (ok, got) => panic!("{name}: header_ok={ok}, math={}", got.is_some()),
+            }
         }
+        // Out-of-bounds header offsets are rejected on open.
+        for at in [4usize, 6, 8] {
+            let mut oob = math(None, None, None);
+            oob[at..at + 2].copy_from_slice(&0x00ffu16.to_be_bytes());
+            assert!(check_header(&oob).is_err(), "offset at {at}");
+            assert!(instance(oob).math(16.0).is_none(), "offset at {at}");
+        }
+        // Truncated MathConstants, bad extended coverage, truncated kern count,
+        // huge/invalid device table, and truncated assembly part count never panic.
+        let mut huge_device = Bytes::default();
+        huge_device.u16(0).u16(u16::MAX).u16(3);
+        let with_huge = instance(math(Some(constants(&[(0, huge_device.0)])), None, None));
+        assert!(near(
+            with_huge
+                .math(1000.0)
+                .unwrap()
+                .constants()
+                .unwrap()
+                .get(Constant::MathLeading),
+            10.0
+        ));
+        let bad_ext = math(
+            None,
+            Some(parent(vec![0; 8], vec![(4, vec![0, 3, 0, 1, 0, 2])])),
+            None,
+        );
+        assert!(
+            !instance(bad_ext)
+                .math(1000.0)
+                .unwrap()
+                .glyph_info()
+                .is_extended_shape(2)
+        );
+        let mut trunc_kern = Bytes::default();
+        trunc_kern.u16(0).u16(1).u16(0).u16(0).u16(0).u16(0);
+        let trunc_kern = parent(
+            trunc_kern.0,
+            vec![(0, coverage1(&[2])), (4, vec![0, 5, 0, 1])],
+        );
+        let trunc_kern_face = instance(math(
+            None,
+            Some(parent(vec![0; 8], vec![(6, trunc_kern)])),
+            None,
+        ));
+        let tk_info = trunc_kern_face.math(1000.0).unwrap().glyph_info();
+        assert!(tk_info.kern(2, Corner::TopRight).is_none());
+        assert_eq!(tk_info.kern_at(2, Corner::TopRight, 10.0), 0.0);
+        let mut trunc_parts = Bytes::default();
+        trunc_parts.i16(0).u16(0).u16(50);
+        let trunc_parts = parent(vec![0, 0, 0, 0], vec![(0, trunc_parts.0)]);
+        let trunc_parts_face = instance(math(
+            None,
+            None,
+            Some(variants(
+                10,
+                [trunc_parts, vec![0, 0, 0, 0]],
+                vec![0, 0, 0, 0],
+            )),
+        ));
+        let tp_math = trunc_parts_face.math(1000.0).unwrap();
+        let tp_asm = tp_math
+            .variants()
+            .construction(1, Axis::Vertical)
+            .unwrap()
+            .assembly()
+            .unwrap();
+        assert_eq!(tp_asm.part_count(), 0);
+        assert_eq!(tp_asm.parts().count(), 0);
+        assert!(matches!(
+            tp_math.stretch(1, Axis::Vertical, -10.0),
+            Stretched::Unchanged
+        ));
         // A device table of an unknown format is valid and moves nothing.
         let mut unknown = Bytes::default();
         unknown.u16(10).u16(12).u16(7);
