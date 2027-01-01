@@ -194,7 +194,7 @@ fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool
                 continue;
             }
             let mut cost = u(fl, fh);
-            if cost >= best_cost {
+            if cost > best_cost + 1e-6 {
                 continue;
             }
             let mut bm = below_bits[i];
@@ -1107,6 +1107,7 @@ mod tests {
         assert!(scratch.dp.masks[0] & scratch.dp.masks[2] != 0);
         assert!(scratch.dp.masks[1] & scratch.dp.masks[2] != 0);
         assert_eq!(scratch.dp.masks[0] & scratch.dp.masks[1], 0);
+        assert_eq!(scratch.dp.solved.len(), 3);
         // Verify > 63 masks forces the cold DP path instead of the 64-bit certificate.
         let mut many_hints = Hints {
             stems: vec![
@@ -1126,86 +1127,96 @@ mod tests {
                 .collect(),
         };
         let mut cmds2 = cmds.clone();
+        let mut scratch2 = Scratch::default();
         let mut out2 = Vec::new();
         assert!(fit(
             &mut cmds2,
             &mut many_hints,
             &blues,
             0.01,
-            &mut scratch,
+            &mut scratch2,
             &mut out2
         ));
         // Cold DP writes `dp.solved` with one entry per horizontal stem.
-        assert_eq!(scratch.dp.solved.len(), 2);
+        assert_eq!(scratch2.dp.solved.len(), 2);
     }
 
     #[test]
     fn decoupled_cert_matches_dag_shadowing_on_four_stem_cases() {
         // Masks: A=1, B=2, C=4, D=8, E=16.
-        // Counterexample 1: {A,D}, {A,B,E}, {B,C}, {C,D,E}
-        // Counterexample 2: {A,E,D}, {A,B}, {B,C,E}, {C,D}
+        // Counterexample 1: {A,D}, {A,B,E}, {B,C}, {C,D,E} -> edge (0, 3) active in DAG.
+        // Counterexample 2: {A,E,D}, {A,B}, {B,C,E}, {C,D} -> edge (0, 3) shadowed in DAG.
         let mask_sets = [
             [1 | 8, 1 | 2 | 16, 2 | 4, 4 | 8 | 16],
             [1 | 16 | 8, 1 | 2, 2 | 4 | 16, 4 | 8],
         ];
-        // Stem 0 is free (width 0.7); stems 1, 2, 3 are fixed with tight gaps
-        // that make exact backward `below_bits` disagree with naive forward `above`.
-        for masks in mask_sets {
-            let specs = [
-                StemSpec {
-                    low: 0.35,
-                    high: 1.05,
-                    raw_width: 0.7,
-                    width: 0.7,
-                    pinned: None,
-                    blue_low: None,
-                    blue_high: None,
-                },
-                StemSpec {
-                    low: 1.50,
-                    high: 2.50,
-                    raw_width: 1.0,
-                    width: 1.0,
-                    pinned: Some((1.0, 2.0)),
-                    blue_low: None,
-                    blue_high: None,
-                },
-                StemSpec {
-                    low: 3.00,
-                    high: 4.00,
-                    raw_width: 1.0,
-                    width: 1.0,
-                    pinned: Some((3.0, 4.0)),
-                    blue_low: None,
-                    blue_high: None,
-                },
-                StemSpec {
-                    low: 4.30,
-                    high: 5.30,
-                    raw_width: 1.0,
-                    width: 1.0,
-                    pinned: Some((4.0, 5.0)),
-                    blue_low: None,
-                    blue_high: None,
-                },
-            ];
-            let unary = place_free_unary(specs[0].low, specs[0].high, specs[0].width, false).0;
-            if decoupled_cert_ok(&specs, &masks, true) {
-                let mut dp = DpScratch {
-                    specs: specs.to_vec(),
-                    masks: masks.to_vec(),
-                    order: vec![0, 1, 2, 3],
-                    ..DpScratch::default()
-                };
-                solve_dag_cold(&mut dp, true, &[0, 1, 2, 3], &[]);
-                assert!(
-                    (dp.solved[0].0 - unary.0).abs() < 1e-4
-                        && (dp.solved[0].1 - unary.1).abs() < 1e-4,
-                    "certificate accepted {masks:?} but unary {unary:?} != dag {:?}",
-                    dp.solved[0]
-                );
-            }
-        }
+        // Stem 0 is free (width 0.7), stem 1 is neutral, and stem 3 pulls stem 0
+        // down from (0.3, 1.0) to (0.0, 0.7) whenever (0, 3) is an active DAG edge.
+        let specs = [
+            StemSpec {
+                low: 0.35,
+                high: 1.05,
+                raw_width: 0.7,
+                width: 0.7,
+                pinned: None,
+                blue_low: None,
+                blue_high: None,
+            },
+            StemSpec {
+                low: 2.00,
+                high: 3.00,
+                raw_width: 1.0,
+                width: 1.0,
+                pinned: Some((2.0, 3.0)),
+                blue_low: None,
+                blue_high: None,
+            },
+            StemSpec {
+                low: 3.50,
+                high: 4.50,
+                raw_width: 1.0,
+                width: 1.0,
+                pinned: Some((4.0, 5.0)),
+                blue_low: None,
+                blue_high: None,
+            },
+            StemSpec {
+                low: 5.00,
+                high: 6.00,
+                raw_width: 1.0,
+                width: 1.0,
+                pinned: Some((4.0, 5.0)),
+                blue_low: None,
+                blue_high: None,
+            },
+        ];
+        let unary = place_free_unary(specs[0].low, specs[0].high, specs[0].width, false).0;
+        assert!(!decoupled_cert_ok(&specs, &mask_sets[0], true));
+        let mut dp0 = DpScratch {
+            specs: specs.to_vec(),
+            masks: mask_sets[0].to_vec(),
+            order: vec![0, 1, 2, 3],
+            ..DpScratch::default()
+        };
+        solve_dag_cold(&mut dp0, true, &[0, 1, 2, 3], &[]);
+        assert!(
+            (dp0.solved[0].0 - 0.0).abs() < 1e-4 && (dp0.solved[0].1 - 0.7).abs() < 1e-4,
+            "expected stem 0 pulled to (0.0, 0.7), got {:?}",
+            dp0.solved[0]
+        );
+        assert!(decoupled_cert_ok(&specs, &mask_sets[1], true));
+        let mut dp1 = DpScratch {
+            specs: specs.to_vec(),
+            masks: mask_sets[1].to_vec(),
+            order: vec![0, 1, 2, 3],
+            ..DpScratch::default()
+        };
+        solve_dag_cold(&mut dp1, true, &[0, 1, 2, 3], &[]);
+        assert!(
+            (dp1.solved[0].0 - unary.0).abs() < 1e-4 && (dp1.solved[0].1 - unary.1).abs() < 1e-4,
+            "certificate accepted shadowed set but unary {unary:?} != dag {:?}",
+            dp1.solved[0]
+        );
     }
 
     #[test]
