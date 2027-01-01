@@ -8,9 +8,11 @@
 //!
 //! - A CFF or CFF2 glyph with horizontal stem hints fits them
 //!   ([`hinted`]): each `hstem`, edge hints included, snaps to the
-//!   Private DICT's alignment zones ([`blues`]) or the grid at a whole
-//!   pixel width of at least one, and its points follow the stems
-//!   `hintmask` makes active where they are drawn.
+//!   Private DICT's alignment zones ([`blues`]) or the grid with a
+//!   unified `DeadZone(0.15)` optical width anchored on one edge (whole
+//!   pixel widths when inside the dead zone or at least one pixel),
+//!   resolving conflicts with a global 1D DP/DAG solver; its points
+//!   follow the stems `hintmask` makes active where they are drawn.
 //! - Any other glyph is analysed ([`autofit`]): segments and edges are
 //!   found on the outline and linked into stems, and fitted against the
 //!   blue zones and standard stem heights ([`globals`]) of the script of
@@ -20,12 +22,14 @@
 //! The method follows the published FreeType auto-hinter design (David
 //! Turner's pages at <https://freetype.org/autohinting/>, and Turner and
 //! Lemberg, "Real-Time Grid Fitting of Typographic Outlines", TUGboat
-//! 24:3, 2003); no FreeType code was read. Every fitted edge lands on a
-//! whole pixel and moves at most one pixel, so every point does, and an
-//! edge already on a whole pixel stays: fitting a hinted glyph's fitted
-//! outline again by its fitted hints leaves it in place, while analysing
-//! a fitted outline again can find segments where fitting flattened a
-//! curve or closed a counter, and move it.
+//! 24:3, 2003); no FreeType code was read. Every fitted stem anchors at
+//! least one edge on a whole pixel (or blue zone) and every point moves
+//! by at most one pixel, while an unlinked edge inside a sub-pixel gap
+//! keeps its proportional position without rounding. An edge already on
+//! a whole pixel stays: fitting a hinted glyph's fitted outline again by
+//! its fitted hints leaves it in place, while analysing a fitted outline
+//! again can find segments where fitting flattened a curve or closed a
+//! counter, and move it.
 
 pub mod autofit;
 pub mod blues;
@@ -306,24 +310,51 @@ fn place_from(anchor: f32, free: f32, width: f32, up: bool) -> Option<f32> {
 pub(crate) fn place_free_unary(low: f32, high: f32, width: f32, is_int: bool) -> ((f32, f32), f32) {
     let mid = 0.5 * (low + high);
     if !is_int {
-        let ba = round(low);
-        let b = (ba, ba + width);
-        let ta = round(high);
-        let t = (ta - width, ta);
-        let b_ok = (b.0 - low).abs() <= 1.0 && (b.1 - high).abs() <= 1.0;
-        let t_ok = (t.0 - low).abs() <= 1.0 && (t.1 - high).abs() <= 1.0;
-        if !b_ok && !t_ok {
-            return (b, 0.0);
-        }
-        let db = 0.5 * (b.0 + b.1) - mid;
-        let dt = 0.5 * (t.0 + t.1) - mid;
-        let cb = db * db;
-        let ct = dt * dt + 1e-5;
-        let (best, best_c, alt_c) = if t_ok && (!b_ok || ct < cb) {
-            (t, ct, if b_ok { cb } else { f32::INFINITY })
-        } else {
-            (b, cb, if t_ok { ct } else { f32::INFINITY })
+        let lf = low.floor();
+        let hf = high.floor();
+        let hw = 0.5 * width;
+        let t_tie = if on_grid(hf - width) { 0.0 } else { 1e-5 };
+        let mut best = (0.0f32, 0.0f32);
+        let mut best_c = f32::INFINITY;
+        let mut alt_c = f32::INFINITY;
+        let mut consider = |fl: f32, fh: f32, d: f32, tie: f32, ok: bool| {
+            if ok {
+                let c = d * d + tie;
+                if c < best_c {
+                    alt_c = best_c;
+                    best_c = c;
+                    best = (fl, fh);
+                } else if c < alt_c {
+                    alt_c = c;
+                }
+            }
         };
+        let db = lf + hw - mid;
+        let b0h = lf + width;
+        consider(lf, b0h, db, 0.0, (b0h - high).abs() <= 1.0 && width >= 0.0);
+        let b1h = lf + 1.0 + width;
+        consider(
+            lf + 1.0,
+            b1h,
+            db + 1.0,
+            0.0,
+            (b1h - high).abs() <= 1.0 && width >= 0.0,
+        );
+        let dt = hf - hw - mid;
+        let t0l = hf - width;
+        consider(t0l, hf, dt, t_tie, (t0l - low).abs() <= 1.0 && width >= 0.0);
+        let t1l = hf + 1.0 - width;
+        consider(
+            t1l,
+            hf + 1.0,
+            dt + 1.0,
+            t_tie,
+            (t1l - low).abs() <= 1.0 && width >= 0.0,
+        );
+        if !best_c.is_finite() {
+            let a = round(low);
+            return ((a, a + width), 0.0);
+        }
         let dm = (0.5 * (best.0 + best.1) - mid).abs();
         let shift_du = (1.0 - 2.0 * dm).max(0.0);
         let mut du = (alt_c - best_c).max(0.0).min(shift_du);
@@ -332,18 +363,6 @@ pub(crate) fn place_free_unary(low: f32, high: f32, width: f32, is_int: bool) ->
             let dw = width - rw;
             let relax_du = (LAMBDA_W * dw * dw - best_c).max(0.0);
             du = du.min(relax_du);
-        }
-        let lf = low.floor();
-        let ba2 = if ba == lf { lf + 1.0 } else { lf };
-        if (ba2 - low).abs() <= 1.0 && (ba2 + width - high).abs() <= 1.0 {
-            let d = 0.5 * (2.0 * ba2 + width) - mid;
-            du = du.min((d * d - best_c).max(0.0));
-        }
-        let hf = high.floor();
-        let ta2 = if ta == hf { hf + 1.0 } else { hf };
-        if (ta2 - width - low).abs() <= 1.0 && (ta2 - high).abs() <= 1.0 {
-            let d = 0.5 * (2.0 * ta2 - width) - mid;
-            du = du.min((d * d + 1e-5 - best_c).max(0.0));
         }
         return (best, du);
     }
@@ -521,38 +540,41 @@ fn build_cands(s: &StemSpec) -> CandList {
         return list;
     }
     let lf = s.low.floor();
+    let mut push_anchor = |fl: f32, fh: f32| {
+        if valid(fl, fh) {
+            list.push(fl, fh, unary_cost(s, fl, fh));
+        }
+    };
     if s.width < 1.0 || !on_grid(s.width) {
-        if s.low - lf <= 1e-5 && valid(lf - 1.0, lf - 1.0 + s.width) {
-            list.push(
-                lf - 1.0,
-                lf - 1.0 + s.width,
-                unary_cost(s, lf - 1.0, lf - 1.0 + s.width),
-            );
+        if s.low - lf <= 1e-5 {
+            push_anchor(lf - 1.0, lf - 1.0 + s.width);
         }
         for kk in [lf, lf + 1.0] {
-            if valid(kk, kk + s.width) {
-                list.push(kk, kk + s.width, unary_cost(s, kk, kk + s.width));
-            }
+            push_anchor(kk, kk + s.width);
+        }
+        if (lf + 1.0) - s.low <= 1e-5 {
+            push_anchor(lf + 2.0, lf + 2.0 + s.width);
         }
         let hf = s.high.floor();
-        if s.high - hf <= 1e-5 && valid(hf - 1.0 - s.width, hf - 1.0) {
-            list.push(
-                hf - 1.0 - s.width,
-                hf - 1.0,
-                unary_cost(s, hf - 1.0 - s.width, hf - 1.0),
-            );
+        if s.high - hf <= 1e-5 {
+            push_anchor(hf - 1.0 - s.width, hf - 1.0);
         }
         for mm in [hf, hf + 1.0] {
-            if valid(mm - s.width, mm) {
-                list.push(mm - s.width, mm, unary_cost(s, mm - s.width, mm));
-            }
+            push_anchor(mm - s.width, mm);
+        }
+        if (hf + 1.0) - s.high <= 1e-5 {
+            push_anchor(hf + 2.0 - s.width, hf + 2.0);
         }
         if s.width > 1.0 + 1e-4 {
             let rw = s.width.floor().max(1.0);
+            if s.low - lf <= 1e-5 {
+                push_anchor(lf - 1.0, lf - 1.0 + rw);
+            }
             for kk in [lf, lf + 1.0] {
-                if valid(kk, kk + rw) {
-                    list.push(kk, kk + rw, unary_cost(s, kk, kk + rw));
-                }
+                push_anchor(kk, kk + rw);
+            }
+            if (lf + 1.0) - s.low <= 1e-5 {
+                push_anchor(lf + 2.0, lf + 2.0 + rw);
             }
         }
     } else {
@@ -560,17 +582,14 @@ fn build_cands(s: &StemSpec) -> CandList {
             if w < 1.0 {
                 continue;
             }
-            if s.low - lf <= 1e-5 && valid(lf - 1.0, lf - 1.0 + w) {
-                list.push(
-                    lf - 1.0,
-                    lf - 1.0 + w,
-                    unary_cost(s, lf - 1.0, lf - 1.0 + w),
-                );
+            if s.low - lf <= 1e-5 {
+                push_anchor(lf - 1.0, lf - 1.0 + w);
             }
             for kk in [lf, lf + 1.0] {
-                if valid(kk, kk + w) {
-                    list.push(kk, kk + w, unary_cost(s, kk, kk + w));
-                }
+                push_anchor(kk, kk + w);
+            }
+            if (lf + 1.0) - s.low <= 1e-5 {
+                push_anchor(lf + 2.0, lf + 2.0 + w);
             }
         }
     }
@@ -659,8 +678,8 @@ pub(crate) fn solve_chain_dp_cold(dp: &mut DpScratch) {
 /// for `k > 128`). Solves in one exact pass when no two free stems share an
 /// edge, via exact 1D DP with broken links for simple chains, and otherwise
 /// via 4 alternating sweeps of exact coordinate + stressed pair descent.
-/// O(k² · m_extra + k · C²) for k stems, C ≤ [`MAX_CANDS`], and m_extra masks
-/// beyond 63.
+/// O(k³ · m_extra + k³ · C + k² · C²) for k stems, C ≤ [`MAX_CANDS`], and
+/// m_extra masks beyond 63.
 #[cold]
 #[inline(never)]
 pub(crate) fn solve_dag_cold(
@@ -993,7 +1012,8 @@ pub(crate) fn solve_dag_cold(
 
 /// Cold fallback for DAGs with more than 128 stems (only reachable in
 /// autofit on unusually complex outlines; CFF caps `MAX_STEMS` at 96).
-/// O(k² · m_extra + k · C²).
+/// O(k³ · m_extra + k² · C) for k stems, C ≤ [`MAX_CANDS`], and m_extra masks
+/// beyond 63.
 #[cold]
 #[inline(never)]
 fn solve_dag_wide_cold(

@@ -26,17 +26,17 @@
 //!    em past the overshoot. A round edge nearer the overshoot takes the
 //!    overshoot's fitted position ([`ScaledStyle::place`]).
 //! 5. **Fitting**, in pixels: an edge already on a whole pixel stays, and
-//!    blue edges go to their zones; then stems with one edge placed, the
-//!    other at the stem's width from it (the standard height when within a
-//!    quarter of it and half a pixel, rounded, at least a pixel), a blue
-//!    edge giving up its zone when no such width keeps the other within a
-//!    pixel; then free stems, their lower edge on the grid; then serifs at
-//!    their rounded distance from their stem's edge; then single edges at
-//!    their proportion between the placed edges below and above, rounded
-//!    and kept between them. Last, a stem whose edges were placed apart
-//!    under a pixel from each other gets a pixel at least, its edge
-//!    outside a zone moving from the other, or both placed as a free stem.
-//!    Every edge lands on a whole pixel within a pixel of where it was.
+//!    blue edges go to their zones; stems use the unified `DeadZone(0.15)`
+//!    optical width (whole pixel widths inside the dead zone or at least
+//!    one pixel), with a single-pass optimality certificate falling back to
+//!    a two-sided global 1D DP/DAG solver whenever gap compression could
+//!    beat the unary optimum; serifs sit at their rounded distance from
+//!    their stem's edge; single edges sit at their proportion between the
+//!    placed edges below and above, rounded unless the gap between those
+//!    bounds is under a pixel (in which case proportionality is kept
+//!    unrounded), and clamped within a pixel of where they were. Every
+//!    stem anchors at least one edge on a whole pixel or blue zone, and
+//!    every point moves by at most one pixel.
 //! 6. **Points:** a segment's points move with its edge; strong points
 //!    (on-curve points where the contour turns by more than arctan(1/12))
 //!    take their proportion between the nearest
@@ -616,8 +616,9 @@ fn pair(edges: &[Edge], a: u32, b: u32) -> (u32, u32) {
 
 /// Places `edge`, in no stem, unless it is of tips alone: in proportion
 /// between the placed edges next below and above it, their positions before
-/// and after fitting, rounded, within a pixel of where it was and between
-/// them. O(1).
+/// and after fitting, rounded unless the gap between them is under a pixel
+/// (keeping proportionality without rounding), clamped within a pixel of
+/// where it was and between them. O(1).
 fn single(edge: &mut Edge, low: Option<(f32, f32)>, high: Option<(f32, f32)>) {
     if edge.tip {
         return;
@@ -632,12 +633,17 @@ fn single(edge: &mut Edge, low: Option<(f32, f32)>, high: Option<(f32, f32)>) {
         // Inside a sub-pixel gap (< 1 px) between two placed edges, preserve
         // proportionality instead of slamming interior edges onto either bound
         // and inverting thin nested contours.
-        (Some((_, l)), Some((_, h))) if h - l < 1.0 - 1e-4 => target,
-        _ => round(target),
+        (Some((_, l)), Some((_, h))) if h - l < 1.0 - 1e-4 => {
+            target.clamp(original - 1.0, original + 1.0)
+        }
+        _ => {
+            let mut f = round(target);
+            if (f - original).abs() > 1.0 {
+                f += if f > original { -1.0 } else { 1.0 };
+            }
+            f
+        }
     };
-    if (fitted - original).abs() > 1.0 {
-        fitted += if fitted > original { -1.0 } else { 1.0 };
-    }
     if let Some((_, low)) = low {
         fitted = fitted.max(low);
     }
@@ -921,5 +927,29 @@ mod tests {
         ];
         positions.sort_by(f32::total_cmp);
         assert!(positions.is_sorted_by(|&a, &b| total_key(a) < total_key(b)));
+    }
+
+    #[test]
+    fn single_unrounded_clamps_without_full_pixel_jump() {
+        let mut edge = Edge {
+            original: 0.3,
+            pos: 0.3,
+            fitted: 0.3,
+            top: false,
+            round: false,
+            tip: false,
+            serif: NONE,
+            link: NONE,
+            in_stem: false,
+            longest: [0.0; 2],
+            blue: false,
+            placed: false,
+        };
+        single(&mut edge, Some((0.0, 1.000_005)), Some((0.6, 1.600_005)));
+        assert!(
+            (edge.fitted - 1.3).abs() < 1e-5,
+            "expected clamp to 1.3 without -1.0 jump, got {}",
+            edge.fitted
+        );
     }
 }

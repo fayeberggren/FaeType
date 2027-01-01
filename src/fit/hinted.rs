@@ -83,10 +83,11 @@ fn stem_mask_bits(mask_bits: &[u128], pre_mask: bool, si: usize) -> u64 {
 
 /// Exact decoupled certificate for sorted stems where `total_g >= min_du`
 /// only because of non-collapsing gaps against fixed (`pinned`, unrelaxable)
-/// neighbours. Returns `true` only when every free stem has `width < 1.0`,
-/// shares no co-active edge with another free stem, and its unary optimum
-/// strictly beats every alternative candidate under exact incident `pair_cost`.
-/// O(k²).
+/// neighbours. Uses the same backward `below_bits` shadowing relation as
+/// `solve_dag_cold` and returns `true` only when every free stem has
+/// `width < 1.0`, shares no co-active edge with another free stem, and its
+/// unary optimum strictly beats every alternative candidate under exact
+/// incident `pair_cost`. O(k³).
 #[inline(always)]
 fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool {
     let k = specs.len();
@@ -102,7 +103,36 @@ fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool
                     && (s.blue_low.is_some() || s.blue_high.is_some()))
         )
     };
+    if !specs.iter().any(|s| !is_fixed(s)) {
+        return true;
+    }
     let coactive = |a: usize, b: usize| !has_masks || (masks[a] & masks[b]) != 0;
+    let mut below_bits = [0u64; 64];
+    for i in 0..k {
+        let cur_low = specs[i].low;
+        for j in (0..i).rev() {
+            let j_high = specs[j].high;
+            if cur_low <= j_high + 1.0 / 1024.0 || !coactive(j, i) {
+                continue;
+            }
+            let mut bm = below_bits[i];
+            let mut shadowed = false;
+            while bm != 0 {
+                let m = bm.trailing_zeros() as usize;
+                bm &= bm - 1;
+                if specs[m].low > j_high + 1.0 / 1024.0 && coactive(j, m) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if !shadowed {
+                below_bits[i] |= 1u64 << j;
+                if !has_masks {
+                    break;
+                }
+            }
+        }
+    }
     for i in 0..k {
         let s = &specs[i];
         if is_fixed(s) {
@@ -112,6 +142,15 @@ fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool
         if s.pinned.is_some() || s.width >= 1.0 {
             return false;
         }
+        let lf = s.low.floor();
+        let hf = s.high.floor();
+        if s.low - lf <= 1e-5
+            || (lf + 1.0) - s.low <= 1e-5
+            || s.high - hf <= 1e-5
+            || (hf + 1.0) - s.high <= 1e-5
+        {
+            return false;
+        }
         let ((bfl, bfh), _) = place_free_unary(s.low, s.high, s.width, false);
         let mid = 0.5 * (s.low + s.high);
         let u = |fl: f32, fh: f32| {
@@ -119,57 +158,27 @@ fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool
             d * d + if on_grid(fl) { 0.0 } else { 1e-5 }
         };
         let mut best_cost = u(bfl, bfh);
-        // Immediate co-active neighbours below and above `i` (all must be fixed).
-        let mut below = [0usize; 8];
-        let mut n_below = 0usize;
-        for j in (0..i).rev() {
-            if s.low <= specs[j].high + 1.0 / 1024.0 || !coactive(j, i) {
-                continue;
-            }
-            if (0..n_below).any(|bi| {
-                let m = below[bi];
-                specs[m].low > specs[j].high + 1.0 / 1024.0 && coactive(j, m)
-            }) {
-                continue;
-            }
-            if !is_fixed(&specs[j]) || n_below == below.len() {
+        // Immediate co-active neighbours matching `solve_dag_cold`'s `below_bits`.
+        let mut bm = below_bits[i];
+        while bm != 0 {
+            let j = bm.trailing_zeros() as usize;
+            bm &= bm - 1;
+            if !is_fixed(&specs[j]) {
                 return false;
             }
-            below[n_below] = j;
-            n_below += 1;
             let (p_hi, p_fhi) = (specs[j].high, specs[j].pinned.unwrap().1);
             best_cost += pair_cost(p_hi, s.low, p_fhi, bfl);
-            if !has_masks {
-                break;
-            }
         }
-        let mut above = [0usize; 8];
-        let mut n_above = 0usize;
-        for j in (i + 1)..k {
-            if specs[j].low <= s.high + 1.0 / 1024.0 || !coactive(i, j) {
+        let i_bit = 1u64 << i;
+        for m in (i + 1)..k {
+            if (below_bits[m] & i_bit) == 0 {
                 continue;
             }
-            if (0..n_above).any(|ai| {
-                let m = above[ai];
-                specs[j].low > specs[m].high + 1.0 / 1024.0 && coactive(m, j)
-            }) {
-                continue;
-            }
-            if !is_fixed(&specs[j]) || n_above == above.len() {
+            if !is_fixed(&specs[m]) {
                 return false;
             }
-            above[n_above] = j;
-            n_above += 1;
-            let (p_lo, p_flo) = (specs[j].low, specs[j].pinned.unwrap().0);
+            let (p_lo, p_flo) = (specs[m].low, specs[m].pinned.unwrap().0);
             best_cost += pair_cost(s.high, p_lo, bfh, p_flo);
-            if !has_masks {
-                break;
-            }
-        }
-        let lf = s.low.floor();
-        let hf = s.high.floor();
-        if s.low - lf <= 1e-5 || s.high - hf <= 1e-5 {
-            return false;
         }
         let cands = [
             (lf, lf + s.width),
@@ -188,13 +197,19 @@ fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool
             if cost >= best_cost {
                 continue;
             }
-            for &j in &below[..n_below] {
+            let mut bm = below_bits[i];
+            while bm != 0 {
+                let j = bm.trailing_zeros() as usize;
+                bm &= bm - 1;
                 cost += pair_cost(specs[j].high, s.low, specs[j].pinned.unwrap().1, fl);
             }
-            for &j in &above[..n_above] {
-                cost += pair_cost(s.high, specs[j].low, fh, specs[j].pinned.unwrap().0);
+            for m in (i + 1)..k {
+                if (below_bits[m] & i_bit) == 0 {
+                    continue;
+                }
+                cost += pair_cost(s.high, specs[m].low, fh, specs[m].pinned.unwrap().0);
             }
-            if cost < best_cost - 1e-6 {
+            if cost <= best_cost + 1e-6 {
                 return false;
             }
         }
@@ -340,7 +355,7 @@ pub fn fit(
             .mask_bits
             .extend(hints.masks.iter().map(|(_, m)| mask_to_u128(m)));
     }
-    let mut conflict = false;
+    let mut conflict = hints.masks.len() > 63;
     let mut total_g = 0.0f32;
     let mut min_du = f32::INFINITY;
     let mut has_prev = false;
@@ -375,10 +390,12 @@ pub fn fit(
             *has_prev = true;
             *prev_lo = lo;
         } else {
+            let mut uncovered = my_mask;
             for &(p_lo, p_hi, p_fhi, p_mask) in placed_info.iter().rev() {
-                if (my_mask & p_mask) == 0 {
+                if (uncovered & p_mask) == 0 {
                     continue;
                 }
+                uncovered &= !p_mask;
                 let g_raw = lo - p_hi;
                 if lo < p_lo || lo <= p_hi + 1.0 / 1024.0 {
                     *conflict = true;
@@ -391,7 +408,9 @@ pub fn fit(
                         *total_g += LAMBDA_G * dg * dg;
                     }
                 }
-                break;
+                if uncovered == 0 || *conflict {
+                    break;
+                }
             }
         }
     };
@@ -542,11 +561,10 @@ pub fn fit(
             }) {
                 let both_blue = b.2;
                 let pair = (b.0, b.1);
-                bl = Some(pair.0);
                 let du = if both_blue {
-                    bh = Some(pair.1);
                     f32::INFINITY
                 } else {
+                    bl = Some(pair.0);
                     pinned_du(lo, hi, w, pair.0, pair.1, true)
                 };
                 pinned = Some(pair);
@@ -565,11 +583,10 @@ pub fn fit(
             }) {
                 let both_blue = t.2;
                 let pair = (t.0, t.1);
-                bh = Some(pair.1);
                 let du = if both_blue {
-                    bl = Some(pair.0);
                     f32::INFINITY
                 } else {
+                    bh = Some(pair.1);
                     pinned_du(lo, hi, w, pair.0, pair.1, false)
                 };
                 pinned = Some(pair);
@@ -668,29 +685,17 @@ pub fn fit(
         return false;
     }
 
+    let mut ran_dp = false;
     if conflict || (total_g > 0.0 && total_g >= min_du - 1e-5) {
         let cert_ok = !conflict
             && hints.masks.len() <= 63
             && decoupled_cert_ok(&scratch.dp.specs, &scratch.dp.masks, has_masks);
         if !cert_ok {
             resolve_hints_dp_cold(hints, blues, scale, inv_scale, scratch, stems);
-        } else {
-            let mut i = 0usize;
-            while i < scratch.edges.len() {
-                let si = scratch.edges[i].stem;
-                let stem = &mut hints.stems[si];
-                if i + 1 < scratch.edges.len() && scratch.edges[i + 1].stem == si {
-                    let (lu, hu) = (scratch.edges[i].fitted, scratch.edges[i + 1].fitted);
-                    (stem.position, stem.width) = (lu, hu - lu);
-                    i += 2;
-                } else {
-                    let fu = scratch.edges[i].fitted;
-                    stem.position = if stem.width != -21.0 { fu } else { fu + 21.0 };
-                    i += 1;
-                }
-            }
+            ran_dp = true;
         }
-    } else {
+    }
+    if !ran_dp {
         let mut i = 0usize;
         while i < scratch.edges.len() {
             let si = scratch.edges[i].stem;
@@ -779,10 +784,33 @@ pub fn fit(
         };
         let slice = &active[a_start..a_end];
         if slice.is_empty() {
-            from = stop;
-            continue;
-        }
-        if slice.len() <= 8 {
+            for i in from..stop {
+                match &mut commands[i] {
+                    Command::Move(p) => {
+                        move_orig = Some(*p);
+                        move_fitted_y = p[1];
+                        last_orig_end = None;
+                    }
+                    Command::Line(p) | Command::Quad(_, p) | Command::Cubic(_, _, p) => {
+                        last_orig_end = Some((i, *p));
+                    }
+                    Command::Close => {
+                        if let (Some(mp), Some((li, lp))) = (move_orig.take(), last_orig_end.take())
+                            && mp == lp
+                        {
+                            match &mut commands[li] {
+                                Command::Line(p)
+                                | Command::Quad(_, p)
+                                | Command::Cubic(_, _, p) => {
+                                    p[1] = move_fitted_y;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        } else if slice.len() <= 8 {
             let (f0, ff0, _) = slice[0];
             let last = slice.len() - 1;
             let (fl, ffl, _) = slice[last];
@@ -1019,5 +1047,281 @@ mod tests {
             assert_eq!(map(&edges, last + 3.0), fitted + 3.0);
         }
         assert_eq!(map(&[], 5.0), 5.0);
+    }
+
+    fn mask_with(stems: &[usize]) -> [u8; MAX_STEMS / 8] {
+        let mut m = [0u8; MAX_STEMS / 8];
+        for &s in stems {
+            m[s / 8] |= 0x80 >> (s % 8);
+        }
+        m
+    }
+
+    #[test]
+    fn multi_mask_check_prev_checks_all_uncovered_bits_and_many_masks() {
+        use crate::outline::Stem;
+
+        // Stem 0 (mask A) and stem 1 (mask B) precede stem 2 (mask A|B).
+        // Stem 2 sits cleanly above stem 1 (mask B), while colliding/crushing
+        // the gap with stem 0 (mask A). check_prev must not stop at stem 1.
+        let mut hints = Hints {
+            stems: vec![
+                Stem {
+                    position: 0.0,
+                    width: 100.0,
+                    horizontal: true,
+                },
+                Stem {
+                    position: 10.0,
+                    width: 20.0,
+                    horizontal: true,
+                },
+                Stem {
+                    position: 100.5,
+                    width: 100.0,
+                    horizontal: true,
+                },
+            ],
+            masks: vec![(0, mask_with(&[0, 2])), (2, mask_with(&[1, 2]))],
+        };
+        let mut cmds = vec![
+            Command::Move([0.0, 0.0]),
+            Command::Line([0.0, 200.0]),
+            Command::Line([100.0, 200.0]),
+            Command::Line([100.0, 0.0]),
+            Command::Close,
+        ];
+        let blues = Blues::default();
+        let mut scratch = Scratch::default();
+        let mut out_stems = Vec::new();
+        assert!(fit(
+            &mut cmds,
+            &mut hints,
+            &blues,
+            0.01,
+            &mut scratch,
+            &mut out_stems
+        ));
+        // Stem 2's mask overlaps stem 0 (0..100, width 1.0 px) with raw gap 0.005 px
+        // and must have entered the cold DAG solver (not skipped past stem 1).
+        assert!(scratch.dp.masks[0] & scratch.dp.masks[2] != 0);
+        assert!(scratch.dp.masks[1] & scratch.dp.masks[2] != 0);
+        assert_eq!(scratch.dp.masks[0] & scratch.dp.masks[1], 0);
+        // Verify > 63 masks forces the cold DP path instead of the 64-bit certificate.
+        let mut many_hints = Hints {
+            stems: vec![
+                Stem {
+                    position: 0.0,
+                    width: 100.0,
+                    horizontal: true,
+                },
+                Stem {
+                    position: 200.0,
+                    width: 100.0,
+                    horizontal: true,
+                },
+            ],
+            masks: (0..64)
+                .map(|i| (i % 2, mask_with(if i % 2 == 0 { &[0] } else { &[1] })))
+                .collect(),
+        };
+        let mut cmds2 = cmds.clone();
+        let mut out2 = Vec::new();
+        assert!(fit(
+            &mut cmds2,
+            &mut many_hints,
+            &blues,
+            0.01,
+            &mut scratch,
+            &mut out2
+        ));
+        // Cold DP writes `dp.solved` with one entry per horizontal stem.
+        assert_eq!(scratch.dp.solved.len(), 2);
+    }
+
+    #[test]
+    fn decoupled_cert_matches_dag_shadowing_on_four_stem_cases() {
+        // Masks: A=1, B=2, C=4, D=8, E=16.
+        // Counterexample 1: {A,D}, {A,B,E}, {B,C}, {C,D,E}
+        // Counterexample 2: {A,E,D}, {A,B}, {B,C,E}, {C,D}
+        let mask_sets = [
+            [1 | 8, 1 | 2 | 16, 2 | 4, 4 | 8 | 16],
+            [1 | 16 | 8, 1 | 2, 2 | 4 | 16, 4 | 8],
+        ];
+        // Stem 0 is free (width 0.7); stems 1, 2, 3 are fixed with tight gaps
+        // that make exact backward `below_bits` disagree with naive forward `above`.
+        for masks in mask_sets {
+            let specs = [
+                StemSpec {
+                    low: 0.35,
+                    high: 1.05,
+                    raw_width: 0.7,
+                    width: 0.7,
+                    pinned: None,
+                    blue_low: None,
+                    blue_high: None,
+                },
+                StemSpec {
+                    low: 1.50,
+                    high: 2.50,
+                    raw_width: 1.0,
+                    width: 1.0,
+                    pinned: Some((1.0, 2.0)),
+                    blue_low: None,
+                    blue_high: None,
+                },
+                StemSpec {
+                    low: 3.00,
+                    high: 4.00,
+                    raw_width: 1.0,
+                    width: 1.0,
+                    pinned: Some((3.0, 4.0)),
+                    blue_low: None,
+                    blue_high: None,
+                },
+                StemSpec {
+                    low: 4.30,
+                    high: 5.30,
+                    raw_width: 1.0,
+                    width: 1.0,
+                    pinned: Some((4.0, 5.0)),
+                    blue_low: None,
+                    blue_high: None,
+                },
+            ];
+            let unary = place_free_unary(specs[0].low, specs[0].high, specs[0].width, false).0;
+            if decoupled_cert_ok(&specs, &masks, true) {
+                let mut dp = DpScratch {
+                    specs: specs.to_vec(),
+                    masks: masks.to_vec(),
+                    order: vec![0, 1, 2, 3],
+                    ..DpScratch::default()
+                };
+                solve_dag_cold(&mut dp, true, &[0, 1, 2, 3], &[]);
+                assert!(
+                    (dp.solved[0].0 - unary.0).abs() < 1e-4
+                        && (dp.solved[0].1 - unary.1).abs() < 1e-4,
+                    "certificate accepted {masks:?} but unary {unary:?} != dag {:?}",
+                    dp.solved[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn double_blue_pinned_stem_stays_unrelaxed() {
+        use crate::outline::Stem;
+        use crate::tables::cff::HintValues;
+
+        let values = HintValues {
+            blue_values: vec![0.0, 10.0, 140.0, 160.0],
+            other_blues: Vec::new(),
+            blue_scale: Some(0.039625),
+            blue_shift: Some(7.0),
+            blue_fuzz: Some(1.0),
+            std_hw: None,
+            stem_snap_h: Vec::new(),
+        };
+        let blues = Blues::new(&values, 1000.0);
+        // Scale 0.01: stem [5, 145] -> [0.05, 1.45] px (width 1.40 px, > 1 px),
+        // bottom hits zone 0 (0 px), top hits zone 140 (1.0 or 2.0 px).
+        // Second stem [160, 260] -> [1.60, 2.60] presses against its top.
+        let mut hints = Hints {
+            stems: vec![
+                Stem {
+                    position: 5.0,
+                    width: 140.0,
+                    horizontal: true,
+                },
+                Stem {
+                    position: 160.0,
+                    width: 100.0,
+                    horizontal: true,
+                },
+            ],
+            masks: Vec::new(),
+        };
+        let mut cmds = vec![
+            Command::Move([0.0, 5.0]),
+            Command::Line([100.0, 145.0]),
+            Command::Line([100.0, 260.0]),
+            Command::Close,
+        ];
+        let mut scratch = Scratch::default();
+        let mut out_stems = Vec::new();
+        assert!(fit(
+            &mut cmds,
+            &mut hints,
+            &blues,
+            0.01,
+            &mut scratch,
+            &mut out_stems
+        ));
+        let s0 = &scratch.dp.specs[0];
+        assert!(s0.pinned.is_some());
+        assert_eq!(
+            (s0.blue_low, s0.blue_high),
+            (None, None),
+            "double-blue-pinned stem must not expose relaxation candidates"
+        );
+    }
+
+    #[test]
+    fn closed_contour_across_empty_and_active_horiz_mask_does_not_tear() {
+        use crate::outline::Stem;
+
+        // Stem 0 is horizontal (shifts y=200 up by +0.5 px); stem 1 is vertical only.
+        let mut hints = Hints {
+            stems: vec![
+                Stem {
+                    position: 50.0,
+                    width: 100.0,
+                    horizontal: true,
+                },
+                Stem {
+                    position: 10.0,
+                    width: 50.0,
+                    horizontal: false,
+                },
+            ],
+            masks: vec![
+                // Contour 1: Move in active horiz mask (0..2), closes in empty horiz mask (2..4).
+                (0, mask_with(&[0])),
+                (2, mask_with(&[1])),
+                // Contour 2: Move in empty horiz mask (4..6), closes in active horiz mask (6..8).
+                (4, mask_with(&[1])),
+                (6, mask_with(&[0])),
+            ],
+        };
+        let mut cmds = vec![
+            // Contour 1
+            Command::Move([0.0, 50.0]),
+            Command::Line([100.0, 150.0]),
+            Command::Line([0.0, 50.0]),
+            Command::Close,
+            // Contour 2
+            Command::Move([0.0, 50.0]),
+            Command::Line([100.0, 150.0]),
+            Command::Line([0.0, 50.0]),
+            Command::Close,
+        ];
+        let blues = Blues::default();
+        let mut scratch = Scratch::default();
+        let mut out_stems = Vec::new();
+        assert!(fit(
+            &mut cmds,
+            &mut hints,
+            &blues,
+            0.01,
+            &mut scratch,
+            &mut out_stems
+        ));
+        let y_of = |c: &Command| match *c {
+            Command::Move(p) | Command::Line(p) => p[1],
+            _ => panic!("unexpected command"),
+        };
+        assert_eq!(y_of(&cmds[0]), y_of(&cmds[2]), "contour 1 tore on close");
+        assert_eq!(y_of(&cmds[4]), 50.0, "contour 2 inherited stale move y");
+        assert_eq!(y_of(&cmds[4]), y_of(&cmds[6]), "contour 2 tore on close");
     }
 }
