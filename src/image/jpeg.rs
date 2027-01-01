@@ -746,10 +746,15 @@ impl Scan<'_> {
                 component.write(blocks, grid);
                 first += across * down;
             }
-            // Sparse zeroing: DC-only blocks (`last == 0`) left AC entries zero.
-            for block in blocks.iter_mut() {
-                if block.last() > 0 {
-                    *block = EMPTY;
+            // Dense scans clear in one vectorized fill; reduced DC-only scans
+            // keep sparse zeroing so untouched luma blocks are skipped.
+            if dc_only == [false; 4] {
+                blocks.fill(EMPTY);
+            } else {
+                for block in blocks.iter_mut() {
+                    if block.last() > 0 {
+                        *block = EMPTY;
+                    }
                 }
             }
         }
