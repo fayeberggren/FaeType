@@ -172,6 +172,17 @@ pub fn by_outline(
     }
 }
 
+/// Maximum DP candidates kept per stem.
+const MAX_CANDS: usize = 4;
+/// Stems at least 1 px wide snap to an integer width when within this many
+/// pixels of one, eliminating faint secondary-row fringes while preserving
+/// optical weights elsewhere.
+const DEAD_ZONE: f32 = 0.15;
+/// Objective weights for two-sided global 1D stem placement.
+const LAMBDA_W: f32 = 2.0;
+pub(crate) const LAMBDA_G: f32 = 0.75;
+const LAMBDA_C: f32 = 12.0;
+
 /// Rounds `value` to the nearest whole number, halves up, as pixel
 /// positions round. O(1).
 fn round(value: f32) -> f32 {
@@ -197,54 +208,643 @@ fn within_a_pixel(target: f32, original: f32) -> f32 {
     }
 }
 
-/// The fitted width in pixels of a stem `width` pixels wide: the standard
-/// width `standard` when it is within a quarter of it and half a pixel,
-/// rounded, and at least one pixel. O(1).
-fn stem_width(width: f32, standard: Option<f32>) -> f32 {
-    let width = match standard {
-        Some(standard) if (width - standard).abs() <= (standard / 4.0).min(0.5) => standard,
-        _ => width,
-    };
-    round(width).max(1.0)
+/// Applies the unified `DeadZone(0.15)` optical width rule to a regularised
+/// width in pixels, returning `(fitted_width, is_integer)`. O(1).
+#[inline(always)]
+fn apply_dead_zone(width: f32) -> (f32, bool) {
+    if width < 1.0 {
+        return (width, false);
+    }
+    let rounded = round(width).max(1.0);
+    if (width - rounded).abs() <= DEAD_ZONE {
+        (rounded, true)
+    } else {
+        (width, false)
+    }
 }
 
-/// The fitted edges `(low, high)` in pixels of a stem from `low` to
-/// `high`, `width` its fitted width: the lower edge on the whole pixel
-/// nearest it, or the other neighbour, and the width, or one pixel more
-/// or less, whichever first keeps both edges within one pixel of where
-/// they were. O(1).
-fn place_stem(low: f32, high: f32, width: f32) -> (f32, f32) {
-    let floor = low.floor();
-    let anchors = if low - floor < 0.5 {
-        [floor, floor + 1.0]
-    } else {
-        [floor + 1.0, floor]
-    };
-    for w in [width, width - 1.0, width + 1.0] {
-        if w < 1.0 {
-            continue;
+/// Fitted width in pixels given `width` in pixels and an optional single
+/// standard width in pixels, returning `(fitted_width, is_integer)`. O(1).
+#[inline(always)]
+pub(crate) fn stem_width_single(width: f32, standard: Option<f32>) -> (f32, bool) {
+    let best_s = match standard {
+        Some(s) if s > 0.0 && !(width < 1.0 && s >= 1.0) => {
+            let tol = if width < 1.0 {
+                (s * 0.25).min(0.5)
+            } else {
+                (s * 0.15).min(0.5)
+            };
+            if (width - s).abs() <= tol { s } else { width }
         }
-        for anchor in anchors {
-            if (anchor - low).abs() <= 1.0 && (anchor + w - high).abs() <= 1.0 {
-                return (anchor, anchor + w);
+        _ => width,
+    };
+    apply_dead_zone(best_s)
+}
+
+/// Fitted width in pixels given `width` in pixels and sorted snap widths in
+/// font units (`StdHW`/`StemSnapH`), scaled on the fly by `scale`. Returns
+/// `(fitted_width, is_integer)`. O(s) for s ≤ 12 snaps.
+#[inline(always)]
+pub(crate) fn stem_width_snaps(width: f32, snaps_units: &[f32], scale: f32) -> (f32, bool) {
+    let mut best_s = width;
+    if !snaps_units.is_empty() {
+        let mut best_d = f32::INFINITY;
+        let sub = width < 1.0;
+        for &su in snaps_units {
+            let s = su * scale;
+            if !s.is_finite() || s <= 0.0 || (sub && s >= 1.0) {
+                continue;
+            }
+            let tol = if sub {
+                (s * 0.25).min(0.5)
+            } else {
+                (s * 0.15).min(0.5)
+            };
+            let d = (width - s).abs();
+            if d <= tol && d < best_d {
+                best_d = d;
+                best_s = s;
             }
         }
     }
-    let anchor = round(low);
-    (anchor, within_a_pixel(anchor + width, high))
+    apply_dead_zone(best_s)
 }
 
-/// The edge `free` pixels of a stem whose other edge, at `fixed` before
-/// fitting, is fitted at `anchor`, `width` its fitted width, `up` when
-/// the free edge is the upper one: `width`, or up to two pixels less or
-/// more, at least one, from the anchor, the first within one pixel of
-/// where it was; `None` when none is, as when the anchor moved toward the
-/// free edge by more than the stem's width. O(1).
+/// The edge `free` pixels of a stem whose other edge is fitted at `anchor`,
+/// `width` its fitted width, `up` when the free edge is the upper one: keeps
+/// exact optical `width` when within a pixel, otherwise for `width >= 1`
+/// tries whole widths near `width` within a pixel. `None` when none fits.
+/// O(1).
+#[inline(always)]
 fn place_from(anchor: f32, free: f32, width: f32, up: bool) -> Option<f32> {
     let sign = if up { 1.0 } else { -1.0 };
-    [width, width - 1.0, width + 1.0, width - 2.0, width + 2.0]
-        .into_iter()
-        .filter(|&w| w >= 1.0)
-        .map(|w| anchor + sign * w)
-        .find(|&edge| (edge - free).abs() <= 1.0)
+    let exact = anchor + sign * width;
+    if (exact - free).abs() <= 1.0 {
+        return Some(exact);
+    }
+    if width < 1.0 {
+        return None;
+    }
+    let base = round(width).max(1.0);
+    for w in [base, base - 1.0, base + 1.0, base - 2.0, base + 2.0] {
+        if w >= 1.0 {
+            let edge = anchor + sign * w;
+            if (edge - free).abs() <= 1.0 {
+                return Some(edge);
+            }
+        }
+    }
+    None
+}
+
+/// Places a free stem `[low, high]` with target `width` (`is_int` when whole)
+/// at its unary-optimal 1-edge-anchored position minimising midpoint
+/// displacement, returning `((fl, fh), du)` where `du >= 0` is a conservative
+/// lower bound on the unary cost increase `U(c') - U(c*)` of any other valid
+/// DP candidate `c' != c*`. O(1).
+#[inline(always)]
+pub(crate) fn place_free_unary(low: f32, high: f32, width: f32, is_int: bool) -> ((f32, f32), f32) {
+    let mid = 0.5 * (low + high);
+    if !is_int {
+        let ba = round(low);
+        let b = (ba, ba + width);
+        let ta = round(high);
+        let t = (ta - width, ta);
+        let b_ok = (b.0 - low).abs() <= 1.0 && (b.1 - high).abs() <= 1.0;
+        let t_ok = (t.0 - low).abs() <= 1.0 && (t.1 - high).abs() <= 1.0;
+        if !b_ok && !t_ok {
+            return (b, 0.0);
+        }
+        let db = 0.5 * (b.0 + b.1) - mid;
+        let dt = 0.5 * (t.0 + t.1) - mid;
+        let cb = db * db;
+        let ct = dt * dt + 1e-5;
+        let (best, best_c, alt_c) = if t_ok && (!b_ok || ct < cb) {
+            (t, ct, if b_ok { cb } else { f32::INFINITY })
+        } else {
+            (b, cb, if t_ok { ct } else { f32::INFINITY })
+        };
+        let dm = (0.5 * (best.0 + best.1) - mid).abs();
+        let shift_du = (1.0 - 2.0 * dm).max(0.0);
+        let mut du = (alt_c - best_c).max(0.0).min(shift_du);
+        if width > 1.0 + 1e-4 {
+            let rw = width.floor().max(1.0);
+            let dw = width - rw;
+            let relax_du = (LAMBDA_W * dw * dw - best_c).max(0.0);
+            du = du.min(relax_du);
+        }
+        let lf = low.floor();
+        let ba2 = if ba == lf { lf + 1.0 } else { lf };
+        if (ba2 - low).abs() <= 1.0 && (ba2 + width - high).abs() <= 1.0 {
+            let d = 0.5 * (2.0 * ba2 + width) - mid;
+            du = du.min((d * d - best_c).max(0.0));
+        }
+        let hf = high.floor();
+        let ta2 = if ta == hf { hf + 1.0 } else { hf };
+        if (ta2 - width - low).abs() <= 1.0 && (ta2 - high).abs() <= 1.0 {
+            let d = 0.5 * (2.0 * ta2 - width) - mid;
+            du = du.min((d * d + 1e-5 - best_c).max(0.0));
+        }
+        return (best, du);
+    }
+    let k = round(mid - 0.5 * width);
+    let (fl, fh) = (k, k + width);
+    if (fl - low).abs() <= 1.0 && (fh - high).abs() <= 1.0 {
+        let dm = (k + 0.5 * width - mid).abs();
+        let du = (1.0 - 2.0 * dm).max(0.0).min((LAMBDA_W - dm * dm).max(0.0));
+        return ((fl, fh), du);
+    }
+    let k2 = if fl < low { k + 1.0 } else { k - 1.0 };
+    if (k2 - low).abs() <= 1.0 && (k2 + width - high).abs() <= 1.0 {
+        return ((k2, k2 + width), 0.0);
+    }
+    let a = round(low);
+    ((a, within_a_pixel(a + width, high)), 0.0)
+}
+
+/// Conservative unary cost increase for relaxing a blue-pinned stem `[pl, ph]`
+/// inward by at least one pixel while keeping its blue edge fixed. O(1).
+#[inline(always)]
+pub(crate) fn pinned_du(
+    low: f32,
+    high: f32,
+    width: f32,
+    pl: f32,
+    ph: f32,
+    from_low: bool,
+) -> f32 {
+    if ph - pl <= 1.0 + 1e-4 {
+        return f32::INFINITY;
+    }
+    let rw = ((ph - pl) - 1.0).floor().max(1.0);
+    if rw >= (ph - pl) - 1e-4 {
+        return f32::INFINITY;
+    }
+    let (rl, rh) = if from_low {
+        (pl, pl + rw)
+    } else {
+        (ph - rw, ph)
+    };
+    if (rl - low).abs() > 1.0 + 1e-5 || (rh - high).abs() > 1.0 + 1e-5 {
+        return f32::INFINITY;
+    }
+    let mid = 0.5 * (low + high);
+    let dp = 0.5 * (pl + ph) - mid;
+    let wp = (ph - pl) - width;
+    let dr = 0.5 * (rl + rh) - mid;
+    let wr = (rh - rl) - width;
+    ((dr * dr + LAMBDA_W * wr * wr) - (dp * dp + LAMBDA_W * wp * wp)).max(0.0)
+}
+
+/// A stem or 0-width fixed barrier submitted to the global 1D stem solver.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StemSpec {
+    pub(crate) low: f32,
+    pub(crate) high: f32,
+    pub(crate) raw_width: f32,
+    pub(crate) width: f32,
+    pub(crate) pinned: Option<(f32, f32)>,
+    pub(crate) blue_low: Option<f32>,
+    pub(crate) blue_high: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CandList {
+    cands: [(f32, f32); MAX_CANDS],
+    unary: [f32; MAX_CANDS],
+    len: u8,
+}
+
+impl CandList {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            cands: [(0.0, 0.0); MAX_CANDS],
+            unary: [0.0; MAX_CANDS],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, fl: f32, fh: f32, cost: f32) {
+        if !fl.is_finite() || !fh.is_finite() || fh < fl {
+            return;
+        }
+        let n = usize::from(self.len);
+        for i in 0..n {
+            if (self.cands[i].0 - fl).abs() < 1e-4 && (self.cands[i].1 - fh).abs() < 1e-4 {
+                if cost < self.unary[i] {
+                    self.unary[i] = cost;
+                }
+                return;
+            }
+        }
+        if n < MAX_CANDS {
+            self.cands[n] = (fl, fh);
+            self.unary[n] = cost;
+            self.len += 1;
+        } else {
+            let mut worst = 0;
+            for i in 1..MAX_CANDS {
+                if self.unary[i] > self.unary[worst] {
+                    worst = i;
+                }
+            }
+            if cost < self.unary[worst] {
+                self.cands[worst] = (fl, fh);
+                self.unary[worst] = cost;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn unary_cost(s: &StemSpec, fl: f32, fh: f32) -> f32 {
+    let disp = 0.5 * ((fl + fh) - (s.low + s.high));
+    let w_err = (fh - fl) - s.width;
+    let tie = if on_grid(fl) { 0.0 } else { 1e-5 };
+    disp * disp + LAMBDA_W * w_err * w_err + tie
+}
+
+#[inline(always)]
+fn pair_cost(a_high: f32, b_low: f32, a_fh: f32, b_fl: f32) -> f32 {
+    let g_raw = b_low - a_high;
+    if g_raw <= 1.0 / 1024.0 {
+        return 0.0;
+    }
+    let g_fit = b_fl - a_fh;
+    if g_fit < -1e-4 {
+        return 1000.0 + 100.0 * (-g_fit);
+    }
+    let dg = g_fit - g_raw;
+    let mut cost = LAMBDA_G * dg * dg;
+    let target = g_raw.min(0.5);
+    if g_fit < target {
+        let def = 1.0 - g_fit.max(0.0) / target;
+        cost += LAMBDA_C * g_raw.min(1.0) * def * def;
+    }
+    cost
+}
+
+fn build_cands(s: &StemSpec) -> CandList {
+    let mut list = CandList::new();
+    let valid = |fl: f32, fh: f32| {
+        (fl - s.low).abs() <= 1.0 + 1e-5 && (fh - s.high).abs() <= 1.0 + 1e-5 && fh >= fl
+    };
+    if let Some((pl, ph)) = s.pinned {
+        list.push(pl, ph, unary_cost(s, pl, ph));
+        if s.raw_width > 0.0 && (ph - pl) > 1.0 + 1e-4 {
+            let relaxed = ((ph - pl) - 1.0).floor().max(1.0);
+            if relaxed < (ph - pl) - 1e-4 {
+                if let Some(bl) = s.blue_low
+                    && valid(bl, bl + relaxed)
+                {
+                    list.push(bl, bl + relaxed, unary_cost(s, bl, bl + relaxed));
+                }
+                if let Some(bh) = s.blue_high
+                    && valid(bh - relaxed, bh)
+                {
+                    list.push(bh - relaxed, bh, unary_cost(s, bh - relaxed, bh));
+                }
+            }
+        }
+        return list;
+    }
+    let lf = s.low.floor();
+    if s.width < 1.0 || !on_grid(s.width) {
+        for kk in [lf - 1.0, lf, lf + 1.0, lf + 2.0] {
+            if valid(kk, kk + s.width) {
+                list.push(kk, kk + s.width, unary_cost(s, kk, kk + s.width));
+            }
+        }
+        let hf = s.high.floor();
+        for mm in [hf - 1.0, hf, hf + 1.0, hf + 2.0] {
+            if valid(mm - s.width, mm) {
+                list.push(mm - s.width, mm, unary_cost(s, mm - s.width, mm));
+            }
+        }
+        if s.width > 1.0 + 1e-4 {
+            let rw = s.width.floor().max(1.0);
+            for kk in [lf, lf + 1.0] {
+                if valid(kk, kk + rw) {
+                    list.push(kk, kk + rw, unary_cost(s, kk, kk + rw));
+                }
+            }
+        }
+    } else {
+        for w in [s.width, s.width - 1.0, s.width + 1.0] {
+            if w < 1.0 {
+                continue;
+            }
+            for kk in [lf - 1.0, lf, lf + 1.0, lf + 2.0] {
+                if valid(kk, kk + w) {
+                    list.push(kk, kk + w, unary_cost(s, kk, kk + w));
+                }
+            }
+        }
+    }
+    if list.len == 0 {
+        let (p, _) = place_free_unary(s.low, s.high, s.width, on_grid(s.width));
+        list.push(p.0, p.1, 0.0);
+    }
+    list
+}
+
+/// Reusable scratch buffers for the cold global 1D stem solver.
+#[derive(Debug, Default)]
+pub(crate) struct DpScratch {
+    pub(crate) specs: Vec<StemSpec>,
+    pub(crate) pairs: Vec<Option<(u32, u32)>>,
+    pub(crate) order: Vec<usize>,
+    pub(crate) masks: Vec<u64>,
+    cands: Vec<CandList>,
+    back: Vec<[u8; MAX_CANDS]>,
+    pub(crate) solved: Vec<(f32, f32)>,
+    below: Vec<Vec<usize>>,
+    above: Vec<Vec<usize>>,
+    choice: Vec<usize>,
+}
+
+/// Exact two-sided 1D Viterbi DP for a sorted chain of stems `dp.order`.
+/// O(k · C²) for k stems and C ≤ [`MAX_CANDS`].
+#[cold]
+#[inline(never)]
+pub(crate) fn solve_chain_dp_cold(dp: &mut DpScratch) {
+    let k = dp.order.len();
+    if k == 0 {
+        return;
+    }
+    dp.cands.clear();
+    for &idx in &dp.order {
+        dp.cands.push(build_cands(&dp.specs[idx]));
+    }
+    dp.back.clear();
+    dp.back.resize(k, [0u8; MAX_CANDS]);
+    dp.solved.resize(k, (0.0, 0.0));
+    let mut prev_dp = [f32::INFINITY; MAX_CANDS];
+    let mut cur_dp = [f32::INFINITY; MAX_CANDS];
+    for c in 0..usize::from(dp.cands[0].len) {
+        prev_dp[c] = dp.cands[0].unary[c];
+    }
+    for i in 1..k {
+        let a_high = dp.specs[dp.order[i - 1]].high;
+        let b_low = dp.specs[dp.order[i]].low;
+        let n_p = usize::from(dp.cands[i - 1].len);
+        let n_i = usize::from(dp.cands[i].len);
+        for ci in 0..n_i {
+            let fl_i = dp.cands[i].cands[ci].0;
+            let mut best_cost = f32::INFINITY;
+            let mut best_p = 0u8;
+            for cp in 0..n_p {
+                let tr = pair_cost(a_high, b_low, dp.cands[i - 1].cands[cp].1, fl_i);
+                let total = prev_dp[cp] + tr;
+                if total < best_cost {
+                    best_cost = total;
+                    best_p = cp as u8;
+                }
+            }
+            cur_dp[ci] = best_cost + dp.cands[i].unary[ci];
+            dp.back[i][ci] = best_p;
+        }
+        prev_dp = cur_dp;
+    }
+    let mut best = 0usize;
+    for c in 1..usize::from(dp.cands[k - 1].len) {
+        if prev_dp[c] < prev_dp[best] {
+            best = c;
+        }
+    }
+    dp.solved[k - 1] = dp.cands[k - 1].cands[best];
+    let mut cur = best;
+    for i in (1..k).rev() {
+        cur = usize::from(dp.back[i][cur]);
+        dp.solved[i - 1] = dp.cands[i - 1].cands[cur];
+    }
+}
+
+/// Co-active DAG solver for vertically overlapping or multi-mask CFF stems.
+/// Builds non-overlapping immediate co-active neighbours; runs exact 1D DP
+/// with broken links when the graph is a simple chain, and otherwise 4
+/// alternating sweeps of exact coordinate + adjacent-pair descent.
+/// O(k² · m_extra + k · C²) for k stems, C ≤ [`MAX_CANDS`], and m_extra masks
+/// beyond 63.
+#[cold]
+#[inline(never)]
+pub(crate) fn solve_dag_cold(
+    dp: &mut DpScratch,
+    has_masks: bool,
+    stem_indices: &[usize],
+    extra_masks: &[(usize, [u8; super::outline::MAX_STEMS / 8])],
+) {
+    let k = dp.order.len();
+    if k == 0 {
+        return;
+    }
+    dp.cands.clear();
+    for &idx in &dp.order {
+        dp.cands.push(build_cands(&dp.specs[idx]));
+    }
+    dp.solved.resize(k, (0.0, 0.0));
+    if k == 1 {
+        let c = &dp.cands[0];
+        let mut best = 0;
+        for i in 1..usize::from(c.len) {
+            if c.unary[i] < c.unary[best] {
+                best = i;
+            }
+        }
+        dp.solved[0] = c.cands[best];
+        return;
+    }
+    let coactive = |a_pos: usize, b_pos: usize| -> bool {
+        if !has_masks {
+            return true;
+        }
+        let (oa, ob) = (dp.order[a_pos], dp.order[b_pos]);
+        if (dp.masks[oa] & dp.masks[ob]) != 0 {
+            return true;
+        }
+        if extra_masks.is_empty() {
+            return false;
+        }
+        let (sa, sb) = (stem_indices[oa], stem_indices[ob]);
+        extra_masks.iter().any(|(_, m)| {
+            m[sa / 8] & (0x80 >> (sa % 8)) != 0 && m[sb / 8] & (0x80 >> (sb % 8)) != 0
+        })
+    };
+
+    dp.below.resize_with(k, Vec::new);
+    dp.above.resize_with(k, Vec::new);
+    for i in 0..k {
+        dp.below[i].clear();
+        dp.above[i].clear();
+    }
+    for i in 0..k {
+        let cur_low = dp.specs[dp.order[i]].low;
+        for j in (0..i).rev() {
+            let j_high = dp.specs[dp.order[j]].high;
+            if cur_low <= j_high + 1.0 / 1024.0 || !coactive(j, i) {
+                continue;
+            }
+            let shadowed = dp.below[i].iter().any(|&m| {
+                dp.specs[dp.order[m]].low > j_high + 1.0 / 1024.0 && coactive(j, m)
+            });
+            if !shadowed {
+                dp.below[i].push(j);
+                dp.above[j].push(i);
+                if !has_masks {
+                    break;
+                }
+            }
+        }
+    }
+
+    let is_simple_chain = (0..k).all(|i| dp.below[i].len() <= 1 && dp.above[i].len() <= 1)
+        && (1..k).all(|i| dp.below[i].is_empty() || dp.below[i][0] == i - 1);
+    if is_simple_chain {
+        dp.back.clear();
+        dp.back.resize(k, [0u8; MAX_CANDS]);
+        let mut prev_dp = [f32::INFINITY; MAX_CANDS];
+        let mut cur_dp = [f32::INFINITY; MAX_CANDS];
+        for c in 0..usize::from(dp.cands[0].len) {
+            prev_dp[c] = dp.cands[0].unary[c];
+        }
+        for i in 1..k {
+            let linked = !dp.below[i].is_empty();
+            let a_high = dp.specs[dp.order[i - 1]].high;
+            let b_low = dp.specs[dp.order[i]].low;
+            let n_p = usize::from(dp.cands[i - 1].len);
+            let n_i = usize::from(dp.cands[i].len);
+            for ci in 0..n_i {
+                let fl_i = dp.cands[i].cands[ci].0;
+                let mut best_cost = f32::INFINITY;
+                let mut best_p = 0u8;
+                for cp in 0..n_p {
+                    let tr = if linked {
+                        pair_cost(a_high, b_low, dp.cands[i - 1].cands[cp].1, fl_i)
+                    } else {
+                        0.0
+                    };
+                    let total = prev_dp[cp] + tr;
+                    if total < best_cost {
+                        best_cost = total;
+                        best_p = cp as u8;
+                    }
+                }
+                cur_dp[ci] = best_cost + dp.cands[i].unary[ci];
+                dp.back[i][ci] = best_p;
+            }
+            prev_dp = cur_dp;
+        }
+        let mut best = 0usize;
+        for c in 1..usize::from(dp.cands[k - 1].len) {
+            if prev_dp[c] < prev_dp[best] {
+                best = c;
+            }
+        }
+        dp.solved[k - 1] = dp.cands[k - 1].cands[best];
+        let mut cur = best;
+        for i in (1..k).rev() {
+            cur = usize::from(dp.back[i][cur]);
+            dp.solved[i - 1] = dp.cands[i - 1].cands[cur];
+        }
+        return;
+    }
+
+    dp.choice.clear();
+    dp.choice.resize(k, 0);
+    for i in 0..k {
+        let mut best = 0;
+        for c in 1..usize::from(dp.cands[i].len) {
+            if dp.cands[i].unary[c] < dp.cands[i].unary[best] {
+                best = c;
+            }
+        }
+        dp.choice[i] = best;
+    }
+    for pass in 0..4 {
+        let mut changed = false;
+        for step in 0..k {
+            let i = if pass % 2 == 0 { step } else { k - 1 - step };
+            let i_spec = dp.specs[dp.order[i]];
+            let mut best_c = dp.choice[i];
+            let mut best_val = f32::INFINITY;
+            for ci in 0..usize::from(dp.cands[i].len) {
+                let (fl, fh) = dp.cands[i].cands[ci];
+                let mut val = dp.cands[i].unary[ci];
+                for &j in &dp.below[i] {
+                    let (_, j_fh) = dp.cands[j].cands[dp.choice[j]];
+                    val += pair_cost(dp.specs[dp.order[j]].high, i_spec.low, j_fh, fl);
+                }
+                for &m in &dp.above[i] {
+                    let (m_fl, _) = dp.cands[m].cands[dp.choice[m]];
+                    val += pair_cost(i_spec.high, dp.specs[dp.order[m]].low, fh, m_fl);
+                }
+                if val < best_val - 1e-6 {
+                    best_val = val;
+                    best_c = ci;
+                }
+            }
+            if best_c != dp.choice[i] {
+                dp.choice[i] = best_c;
+                changed = true;
+            }
+        }
+        for i in 0..k {
+            let i_spec = dp.specs[dp.order[i]];
+            for bi in 0..dp.below[i].len() {
+                let j = dp.below[i][bi];
+                let j_spec = dp.specs[dp.order[j]];
+                let mut best_pair = (dp.choice[j], dp.choice[i]);
+                let mut best_val = f32::INFINITY;
+                for cj in 0..usize::from(dp.cands[j].len) {
+                    let (j_fl, j_fh) = dp.cands[j].cands[cj];
+                    let mut vj = dp.cands[j].unary[cj];
+                    for &p in &dp.below[j] {
+                        let (_, p_fh) = dp.cands[p].cands[dp.choice[p]];
+                        vj += pair_cost(dp.specs[dp.order[p]].high, j_spec.low, p_fh, j_fl);
+                    }
+                    for &m in &dp.above[j] {
+                        if m == i {
+                            continue;
+                        }
+                        let (m_fl, _) = dp.cands[m].cands[dp.choice[m]];
+                        vj += pair_cost(j_spec.high, dp.specs[dp.order[m]].low, j_fh, m_fl);
+                    }
+                    for ci in 0..usize::from(dp.cands[i].len) {
+                        let (i_fl, i_fh) = dp.cands[i].cands[ci];
+                        let mut val = vj
+                            + dp.cands[i].unary[ci]
+                            + pair_cost(j_spec.high, i_spec.low, j_fh, i_fl);
+                        for &p in &dp.below[i] {
+                            if p == j {
+                                continue;
+                            }
+                            let (_, p_fh) = dp.cands[p].cands[dp.choice[p]];
+                            val += pair_cost(dp.specs[dp.order[p]].high, i_spec.low, p_fh, i_fl);
+                        }
+                        for &m in &dp.above[i] {
+                            let (m_fl, _) = dp.cands[m].cands[dp.choice[m]];
+                            val += pair_cost(i_spec.high, dp.specs[dp.order[m]].low, i_fh, m_fl);
+                        }
+                        if val < best_val - 1e-6 {
+                            best_val = val;
+                            best_pair = (cj, ci);
+                        }
+                    }
+                }
+                if best_pair != (dp.choice[j], dp.choice[i]) {
+                    dp.choice[j] = best_pair.0;
+                    dp.choice[i] = best_pair.1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..k {
+        dp.solved[i] = dp.cands[i].cands[dp.choice[i]];
+    }
 }

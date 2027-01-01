@@ -53,7 +53,10 @@ use super::globals::ScaledStyle;
 use super::hinted;
 use super::points::{Point, Points};
 use super::segments::{self, FLAT_SLOPE, NO_CURVE, NONE, Segment};
-use super::{on_grid, place_from, place_stem, round, stem_width, within_a_pixel};
+use super::{
+    DpScratch, LAMBDA_G, StemSpec, on_grid, pinned_du, place_free_unary, place_from, round,
+    solve_chain_dp_cold, solve_dag_cold, stem_width_single, within_a_pixel,
+};
 
 /// How many neighbours in order of position a link search examines on
 /// either side of a segment.
@@ -100,6 +103,7 @@ pub struct Scratch {
     /// The stems placed, as their lower and upper edges.
     stems: Vec<(u32, u32)>,
     map: Vec<(f32, f32)>,
+    dp: DpScratch,
 }
 
 /// The heights of the stems `points` draws, in font units of a face of
@@ -158,22 +162,19 @@ pub fn fit(
         if edge.tip {
             continue;
         }
-        if on_grid(edge.original) {
-            // Already on the grid, as a fitted outline's edges are.
-            (edge.fitted, edge.placed) = (round(edge.original), true);
-        } else if let Some(zone) = zone {
+        if let Some(zone) = zone {
             (edge.fitted, edge.placed) = (within_a_pixel(zone, edge.original), true);
         }
     }
-    let width = |a: &Edge, b: &Edge| stem_width((a.pos - b.pos).abs() * scale, standard);
-    place(scratch, width);
+    place(scratch, standard);
+    let inv_scale = 1.0 / scale;
     for edge in &mut scratch.edges {
-        edge.fitted /= scale;
+        edge.fitted *= inv_scale;
     }
     let fitted = |edge: u32| scratch.edges[edge as usize].fitted;
     let placed = scratch.stems.iter();
     stems.extend(placed.map(|&(low, high)| [fitted(low), fitted(high)]));
-    align(points, scratch);
+    align(points, scratch, inv_scale);
     true
 }
 
@@ -216,6 +217,11 @@ fn link(units_per_em: f32, level: f32, segments: &mut [Segment], order: &mut Vec
             }
             let overlap = high.max.min(low.max) - high.min.max(low.min);
             if overlap >= least {
+                if (score - distance) * overlap <= penalty
+                    && (low.score - distance) * overlap <= penalty
+                {
+                    continue;
+                }
                 let this = distance + penalty / overlap;
                 if this < score {
                     (best, score) = (key as u32, this);
@@ -320,105 +326,146 @@ fn group(threshold: f32, scratch: &mut Scratch) {
     }
 }
 
-/// Places every edge in pixels, in the order of the module's step 5, those
-/// on the grid and in zones placed before, and lists the stems placed;
-/// `width` is the fitted width of the stem between two edges. O(e).
-fn place(scratch: &mut Scratch, width: impl Fn(&Edge, &Edge) -> f32) {
+/// Places every edge in pixels using a single-pass provably-exact
+/// optimality certificate (`total_g < min_du`) over unified `DeadZone(0.15)`
+/// optical widths and 0-width placed blue-edge barriers, falling back to the
+/// cold two-sided global 1D DP/DAG solver on any conflict. O(e) on the fast
+/// path; O(e + k · C²) when DP runs for k stems and C ≤ 4.
+fn place(scratch: &mut Scratch, standard: Option<f32>) {
     let Scratch {
         edges,
         sorted,
         stems,
+        dp,
         ..
     } = scratch;
     stems.clear();
-    // Stems with one edge placed.
-    for &index in &*sorted {
-        let e = edges[index as usize];
-        if !e.placed || e.link == NONE || edges[e.link as usize].placed {
-            continue;
-        }
-        let o = &mut edges[e.link as usize];
-        let up = o.pos > e.pos;
-        let stem = if up { (index, e.link) } else { (e.link, index) };
-        let w = width(&e, o);
-        match place_from(e.fitted, o.original, w, up) {
-            Some(fitted) => o.fitted = fitted,
-            // A blue edge that moved toward its stem's other edge by more
-            // than the stem's width gives up its zone.
-            None if e.blue => place_both(edges, stem, w),
-            None => continue,
-        }
-        settle(edges, stem, stems);
-    }
-    if !edges.iter().all(|edge| edge.placed) {
-        place_free(edges, sorted, stems, &width);
-    }
-    // A stem whose edges were placed apart, on the grid or in zones, gets
-    // a pixel at least: its edge outside a zone moves from the other, or
-    // else both are placed as a free stem.
-    for &index in &*sorted {
-        let e = &edges[index as usize];
-        if e.link == NONE || e.in_stem || edges[e.link as usize].in_stem {
-            continue;
-        }
-        let stem = pair(edges, index, e.link);
-        let (low, high) = (edges[stem.0 as usize], edges[stem.1 as usize]);
-        if high.fitted - low.fitted < 1.0 {
-            let w = width(&low, &high);
-            let from_high = || {
-                Some((
-                    place_from(high.fitted, low.original, w, false)?,
-                    high.fitted,
-                ))
-            };
-            let from_low = || Some((low.fitted, place_from(low.fitted, high.original, w, true)?));
-            let placed = match (low.blue, high.blue) {
-                (_, true) => from_high().or_else(from_low),
-                (true, false) => from_low(),
-                (false, false) => None,
-            };
-            match placed {
-                Some((a, b)) => {
-                    edges[stem.0 as usize].fitted = a;
-                    edges[stem.1 as usize].fitted = b;
+    let mut has_prev = false;
+    let (mut prev_lo, mut prev_hi, mut prev_fhi) = (0.0f32, 0.0f32, 0.0f32);
+    let mut conflict = false;
+    let mut total_g = 0.0f32;
+    let mut min_du = f32::INFINITY;
+    for &idx in &*sorted {
+        let e = edges[idx as usize];
+        if e.link == NONE {
+            if e.placed && e.blue {
+                if has_prev {
+                    let g_raw = e.original - prev_hi;
+                    if e.original < prev_lo || e.original <= prev_hi + 1.0 / 1024.0 {
+                        conflict = true;
+                    } else if g_raw > 1.0 / 1024.0 {
+                        let g_fit = e.fitted - prev_fhi;
+                        if g_fit < g_raw.min(0.5) {
+                            conflict = true;
+                        } else {
+                            let dg = g_fit - g_raw;
+                            total_g += LAMBDA_G * dg * dg;
+                        }
+                    }
                 }
-                None => place_both(edges, stem, w),
+                (has_prev, prev_lo, prev_hi, prev_fhi) = (true, e.original, e.original, e.fitted);
+            }
+            continue;
+        }
+        if e.in_stem || edges[e.link as usize].in_stem {
+            continue;
+        }
+        let (lo_i, hi_i) = pair(edges, idx, e.link);
+        let (lo, hi) = (edges[lo_i as usize], edges[hi_i as usize]);
+        let raw_w = hi.original - lo.original;
+        if raw_w <= 0.0 {
+            continue;
+        }
+        let (w, is_int) = if on_grid(lo.original) && on_grid(hi.original) && raw_w >= 0.5 {
+            (round(raw_w), true)
+        } else {
+            stem_width_single(raw_w, standard)
+        };
+        let ((fl, fh), du) = match (lo.blue, hi.blue) {
+            (true, true) => {
+                let span = hi.fitted - lo.fitted;
+                if span >= (if raw_w >= 1.0 { 1.0 } else { raw_w }) - 1e-3 {
+                    ((lo.fitted, hi.fitted), f32::INFINITY)
+                } else if let Some(fl) = place_from(hi.fitted, lo.original, w, false) {
+                    (
+                        (fl, hi.fitted),
+                        pinned_du(lo.original, hi.original, w, fl, hi.fitted, false),
+                    )
+                } else if let Some(fh) = place_from(lo.fitted, hi.original, w, true) {
+                    (
+                        (lo.fitted, fh),
+                        pinned_du(lo.original, hi.original, w, lo.fitted, fh, true),
+                    )
+                } else {
+                    place_free_unary(lo.original, hi.original, w, is_int)
+                }
+            }
+            (true, false) => place_from(lo.fitted, hi.original, w, true).map_or_else(
+                || place_free_unary(lo.original, hi.original, w, is_int),
+                |fh| {
+                    (
+                        (lo.fitted, fh),
+                        pinned_du(lo.original, hi.original, w, lo.fitted, fh, true),
+                    )
+                },
+            ),
+            (false, true) => place_from(hi.fitted, lo.original, w, false).map_or_else(
+                || place_free_unary(lo.original, hi.original, w, is_int),
+                |fl| {
+                    (
+                        (fl, hi.fitted),
+                        pinned_du(lo.original, hi.original, w, fl, hi.fitted, false),
+                    )
+                },
+            ),
+            (false, false) => place_free_unary(lo.original, hi.original, w, is_int),
+        };
+        if du < min_du {
+            min_du = du;
+        }
+        edges[lo_i as usize].fitted = fl;
+        edges[lo_i as usize].placed = true;
+        edges[lo_i as usize].in_stem = true;
+        edges[hi_i as usize].fitted = fh;
+        edges[hi_i as usize].placed = true;
+        edges[hi_i as usize].in_stem = true;
+        stems.push((lo_i, hi_i));
+        if has_prev {
+            let g_raw = lo.original - prev_hi;
+            if lo.original < prev_lo || lo.original <= prev_hi + 1.0 / 1024.0 {
+                conflict = true;
+            } else if g_raw > 1.0 / 1024.0 {
+                let g_fit = fl - prev_fhi;
+                if g_fit < g_raw.min(0.5) {
+                    conflict = true;
+                } else {
+                    let dg = g_fit - g_raw;
+                    total_g += LAMBDA_G * dg * dg;
+                }
             }
         }
-        settle(edges, stem, stems);
+        (has_prev, prev_lo, prev_hi, prev_fhi) = (true, lo.original, hi.original, fh);
     }
-}
-
-/// Places the edges that neither the grid, a zone, nor a stem with one of
-/// those holds: free stems, serifs, and single edges. O(e).
-fn place_free(
-    edges: &mut [Edge],
-    sorted: &[u32],
-    stems: &mut Vec<(u32, u32)>,
-    width: impl Fn(&Edge, &Edge) -> f32,
-) {
-    for &index in sorted {
-        let e = &edges[index as usize];
-        if e.placed || e.link == NONE || edges[e.link as usize].placed {
-            continue;
-        }
-        let (stem, w) = (
-            pair(edges, index, e.link),
-            width(e, &edges[e.link as usize]),
-        );
-        place_both(edges, stem, w);
-        settle(edges, stem, stems);
+    if conflict || (total_g > 0.0 && total_g >= min_du - 1e-5) {
+        resolve_dp_cold(edges, sorted, standard, dp);
     }
-    for &index in sorted {
-        let e = edges[index as usize];
+    for &idx in &*sorted {
+        let e = edges[idx as usize];
         if e.placed || e.link != NONE || e.serif == NONE || !edges[e.serif as usize].placed {
             continue;
         }
-        let stem = &edges[e.serif as usize];
-        let fitted = stem.fitted + round(e.original - stem.original);
-        let near = (fitted - e.original).abs() <= 1.0;
-        let e = &mut edges[index as usize];
-        e.fitted = if near { fitted } else { round(e.original) };
+        let stem = edges[e.serif as usize];
+        let fitted = if on_grid(stem.fitted) {
+            stem.fitted + round(e.original - stem.original)
+        } else {
+            round(e.original)
+        };
+        let e = &mut edges[idx as usize];
+        e.fitted = if (fitted - e.original).abs() <= 1.0 {
+            fitted
+        } else {
+            round(e.original)
+        };
         e.placed = true;
     }
     // The single edges between each two placed ones, before the first, and
@@ -439,6 +486,125 @@ fn place_free(
     }
 }
 
+/// Cold two-sided global 1D stem placement for autofit with 0-width placed
+/// blue-edge barriers. O(k log k + k · C²) for k stems and C ≤ 4.
+#[cold]
+#[inline(never)]
+fn resolve_dp_cold(edges: &mut [Edge], sorted: &[u32], standard: Option<f32>, dp: &mut DpScratch) {
+    dp.specs.clear();
+    dp.pairs.clear();
+    for e in &mut *edges {
+        e.in_stem = false;
+    }
+    for &idx in sorted {
+        let e = edges[idx as usize];
+        if e.link == NONE {
+            if e.blue && !e.tip {
+                dp.pairs.push(None);
+                dp.specs.push(StemSpec {
+                    low: e.original,
+                    high: e.original,
+                    raw_width: 0.0,
+                    width: 0.0,
+                    pinned: Some((e.fitted, e.fitted)),
+                    blue_low: None,
+                    blue_high: None,
+                });
+            }
+            continue;
+        }
+        if e.in_stem || edges[e.link as usize].in_stem {
+            continue;
+        }
+        let (lo_i, hi_i) = pair(edges, idx, e.link);
+        edges[lo_i as usize].in_stem = true;
+        edges[hi_i as usize].in_stem = true;
+        let (lo, hi) = (edges[lo_i as usize], edges[hi_i as usize]);
+        let raw_w = hi.original - lo.original;
+        if raw_w <= 0.0 {
+            continue;
+        }
+        let (w, _) = if on_grid(lo.original) && on_grid(hi.original) && raw_w >= 0.5 {
+            (round(raw_w), true)
+        } else {
+            stem_width_single(raw_w, standard)
+        };
+        let (mut pinned, mut bl, mut bh) = (None, None, None);
+        match (lo.blue, hi.blue) {
+            (true, true) => {
+                let span = hi.fitted - lo.fitted;
+                if span >= (if raw_w >= 1.0 { 1.0 } else { raw_w }) - 1e-3 {
+                    pinned = Some((lo.fitted, hi.fitted));
+                } else if let Some(fl) = place_from(hi.fitted, lo.original, w, false) {
+                    pinned = Some((fl, hi.fitted));
+                    bh = Some(hi.fitted);
+                } else if let Some(fh) = place_from(lo.fitted, hi.original, w, true) {
+                    pinned = Some((lo.fitted, fh));
+                    bl = Some(lo.fitted);
+                }
+            }
+            (true, false) => {
+                if let Some(fh) = place_from(lo.fitted, hi.original, w, true) {
+                    pinned = Some((lo.fitted, fh));
+                    bl = Some(lo.fitted);
+                }
+            }
+            (false, true) => {
+                if let Some(fl) = place_from(hi.fitted, lo.original, w, false) {
+                    pinned = Some((fl, hi.fitted));
+                    bh = Some(hi.fitted);
+                }
+            }
+            (false, false) => {}
+        }
+        dp.pairs.push(Some((lo_i, hi_i)));
+        dp.specs.push(StemSpec {
+            low: lo.original,
+            high: hi.original,
+            raw_width: raw_w,
+            width: w,
+            pinned,
+            blue_low: bl,
+            blue_high: bh,
+        });
+    }
+    dp.order.clear();
+    dp.order.extend(0..dp.specs.len());
+    if dp.order.len() > 1
+        && !dp
+            .order
+            .windows(2)
+            .all(|w| dp.specs[w[0]].low <= dp.specs[w[1]].low)
+    {
+        dp.order.sort_unstable_by(|&a, &b| {
+            dp.specs[a]
+                .low
+                .total_cmp(&dp.specs[b].low)
+                .then_with(|| dp.specs[a].high.total_cmp(&dp.specs[b].high))
+        });
+    }
+    let has_overlaps = (1..dp.order.len()).any(|i| {
+        let prev = dp.specs[dp.order[i - 1]];
+        let cur = dp.specs[dp.order[i]];
+        cur.low <= prev.high + 1.0 / 1024.0
+    });
+    if has_overlaps {
+        solve_dag_cold(dp, false, &[], &[]);
+    } else {
+        solve_chain_dp_cold(dp);
+    }
+    for (pos, &orig_i) in dp.order.iter().enumerate() {
+        let Some((lo_i, hi_i)) = dp.pairs[orig_i] else {
+            continue;
+        };
+        let (fl, fh) = dp.solved[pos];
+        edges[lo_i as usize].fitted = fl;
+        edges[lo_i as usize].placed = true;
+        edges[hi_i as usize].fitted = fh;
+        edges[hi_i as usize].placed = true;
+    }
+}
+
 /// Edges `a` and `b`, the lower one first. O(1).
 fn pair(edges: &[Edge], a: u32, b: u32) -> (u32, u32) {
     if edges[a as usize].pos <= edges[b as usize].pos {
@@ -446,23 +612,6 @@ fn pair(edges: &[Edge], a: u32, b: u32) -> (u32, u32) {
     } else {
         (b, a)
     }
-}
-
-/// Places both edges of `stem` for its fitted width. O(1).
-fn place_both(edges: &mut [Edge], stem: (u32, u32), width: f32) {
-    let (low, high) = (stem.0 as usize, stem.1 as usize);
-    (edges[low].fitted, edges[high].fitted) =
-        place_stem(edges[low].original, edges[high].original, width);
-}
-
-/// Lists `stem`, both of whose edges are placed, among `stems`. O(1)
-/// amortised.
-fn settle(edges: &mut [Edge], stem: (u32, u32), stems: &mut Vec<(u32, u32)>) {
-    for edge in [stem.0, stem.1] {
-        let edge = &mut edges[edge as usize];
-        (edge.placed, edge.in_stem) = (true, true);
-    }
-    stems.push(stem);
 }
 
 /// Places `edge`, in no stem, unless it is of tips alone: in proportion
@@ -492,9 +641,10 @@ fn single(edge: &mut Edge, low: Option<(f32, f32)>, high: Option<(f32, f32)>) {
     edge.fitted = fitted;
 }
 
-/// Moves the points with the fitted edges, as the module's step 6 says.
-/// O(p log e).
-fn align(points: &mut Points, scratch: &mut Scratch) {
+/// Moves the points with the fitted edges, as the module's step 6 says,
+/// followed by Pass 3 exact Bernstein control compensation on curves with
+/// unclaimed endpoints (clamped strictly to `±inv_scale`). O(p log e + c).
+fn align(points: &mut Points, scratch: &mut Scratch, inv_scale: f32) {
     let Scratch {
         segments,
         edges,
@@ -562,6 +712,45 @@ fn align(points: &mut Points, scratch: &mut Scratch) {
                 weak(points, last, first, 0..first);
             }
             None => points.iter_mut().for_each(|point| point.fitted = point.y),
+        }
+    }
+    // Pass 3: exact Bernstein control compensation on curves with unclaimed
+    // endpoints, strictly clamped to ±1 px (`±inv_scale`).
+    if !segments.curves.is_empty() {
+        for &cb in &segments.curves {
+            let edge = &edges[segments.all[cb.seg as usize].edge as usize];
+            if edge.tip || cb.claimed == (1u8 << cb.count) - 1 {
+                continue;
+            }
+            let (t, u) = (cb.t, 1.0 - cb.t);
+            let w = if cb.count == 3 {
+                [u * u, 2.0 * u * t, t * t, 0.0]
+            } else {
+                [
+                    u * u * u,
+                    3.0 * u * u * t,
+                    3.0 * u * t * t,
+                    t * t * t,
+                ]
+            };
+            let (mut cw, mut od) = (0.0f32, 0.0f32);
+            for k in 0..usize::from(cb.count) {
+                if k > 0 && k < usize::from(cb.count) - 1 && (cb.claimed & (1 << k)) != 0 {
+                    cw += w[k];
+                } else {
+                    let p = points.all[cb.pts[k] as usize];
+                    od += w[k] * (p.fitted - p.y);
+                }
+            }
+            if cw > 0.15 {
+                let dc = ((edge.fitted - edge.pos - od) / cw).clamp(-inv_scale, inv_scale);
+                for k in 1..usize::from(cb.count) - 1 {
+                    if (cb.claimed & (1 << k)) != 0 {
+                        let p = &mut points.all[cb.pts[k] as usize];
+                        p.fitted = p.y + dc;
+                    }
+                }
+            }
         }
     }
 }
