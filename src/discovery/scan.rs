@@ -1068,7 +1068,10 @@ impl Walk<'_> {
             if dir_managed_unchanged
                 && kind == Kind::File
                 && let Some((old_at, old_path)) = old
-                && self.old.files[old_at].mtime != UNVERIFIED
+                && {
+                    let file = &self.old.files[old_at];
+                    !file.unreadable && file.mtime != UNVERIFIED && file.mtime <= self.trusted
+                }
                 && self.accept.is_none_or(|accept| accept(old_path))
             {
                 self.keep(old_at);

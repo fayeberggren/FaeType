@@ -6241,3 +6241,58 @@ fn managed_directory_skips_file_stats_on_rescan_while_detecting_changes_and_link
     let removed = base.rescan().unwrap();
     assert!(!removed.families().contains(&"Added".to_owned()));
 }
+
+#[test]
+fn managed_directory_rechecks_unreadable_file_after_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new("managed-chmod");
+    let managed = root.path().join("share/fonts");
+    fs::create_dir_all(&managed).unwrap();
+    let path = managed.join("locked.ttf");
+    fs::write(&path, font(&spec("Locked", "a"))).unwrap();
+    let _managed = ManagedPrefix::set(&managed);
+    age(&managed);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&path).is_ok() {
+        // Running as root bypasses mode 000 permission checks.
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+        return;
+    }
+
+    let first = FontCollection::scan(options(root.path()));
+    assert_eq!(first.report().walk.unreadable, 1);
+    assert!(first.families().is_empty());
+
+    // Restoring permissions updates only the file's ctime, not the directory's;
+    // rescan must still recheck the previously unreadable file.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let second = first.rescan().unwrap();
+    assert_eq!(second.families(), &["Locked"]);
+
+    // Also verify deterministically with settled timestamps (no wait) that
+    // `unreadable: true` and future `mtime` both bypass the managed skip.
+    age(&managed);
+    let (mut settled, _) = indexed(
+        std::slice::from_ref(&managed),
+        &scan::Index::default(),
+        None,
+    );
+    let orig = settled.files[0].clone();
+    // Mark as previously unreadable with a settled mtime and older ctime
+    // (as after `chmod 644` moved the file's ctime): must bypass the managed
+    // skip and re-read the file.
+    settled.files[0].unreadable = true;
+    settled.files[0].ctime -= 1;
+    settled.files[0].faces = 0;
+    settled.faces.clear();
+    let (rechecked, stats) = scan::walk(std::slice::from_ref(&managed), &settled, None, None);
+    assert!(rechecked.is_some());
+    assert_eq!(stats.read, 1);
+    // Mark with a future mtime (clock rollback): must re-read.
+    let mut future = settled;
+    future.files[0] = orig;
+    future.files[0].mtime = i64::MAX / 2;
+    let (_, stats) = scan::walk(std::slice::from_ref(&managed), &future, None, None);
+    assert_eq!(stats.read, 1);
+}
