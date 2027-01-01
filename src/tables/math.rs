@@ -3,7 +3,7 @@
 //! and [`MathTable::stretch`], which picks a size variant or builds a glyph
 //! assembly for a target size.
 //!
-//! [`check_header`] validates the 10-byte header once per face when a face
+//! `check_header` validates the 10-byte header once per face when a face
 //! opens its `MATH` table; each subtable is validated lazily on read.
 //! [`check`] validates the whole table eagerly. A [`MathTable`] reads a face's
 //! table at a size and variation instance: every length is the font's value in
@@ -267,7 +267,7 @@ pub struct MathTable<'a> {
 }
 
 impl<'a> MathTable<'a> {
-    /// The table `data`, which [`check_header`] (or [`check`]) accepted,
+    /// The table `data`, which `check_header` (or [`check`]) accepted,
     /// of a face of `upem` units per em at `size` device pixels per em, its
     /// VariationIndex deltas from `store` under the instance's region
     /// `scalars`. O(1).
@@ -284,15 +284,13 @@ impl<'a> MathTable<'a> {
             0
         };
         let info = subtable(data, 6);
-        let indexed = |at: usize, record_size: usize| {
-            info.and_then(|info| Indexed::new(info, at, record_size))
-        };
+        let indexed = |at: usize, shift: u32| info.and_then(|info| Indexed::new(info, at, shift));
         MathTable {
-            constants: subtable(data, 4),
-            italics: indexed(0, 4),
-            accents: indexed(2, 4),
+            constants: subtable(data, 4).filter(|data| data.len() >= CONSTANTS_SIZE),
+            italics: indexed(0, 2),
+            accents: indexed(2, 2),
             extended: info.and_then(|info| subtable(info, 4)),
-            kerns: indexed(6, 8),
+            kerns: indexed(6, 3),
             variants: subtable(data, 8),
             scale: Scale {
                 factor: size / f32::from(upem),
@@ -307,9 +305,8 @@ impl<'a> MathTable<'a> {
     /// `MathConstants`, `None` when the table has none or it is truncated.
     /// O(1).
     pub fn constants(&self) -> Option<MathConstants<'a>> {
-        let data = self.constants.filter(|data| data.len() >= CONSTANTS_SIZE)?;
         Some(MathConstants {
-            data,
+            data: self.constants?,
             scale: self.scale,
         })
     }
@@ -422,23 +419,15 @@ struct Indexed<'a> {
 
 impl<'a> Indexed<'a> {
     /// The table at the 16-bit offset at `at` of `parent`, `None` when it,
-    /// its coverage, or its count is absent, or its coverage format is
-    /// invalid or truncated. `count` is clamped to the number of whole
-    /// `record_size`-byte records present in `table`. O(1).
-    fn new(parent: &'a [u8], at: usize, record_size: usize) -> Option<Indexed<'a>> {
+    /// its coverage, or its count is absent. `count` is clamped to the number
+    /// of whole `(1 << record_shift)`-byte records present in `table`;
+    /// [`layout::coverage`] validates the coverage table lazily on lookup.
+    /// O(1).
+    fn new(parent: &'a [u8], at: usize, record_shift: u32) -> Option<Indexed<'a>> {
         let table = subtable(parent, at)?;
         let coverage = subtable(table, 0)?;
-        let avail = table.len().saturating_sub(4) / record_size;
+        let avail = table.len().saturating_sub(4) >> record_shift;
         let count = word(table, 2)?.min(avail.min(usize::from(u16::MAX)) as u16);
-        let covered = usize::from(word(coverage, 2)?);
-        let valid = match word(coverage, 0)? {
-            1 => coverage.len() >= 4 + 2 * covered,
-            2 => coverage.len() >= 4 + 6 * covered,
-            _ => false,
-        };
-        if !valid {
-            return None;
-        }
         Some(Indexed {
             table,
             coverage,
@@ -626,13 +615,13 @@ pub struct MathGlyphConstruction<'a> {
 impl<'a> MathGlyphConstruction<'a> {
     pub fn variant_count(&self) -> u16 {
         let raw = word(self.data, 2).unwrap_or(0);
-        let avail = self.data.len().saturating_sub(4) / 4;
+        let avail = self.data.len().saturating_sub(4) >> 2;
         raw.min(avail.min(usize::from(u16::MAX)) as u16)
     }
 
     /// Size variant `index`. O(1).
     pub fn variant(&self, index: u16) -> Option<Variant> {
-        if index >= self.variant_count() {
+        if index >= word(self.data, 2).unwrap_or(0) {
             return None;
         }
         let at = 4 + 4 * usize::from(index);
@@ -642,7 +631,8 @@ impl<'a> MathGlyphConstruction<'a> {
     /// The size variants, in order. O(1) per variant.
     pub fn variants(&self) -> impl Iterator<Item = Variant> + 'a {
         let scale = self.scale;
-        records(self.data, 4, 4, self.variant_count()).map(move |record| variant(&scale, record))
+        records(self.data, 4, 4, word(self.data, 2).unwrap_or(0))
+            .map(move |record| variant(&scale, record))
     }
 
     /// The glyph assembly, `None` when it has none. O(1).
@@ -683,13 +673,15 @@ impl<'a> GlyphAssembly<'a> {
 
     pub fn part_count(&self) -> u16 {
         let raw = word(self.data, 4).unwrap_or(0);
-        let avail = self.data.len().saturating_sub(6) / 10;
-        raw.min(avail.min(usize::from(u16::MAX)) as u16)
+        if 6 + 10 * usize::from(raw) <= self.data.len() {
+            return raw;
+        }
+        (self.data.len().saturating_sub(6) / 10) as u16
     }
 
     /// Part `index`. O(1).
     pub fn part(&self, index: u16) -> Option<GlyphPart> {
-        if index >= self.part_count() {
+        if index >= word(self.data, 4).unwrap_or(0) {
             return None;
         }
         let at = 6 + 10 * usize::from(index);
@@ -699,7 +691,8 @@ impl<'a> GlyphAssembly<'a> {
     /// The parts, in order. O(1) per part.
     pub fn parts(&self) -> impl Iterator<Item = GlyphPart> + 'a {
         let scale = self.scale;
-        records(self.data, 6, 10, self.part_count()).map(move |record| part(&scale, record))
+        records(self.data, 6, 10, word(self.data, 4).unwrap_or(0))
+            .map(move |record| part(&scale, record))
     }
 }
 
@@ -1009,7 +1002,7 @@ fn assemble<'a>(
     min_overlap: f32,
     target: f32,
 ) -> Option<Assembly<'a>> {
-    let parts = assembly.part_count();
+    let parts = word(assembly.data, 4).unwrap_or(0);
     if parts == 0 || parts > MAX_PARTS {
         return None;
     }
