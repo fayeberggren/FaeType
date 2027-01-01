@@ -146,7 +146,7 @@ fn resolve_link_read(pieces: &Pieces, prev_raw: Number, b_raw: Number) -> Option
 /// registers without `&mut Vec` aliasing, and always restores it on drop.
 struct TakeVec<'a, T> {
     dest: &'a mut Vec<T>,
-    buf: Vec<T>,
+    buf: std::mem::ManuallyDrop<Vec<T>>,
 }
 
 impl<'a, T> TakeVec<'a, T> {
@@ -154,7 +154,10 @@ impl<'a, T> TakeVec<'a, T> {
     fn new(dest: &'a mut Vec<T>) -> Self {
         let mut buf = std::mem::take(dest);
         buf.clear();
-        Self { dest, buf }
+        Self {
+            dest,
+            buf: std::mem::ManuallyDrop::new(buf),
+        }
     }
 
     #[inline(always)]
@@ -167,7 +170,27 @@ impl<'a, T> TakeVec<'a, T> {
 impl<T> Drop for TakeVec<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
-        *self.dest = std::mem::take(&mut self.buf);
+        // SAFETY: `TakeVec::new` replaced `*self.dest` with `Vec::new()` (no heap allocation,
+        // trivial drop) and holds the exclusive `&mut` borrow of `self.dest` until `Drop`.
+        // `self.buf` is taken once here and never read again.
+        unsafe {
+            std::ptr::write(self.dest, std::mem::ManuallyDrop::take(&mut self.buf));
+        }
+    }
+}
+
+/// Ensures an empty `buf` has capacity for at least `need` elements without going through
+/// `RawVec::grow_amortized` when `buf` is unallocated (`cap == 0`).
+/// O(1) when already large enough or unallocated, O(need) when growing an existing buffer.
+#[inline(always)]
+fn reserve_empty<T>(buf: &mut Vec<T>, need: usize) {
+    debug_assert!(buf.is_empty());
+    if buf.capacity() < need {
+        if buf.capacity() == 0 {
+            *buf = Vec::with_capacity(need);
+        } else {
+            buf.reserve(need);
+        }
     }
 }
 
@@ -208,7 +231,7 @@ pub(super) fn put_together_read_into(
     let first = text.as_bytes()[0];
     let cap = estimate_glyphs(text.len(), first);
     let mut taken = TakeVec::new(out);
-    taken.buf.reserve(cap);
+    reserve_empty(&mut taken.buf, cap);
     let mut walk = Walk::START;
     let mut doubt = None;
     let steps = Steps::new(asked, pieces, &walk, learning);
@@ -338,7 +361,7 @@ fn put_read_rtl_stack_into(
     }
     let len = CAP - cursor;
     out.clear();
-    out.reserve(len);
+    reserve_empty(out, len);
     // SAFETY: `buf[cursor..CAP]` holds exactly `len` initialised `ShapedGlyph` values, `out` has
     // length 0 with reserved capacity for at least `len` elements, and the stack array `buf` does
     // not overlap `out`'s heap buffer.
@@ -389,7 +412,7 @@ fn put_read_ltr_fast_into(text: &str, pieces: &Pieces, out: &mut Vec<ShapedGlyph
         None => FAST_UNKNOWN,
     };
     let first = text.as_bytes()[0];
-    taken.buf.reserve(estimate_glyphs(text.len(), first));
+    reserve_empty(&mut taken.buf, estimate_glyphs(text.len(), first));
 
     for (at, ch) in chars {
         let b_raw = pieces.letters.get(u32::from(ch));
@@ -571,7 +594,7 @@ pub(super) fn put_together_into(
     let run = asked.run;
     let text = &run.text[run.range.clone()];
     let first = text.as_bytes().first().copied().unwrap_or(0);
-    taken.buf.reserve(estimate_glyphs(text.len(), first));
+    reserve_empty(&mut taken.buf, estimate_glyphs(text.len(), first));
     let mut walk = Walk::START;
     // Where it stood at each unknown place so far and in front of the piece before it.
     let mut stops: Vec<Point> = Vec::new();
@@ -642,7 +665,7 @@ pub(super) fn put_together_into(
                     taken.buf.clear();
                     taken.buf.extend_from_slice(&direct);
                 } else {
-                    taken.buf = direct;
+                    *taken.buf = direct;
                 }
                 return true;
             }

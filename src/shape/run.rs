@@ -76,9 +76,24 @@ pub fn shape_into(
         }
         kept.settled.store(false, Ordering::Relaxed);
     }
+    shape_into_cold(kept, instance, run, features, text, out);
+    face.units_per_em()
+}
+
+/// Out-of-line cold miss path for [`shape_into`] so the warm settled path avoids multi-page
+/// stack probes from [`Kept::shape_into`]'s locals.
+#[cold]
+#[inline(never)]
+fn shape_into_cold(
+    kept: &Kept,
+    instance: &FaceInstance,
+    run: &Run,
+    features: &[Feature],
+    text: &str,
+    out: &mut Vec<ShapedGlyph>,
+) {
     let work = Work::of_run(text.chars().count());
     kept.shape_into(instance, run, features, &work, out);
-    face.units_per_em()
 }
 
 /// As [`shape`], but keeping at most `most` bytes of what the run learns of the
