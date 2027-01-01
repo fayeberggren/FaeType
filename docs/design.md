@@ -3973,33 +3973,33 @@ multiple of its ceiling at that CPU level:
 
 | Operation | Ceiling | `x86-64-v2`, `armv8-a` | Measured, `x86-64-v3` | Measured, `x86-64-v2` | Measured, `armv8.2-a` | Measured, `armv8-a` |
 |---|---|---|---|---|---|---|
-| Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,2 ×) | within (0,2 ×) | not measured | not measured |
+| Shape, Latin with kerning and ligatures | 1.500 per glyph | — | within (0,20 ×) | within (0,20 ×) | not measured | not measured |
 | Shape, Devanagari or Arabic | 6.000 per glyph | — | Devanagari within (0,06 ×); Arabic within (0,06 ×) | Devanagari within (0,06 ×); Arabic within (0,06 ×) | not measured | not measured |
-| Shape, a face's first two runs, Latin | 680.000 per sentence | — | within (0,8 ×) | within (0,8 ×) | not measured | not measured |
-| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | within (0,92 ×) | within (0,93 ×) | not measured | not measured |
-| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,6 ×) | over (1,7 ×) | not measured | not measured |
-| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,95 ×) | within (0,95 ×) | not measured | not measured |
-| Outline load, `glyf`, 40 points | 3.000 | — | within (0,6 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
-| Outline load, CFF2 with variations | 47.000 | — | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) | within (0,5 ×) |
-| Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,7 ×) | within (0,7 ×) | within (0,9 ×) | within (0,9 ×) |
-| Paragraph re-break, cached runs | 200 per cluster | — | within (0,6 ×) | within (0,6 ×) | within (0,7 ×) | within (0,7 ×) |
-| Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,5 ×) | within (0,5 ×) | not measured | not measured |
-| Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) | within (0,8 ×) |
-| Line drawn again under its lease (`GlyphCache::renew`) | 60 per line | — | within (0,6 ×) | within (0,6 ×) | not measured | not measured |
-| Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,5 ×) | within (0,5 ×) | within (0,4 ×) | within (0,4 ×) |
-| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,7 ×) | over (1,1 ×) | not measured | not measured |
-| CPU rasterisation, 16 px glyph of contours that may overlap, greyscale | 110.000 | 140.000 | within (0,4 ×) | within (0,5 ×) | not measured | not measured |
+| Shape, a face's first two runs, Latin | 680.000 per sentence | — | within (0,74 ×) | within (0,76 ×) | not measured | not measured |
+| Shape, a face's first two runs, Devanagari | 1.330.000 per sentence | — | within (0,87 ×) | within (0,88 ×) | not measured | not measured |
+| Shape, a face's first two runs, Arabic | 370.000 per sentence | — | over (1,60 ×) | over (1,63 ×) | not measured | not measured |
+| Shaping cache hit | 300 per run + 1 per 8 bytes of text compared | — | within (0,91 ×) | within (0,90 ×) | not measured | not measured |
+| Outline load, `glyf`, 40 points | 3.000 | — | within (0,57 ×) | within (0,64 ×) | within (0,55 ×) | within (0,55 ×) |
+| Outline load, CFF2 with variations | 47.000 | — | within (0,47 ×) | within (0,47 ×) | within (0,49 ×) | within (0,49 ×) |
+| Light grid fitting, 16 ppem | 20.000 per glyph | — | within (0,69 ×) | within (0,74 ×) | within (0,68 ×) | within (0,68 ×) |
+| Paragraph re-break, cached runs | 200 per cluster | — | within (0,09 ×) | within (0,10 ×) | within (0,08 ×) | within (0,08 ×) |
+| Typing a letter into a long Latin text | 2.500 per cluster of its paragraph | — | within (0,13 ×) | within (0,16 ×) | not measured | not measured |
+| Atlas hit (`GlyphCache::find`) | 120 per glyph | — | within (0,78 ×) | within (0,78 ×) | within (0,76 ×) | within (0,76 ×) |
+| Line drawn again under its lease (`GlyphCache::renew`) | 60 per line | — | within (0,60 ×) | within (0,57 ×) | not measured | not measured |
+| Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,47 ×) | within (0,48 ×) | within (0,46 ×) | within (0,46 ×) |
+| CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,59 ×) | within (0,97 ×) | not measured | not measured |
+| CPU rasterisation, 16 px glyph of contours that may overlap, greyscale | 110.000 | 140.000 | within (0,41 ×) | within (0,53 ×) | not measured | not measured |
 | CPU rasterisation, 16 px glyph of a variable CJK font, greyscale | Its budget file only | — | No ceiling | No ceiling | Not measured | Not measured |
-| Stroke and rasterise a 24 px centre-line icon | 190.000 | 200.000 | within (0,3 ×) | within (0,5 ×) | not measured | not measured |
-| Sparse strips of a 512 px glyph: tiling and batching | 200.000 | — | within (0,6 ×) | within (0,8 ×) | not measured | not measured |
-| GPU rasterisation, CPU-side work: figures and batching, without the outline load and numbering | 4.000 per glyph | — | over (1,7 ×) | over (3,2 ×) | not measured | not measured |
+| Stroke and rasterise a 24 px centre-line icon | 190.000 | 200.000 | within (0,31 ×) | within (0,48 ×) | not measured | not measured |
+| Sparse strips of a 512 px glyph: tiling and batching | 200.000 | — | within (0,56 ×) | within (0,78 ×) | not measured | not measured |
+| GPU rasterisation, CPU-side work: figures and batching, without the outline load and numbering | 4.000 per glyph | — | over (1,55 ×) | over (3,01 ×) | not measured | not measured |
 | Paint pipeline picture, 20 px COLRv1 emoji | Its budget file only | — | No ceiling | No ceiling | No ceiling | No ceiling |
-| `MATH` constant or kern lookup | 200 | — | within (0,8 ×) | within (0,9 ×) | within (0,9 ×) | within (0,9 ×) |
-| `stretch` to a 10-repetition assembly | 3.000 | — | within (0,4 ×) | within (0,4 ×) | within (0,5 ×) | within (0,5 ×) |
-| Cold discovery scan | 120.000 per face | — | within (0,7 ×) | within (0,7 ×) | within (0,8 ×) | within (0,8 ×) |
-| Start that asks what an earlier one asked | 750.000 | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
-| Start that asks something new | 3 × 10⁶ | — | within (0,9 ×) | within (0,9 ×) | not measured | not measured |
-| Start that looks at everything (index valid) | 3 × 10⁶ | — | within (0,9 ×) | within (0,95 ×) | not measured | not measured |
+| `MATH` constant or kern lookup | 200 | — | within (0,82 ×) | within (0,90 ×) | within (0,90 ×) | within (0,90 ×) |
+| `stretch` to a 10-repetition assembly | 3.000 | — | within (0,38 ×) | within (0,43 ×) | within (0,48 ×) | within (0,48 ×) |
+| Cold discovery scan | 120.000 per face | — | within (0,29 ×) | within (0,31 ×) | within (0,28 ×) | within (0,28 ×) |
+| Start that asks what an earlier one asked | 750.000 | — | within (0,93 ×) | within (0,94 ×) | not measured | not measured |
+| Start that asks something new | 3 × 10⁶ | — | within (0,74 ×) | within (0,76 ×) | not measured | not measured |
+| Start that looks at everything (index valid) | 3 × 10⁶ | — | within (0,90 ×) | within (0,93 ×) | not measured | not measured |
 | Label in a generic family, 9 characters, laid out again | Its budget file only | — | No ceiling | No ceiling | Not measured | Not measured |
 
 ## Tests

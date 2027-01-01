@@ -26,82 +26,82 @@ groups x86-64-v2 avx512bw avx512f avx512vl ermsb
 groups armv8.2-a
 groups armv8-a
 
-shape-latin x86-64-v3 299
-shape-devanagari x86-64-v3 365
-shape-arabic x86-64-v3 368
-first-runs-latin x86-64-v3 505853
-first-runs-devanagari x86-64-v3 1153910
-first-runs-arabic x86-64-v3 588847 over
-shape-cache-hit x86-64-v3 273
+shape-latin x86-64-v3 293
+shape-devanagari x86-64-v3 366
+shape-arabic x86-64-v3 367
+first-runs-latin x86-64-v3 506066
+first-runs-devanagari x86-64-v3 1153881
+first-runs-arabic x86-64-v3 590490 over
+shape-cache-hit x86-64-v3 274
 outline-glyf x86-64-v3 1702
 outline-cff2 x86-64-v3 21968
-fit-light x86-64-v3 13621
-rebreak x86-64-v3 15
+fit-light x86-64-v3 13863
+rebreak x86-64-v3 17
 keystroke x86-64-v3 333
 atlas-hit x86-64-v3 93
 atlas-kept x86-64-v3 36
 shared-cache-hit x86-64-v3 426
-raster-latin x86-64-v3 28503
-raster-flagged x86-64-v3 44719
-raster-cjk x86-64-v3 180887
-stroke-icon x86-64-v3 59448
-strips x86-64-v3 111815
-gpu-cpu-side x86-64-v3 6249 over
-paint-emoji x86-64-v3 5861343
-math-lookup x86-64-v3 161
-math-stretch x86-64-v3 1150
-discovery-cold x86-64-v3 35339
-discovery-warm x86-64-v3 696751
-discovery-new x86-64-v3 2209822
-discovery-full x86-64-v3 2705012
-label-generic x86-64-v3 21226
+raster-latin x86-64-v3 28470
+raster-flagged x86-64-v3 44732
+raster-cjk x86-64-v3 180871
+stroke-icon x86-64-v3 59398
+strips x86-64-v3 111775
+gpu-cpu-side x86-64-v3 6196 over
+paint-emoji x86-64-v3 5860965
+math-lookup x86-64-v3 164
+math-stretch x86-64-v3 1146
+discovery-cold x86-64-v3 35359
+discovery-warm x86-64-v3 700093
+discovery-new x86-64-v3 2209088
+discovery-full x86-64-v3 2710489
+label-generic x86-64-v3 908
 
-shape-latin x86-64-v2 299
-shape-devanagari x86-64-v2 374
-shape-arabic x86-64-v2 368
-first-runs-latin x86-64-v2 519898
-first-runs-devanagari x86-64-v2 1179370
-first-runs-arabic x86-64-v2 601274 over
-shape-cache-hit x86-64-v2 267
+shape-latin x86-64-v2 298
+shape-devanagari x86-64-v2 363
+shape-arabic x86-64-v2 370
+first-runs-latin x86-64-v2 517864
+first-runs-devanagari x86-64-v2 1175849
+first-runs-arabic x86-64-v2 602608 over
+shape-cache-hit x86-64-v2 269
 outline-glyf x86-64-v2 1910
 outline-cff2 x86-64-v2 22037
-fit-light x86-64-v2 14541
-rebreak x86-64-v2 17
-keystroke x86-64-v2 390
+fit-light x86-64-v2 14804
+rebreak x86-64-v2 19
+keystroke x86-64-v2 389
 atlas-hit x86-64-v2 93
 atlas-kept x86-64-v2 34
 shared-cache-hit x86-64-v2 429
 raster-latin x86-64-v2 53523
-raster-flagged x86-64-v2 74339
-raster-cjk x86-64-v2 263290
-stroke-icon x86-64-v2 94914
-strips x86-64-v2 157582
-gpu-cpu-side x86-64-v2 12058 over
-paint-emoji x86-64-v2 8891096
-math-lookup x86-64-v2 178
-math-stretch x86-64-v2 1284
-discovery-cold x86-64-v2 37011
-discovery-warm x86-64-v2 700690
-discovery-new x86-64-v2 2279080
-discovery-full x86-64-v2 2760931
-label-generic x86-64-v2 21302
+raster-flagged x86-64-v2 74721
+raster-cjk x86-64-v2 263558
+stroke-icon x86-64-v2 95016
+strips x86-64-v2 156902
+gpu-cpu-side x86-64-v2 12028 over
+paint-emoji x86-64-v2 8891528
+math-lookup x86-64-v2 179
+math-stretch x86-64-v2 1280
+discovery-cold x86-64-v2 37047
+discovery-warm x86-64-v2 704607
+discovery-new x86-64-v2 2277822
+discovery-full x86-64-v2 2783179
+label-generic x86-64-v2 910
 
-outline-glyf armv8.2-a 2677
-outline-cff2 armv8.2-a 23512
-fit-light armv8.2-a 17508
-rebreak armv8.2-a 139
-atlas-hit armv8.2-a 101
-shared-cache-hit armv8.2-a 385
-math-lookup armv8.2-a 170
-math-stretch armv8.2-a 1511
-discovery-cold armv8.2-a 99906
+outline-glyf armv8.2-a 1655
+outline-cff2 armv8.2-a 23189
+fit-light armv8.2-a 13513
+rebreak armv8.2-a 16
+atlas-hit armv8.2-a 91
+shared-cache-hit armv8.2-a 413
+math-lookup armv8.2-a 180
+math-stretch armv8.2-a 1452
+discovery-cold armv8.2-a 33908
 
-outline-glyf armv8-a 2677
-outline-cff2 armv8-a 23512
-fit-light armv8-a 17508
-rebreak armv8-a 139
-atlas-hit armv8-a 101
-shared-cache-hit armv8-a 385
-math-lookup armv8-a 170
-math-stretch armv8-a 1511
-discovery-cold armv8-a 99906
+outline-glyf armv8-a 1655
+outline-cff2 armv8-a 23189
+fit-light armv8-a 13513
+rebreak armv8-a 16
+atlas-hit armv8-a 91
+shared-cache-hit armv8-a 413
+math-lookup armv8-a 180
+math-stretch armv8-a 1452
+discovery-cold armv8-a 33923
