@@ -84,6 +84,8 @@ pub struct ShapeCache {
     hand: usize,
     /// The bytes that the entries hold outside `slots`.
     held: usize,
+    /// Inline 1st-layout hash filter (`0` = empty); avoids allocating [`LayoutCache`] on one-shot layouts.
+    first_layout_hash: u64,
     /// Lazily allocated paragraph layout cache sharing [`BUDGET`].
     layouts: Option<Box<LayoutCache>>,
 }
@@ -215,6 +217,7 @@ impl Default for ShapeCache {
             free: NO_FREE,
             hand: 0,
             held: 0,
+            first_layout_hash: 0,
             layouts: None,
         }
     }
@@ -256,33 +259,73 @@ impl ShapeCache {
         )
     }
 
-    /// Looks up a cached layout in `self.layouts`. O(1) when unallocated, else as `f`.
+    /// Probes the 2-hit layout admission filter and [`LayoutCache`], hashing once via `self.seed`.
+    /// Returns `Ok(hit)` on cache hit or `Err((hash, admit))` on miss.
+    /// O(1) when unallocated, O(PROBES × key size) on allocated cache lookups.
     #[inline]
-    pub(crate) fn find_layout<T>(
+    pub(crate) fn probe_layout<T>(
         &mut self,
-        f: impl FnOnce(&mut LayoutCache) -> Option<T>,
-    ) -> Option<T> {
-        f(self.layouts.as_deref_mut()?)
+        hash_fn: impl FnOnce(&Seed) -> u64,
+        lookup_fn: impl FnOnce(&mut LayoutCache, u64) -> Option<T>,
+    ) -> Result<T, (u64, bool)> {
+        let hash = hash_fn(&self.seed);
+        let nonzero = hash.max(1);
+        if let Some(layouts) = self.layouts.as_deref_mut() {
+            if let Some(hit) = lookup_fn(layouts, hash) {
+                return Ok(hit);
+            }
+            let admit = layouts.doorkeeper_seen_and_mark(nonzero);
+            return Err((hash, admit));
+        }
+        if self.first_layout_hash == 0 {
+            self.first_layout_hash = nonzero;
+            return Err((hash, false));
+        }
+        if self.first_layout_hash == nonzero {
+            return Err((hash, true));
+        }
+        let overhead = LayoutCache::overhead_for(0);
+        if overhead > LAYOUT_BUDGET || self.frame(0) + overhead > BUDGET {
+            return Err((hash, false));
+        }
+        while self.frame(0) + self.held + overhead > BUDGET {
+            if !self.evict_one_run() {
+                return Err((hash, false));
+            }
+        }
+        let mut lc = Box::new(LayoutCache::new());
+        lc.doorkeeper_mark_only(self.first_layout_hash);
+        lc.doorkeeper_mark_only(nonzero);
+        self.layouts = Some(lc);
+        Err((hash, false))
     }
 
-    /// Inserts a cached layout while enforcing `layout_bytes <= LAYOUT_BUDGET` and
-    /// `self.bytes() <= BUDGET`. Returns `true` if the layout was inserted.
-    /// O(slots) worst-case eviction.
+    /// Inserts a cached layout using a precomputed `hash` while enforcing
+    /// `layout_bytes <= LAYOUT_BUDGET` and `self.bytes() <= BUDGET`.
+    /// Returns `true` if the layout was inserted. O(slots) worst-case eviction.
     pub(crate) fn insert_layout(
         &mut self,
+        hash: u64,
         entry_bytes: usize,
-        make: impl FnOnce(&Seed) -> (u64, LayoutEntry),
+        make: impl FnOnce() -> LayoutEntry,
     ) -> bool {
         if entry_bytes + LayoutCache::overhead_for(1) > LAYOUT_BUDGET {
             return false;
         }
+        if self.layouts.is_none() {
+            let mut lc = Box::new(LayoutCache::new());
+            lc.doorkeeper_mark_only(hash.max(1));
+            self.layouts = Some(lc);
+        }
         let layouts = self
             .layouts
-            .get_or_insert_with(|| Box::new(LayoutCache::new()));
+            .as_deref_mut()
+            .expect("layouts allocated above");
         while layouts.projected_bytes(1) + entry_bytes > LAYOUT_BUDGET {
             if !layouts.evict_one() {
                 if layouts.is_empty() {
                     self.layouts = None;
+                    self.first_layout_hash = 0;
                 }
                 return false;
             }
@@ -298,6 +341,7 @@ impl ShapeCache {
             if !evicted {
                 if self.layouts.as_deref().is_some_and(LayoutCache::is_empty) {
                     self.layouts = None;
+                    self.first_layout_hash = 0;
                 }
                 return false;
             }
@@ -309,10 +353,11 @@ impl ShapeCache {
         if layouts.projected_bytes(1) + entry_bytes > LAYOUT_BUDGET {
             if layouts.is_empty() {
                 self.layouts = None;
+                self.first_layout_hash = 0;
             }
             return false;
         }
-        let (hash, entry) = make(layouts.seed());
+        let entry = make();
         layouts.insert(hash, entry_bytes, entry);
         true
     }
@@ -330,7 +375,8 @@ impl ShapeCache {
         true
     }
 
-    /// Evicts one cached layout by CLOCK, freeing the empty container. O(layout slots) worst-case.
+    /// Evicts one cached layout by CLOCK, freeing an empty container and resetting the
+    /// inline filter. O(layout slots) worst-case.
     fn evict_one_layout(&mut self) -> bool {
         let Some(layouts) = self.layouts.as_deref_mut() else {
             return false;
@@ -338,6 +384,8 @@ impl ShapeCache {
         let evicted = layouts.evict_one();
         if layouts.is_empty() {
             self.layouts = None;
+            self.first_layout_hash = 0;
+            return true;
         }
         evicted
     }

@@ -4813,11 +4813,22 @@ fn layout_cache_hit_shares_arcs_and_cow_isolates_mutations() {
         style: style(&[&mono], MONO),
     }];
     let pstyle = wide(400.0);
+    // 1st call records in the inline filter without allocating LayoutCache or Arcs.
+    let cold = ParagraphLayout::new(&mut cache, text, &spans, &pstyle);
+    assert!(!cold.is_shared());
+    assert_eq!(cold.shared_ptrs(), (None, None, None));
+    assert_eq!(cache.layout_bytes(), 0);
+    // 2nd call admits into LayoutCache; 3rd call hits the exact shared Arcs.
     let first = ParagraphLayout::new(&mut cache, text, &spans, &pstyle);
     let second = ParagraphLayout::new(&mut cache, text, &spans, &pstyle);
+    assert_eq!(cold, first);
     assert_eq!(first, second);
+    assert!(first.is_shared());
     let ptrs = first.shared_ptrs();
-    assert!(ptrs.2.is_some(), "cached layout must allocate LineBodies");
+    assert!(
+        ptrs.0.is_some() && ptrs.1.is_some() && ptrs.2.is_some(),
+        "cached layout must share Prose, lines, and LineBodies"
+    );
     assert_eq!(ptrs, second.shared_ptrs());
 
     // Materialising line bodies via `first` is visible through `second`.
@@ -4826,7 +4837,7 @@ fn layout_cache_hit_shares_arcs_and_cow_isolates_mutations() {
     let (used, limit) = second.line_bodies_usage().expect("shared LineBodies");
     assert!(used > 0 && used <= limit, "used={used} limit={limit}");
 
-    // Width-only rebreak must NOT deep-clone `Prose`, and must detach `lines` and `line_bodies`.
+    // Width-only rebreak must NOT deep-clone `Prose`, and must detach `lines` to Owned (no Arc::new) and clear `line_bodies`.
     let mut width_rebroken = first.clone();
     width_rebroken.rebreak(&mut cache, 250.0, None, Align::Start);
     let w_ptrs = width_rebroken.shared_ptrs();
@@ -4834,9 +4845,9 @@ fn layout_cache_hit_shares_arcs_and_cow_isolates_mutations() {
         w_ptrs.0, ptrs.0,
         "width-only rebreak must keep shared Prose"
     );
-    assert_ne!(
-        w_ptrs.1, ptrs.1,
-        "width-only rebreak must replace lines Arc"
+    assert!(
+        w_ptrs.1.is_none(),
+        "width-only rebreak must move lines to Owned without allocating a new Arc"
     );
     assert!(
         w_ptrs.2.is_none(),
@@ -4921,9 +4932,13 @@ fn layout_cache_misses_on_every_field_change() {
         line_height: None,
         indent: 0.0,
     };
-    let base = ParagraphLayout::new(&mut cache, text, &base_spans, &base_pstyle);
+    let cache_twice = |cache: &mut ShapeCache, t: &str, sp: &[StyleSpan], ps: &ParagraphStyle| {
+        let _ = ParagraphLayout::new(cache, t, sp, ps);
+        ParagraphLayout::new(cache, t, sp, ps)
+    };
+    let base = cache_twice(&mut cache, text, &base_spans, &base_pstyle);
     let base_ptrs = base.shared_ptrs();
-    assert!(base_ptrs.2.is_some());
+    assert!(base_ptrs.0.is_some() && base_ptrs.2.is_some());
 
     let assert_miss = |cache: &mut ShapeCache, t: &str, sp: &[StyleSpan], ps: &ParagraphStyle| {
         let other = ParagraphLayout::new(cache, t, sp, ps);
@@ -4994,7 +5009,7 @@ fn layout_cache_misses_on_every_field_change() {
             style: base_style.clone(),
         },
     ];
-    let split_first = ParagraphLayout::new(&mut cache, text, &split, &base_pstyle);
+    let split_first = cache_twice(&mut cache, text, &split, &base_pstyle);
     assert_ne!(split_first.shared_ptrs().0, base_ptrs.0);
     let split_second = ParagraphLayout::new(&mut cache, text, &split, &base_pstyle);
     assert_eq!(split_first.shared_ptrs(), split_second.shared_ptrs());
@@ -5010,7 +5025,7 @@ fn layout_cache_misses_on_every_field_change() {
             style: base_style.clone(),
         },
     ];
-    let empty_first = ParagraphLayout::new(&mut cache, text, &with_empty, &base_pstyle);
+    let empty_first = cache_twice(&mut cache, text, &with_empty, &base_pstyle);
     assert_ne!(empty_first.shared_ptrs().0, base_ptrs.0);
     assert_eq!(
         empty_first.shared_ptrs(),
@@ -5104,8 +5119,9 @@ fn layout_cache_misses_on_every_field_change() {
         range: 0..text.len(),
         style: style(&[&var_bold], MONO),
     }];
-    let light_layout = ParagraphLayout::new(&mut cache, text, &light_spans, &base_pstyle);
-    let bold_layout = ParagraphLayout::new(&mut cache, text, &bold_spans, &base_pstyle);
+    let light_layout = cache_twice(&mut cache, text, &light_spans, &base_pstyle);
+    let bold_layout = cache_twice(&mut cache, text, &bold_spans, &base_pstyle);
+    assert!(light_layout.is_shared() && bold_layout.is_shared());
     assert_ne!(light_layout.shared_ptrs().0, bold_layout.shared_ptrs().0);
 
     for s in style_variants.drain(..) {
@@ -5169,8 +5185,10 @@ fn layout_cache_misses_on_every_families_field() {
     };
     let ps = ParagraphStyle::default();
     let base_sp = make(base_fam.clone());
+    let _ = ParagraphLayout::new(&mut cache, text, &base_sp, &ps);
     let base = ParagraphLayout::new(&mut cache, text, &base_sp, &ps);
     let base_ptrs = base.shared_ptrs();
+    assert!(base_ptrs.0.is_some());
     assert_eq!(
         ParagraphLayout::new(&mut cache, text, &base_sp, &ps).shared_ptrs(),
         base_ptrs
@@ -5281,7 +5299,7 @@ fn layout_cache_misses_on_every_families_field() {
         let a = ParagraphLayout::new(&mut cache, text, &sp, &ps);
         let b = ParagraphLayout::new(&mut cache, text, &sp, &ps);
         assert!(a.line_bodies_usage().is_none());
-        assert_ne!(a.shared_ptrs().0, b.shared_ptrs().0);
+        assert!(!a.is_shared() && !b.is_shared());
     }
 }
 
@@ -5297,7 +5315,9 @@ fn layout_cache_nan_and_signed_zero_handling() {
     }];
 
     // ParagraphStyle NaN matches INFINITY; -0.0 matches +0.0.
+    let _ = ParagraphLayout::new(&mut cache, text, &spans, &wide(f32::INFINITY));
     let inf = ParagraphLayout::new(&mut cache, text, &spans, &wide(f32::INFINITY));
+    assert!(inf.is_shared());
     let nan = ParagraphLayout::new(&mut cache, text, &spans, &wide(f32::NAN));
     assert_eq!(inf.shared_ptrs(), nan.shared_ptrs());
 
@@ -5313,7 +5333,9 @@ fn layout_cache_nan_and_signed_zero_handling() {
         indent: f32::NAN,
         ..ParagraphStyle::default()
     };
+    let _ = ParagraphLayout::new(&mut cache, text, &spans, &p_pos);
     let pos = ParagraphLayout::new(&mut cache, text, &spans, &p_pos);
+    assert!(pos.is_shared());
     let neg = ParagraphLayout::new(&mut cache, text, &spans, &p_neg);
     assert_eq!(pos.shared_ptrs(), neg.shared_ptrs());
 
@@ -5370,7 +5392,7 @@ fn layout_cache_nan_and_signed_zero_handling() {
         let a = ParagraphLayout::new(&mut cache, text, &sp, &p_pos);
         let b = ParagraphLayout::new(&mut cache, text, &sp, &p_pos);
         assert!(a.line_bodies_usage().is_none());
-        assert_ne!(a.shared_ptrs().0, b.shared_ptrs().0);
+        assert!(!a.is_shared() && !b.is_shared());
     }
 }
 
@@ -5388,7 +5410,9 @@ fn layout_cache_skips_oversize_and_respects_global_and_line_body_budgets() {
     }];
     let long_layout =
         ParagraphLayout::new(&mut cache, &long_text, &long_spans, &wide(f32::INFINITY));
-    assert!(long_layout.line_bodies_usage().is_none());
+    let long_layout_2 =
+        ParagraphLayout::new(&mut cache, &long_text, &long_spans, &wide(f32::INFINITY));
+    assert!(long_layout.line_bodies_usage().is_none() && !long_layout_2.is_shared());
 
     // Too many lines (> MAX_CACHED_LINES) is not cached.
     let many_lines = "a\n".repeat(super::paragraph::MAX_CACHED_LINES + 1);
@@ -5398,7 +5422,9 @@ fn layout_cache_skips_oversize_and_respects_global_and_line_body_budgets() {
     }];
     let many_layout =
         ParagraphLayout::new(&mut cache, &many_lines, &many_spans, &wide(f32::INFINITY));
-    assert!(many_layout.line_bodies_usage().is_none());
+    let many_layout_2 =
+        ParagraphLayout::new(&mut cache, &many_lines, &many_spans, &wide(f32::INFINITY));
+    assert!(many_layout.line_bodies_usage().is_none() && !many_layout_2.is_shared());
 
     // Eager non-fast path (Justify + multi-line) also populates and reuses LineBodies.
     let para_text = "alpha beta gamma delta epsilon zeta eta theta";
@@ -5411,7 +5437,9 @@ fn layout_cache_skips_oversize_and_respects_global_and_line_body_budgets() {
         align: Align::Justify,
         ..ParagraphStyle::default()
     };
+    let _ = ParagraphLayout::new(&mut cache, para_text, &para_spans, &jstyle);
     let j1 = ParagraphLayout::new(&mut cache, para_text, &para_spans, &jstyle);
+    assert!(j1.is_shared());
     assert!(!j1.line_body_cached(0));
     let _ = j1.lines().next();
     assert!(j1.line_body_cached(0));
@@ -5423,11 +5451,14 @@ fn layout_cache_skips_oversize_and_respects_global_and_line_body_budgets() {
     assert!(first_ok && !second_ok);
     assert!(used <= limit);
 
-    // Mixed run + layout churn strictly respects ShapeCache::bytes() <= BUDGET.
+    // Mixed run + repeated & unique layout churn strictly respects ShapeCache::bytes() <= BUDGET.
     let mut churn = ShapeCache::new();
     let run_word = "two ".repeat(350);
     for i in 0..1600usize {
-        let text = format!("label number {i:04} with several words to fill cache");
+        let text = format!(
+            "label number {:04} with several words to fill cache",
+            i % 900
+        );
         let spans = [StyleSpan {
             range: 0..text.len(),
             style: base_style.clone(),
@@ -5456,5 +5487,79 @@ fn layout_cache_skips_oversize_and_respects_global_and_line_body_budgets() {
                 churn.bytes()
             );
         }
+    }
+}
+
+#[test]
+fn layout_cache_two_hit_filter_blocks_one_shot_streams() {
+    let [_, _, mono, _] = faces();
+    let base_style = style(&[&mono], MONO);
+
+    // 1st layout on a fresh ShapeCache keeps layout_bytes() == 0 and stays Owned.
+    let mut single = ShapeCache::new();
+    let open = "Open file";
+    let open_spans = [StyleSpan {
+        range: 0..open.len(),
+        style: base_style.clone(),
+    }];
+    let l1 = ParagraphLayout::new(&mut single, open, &open_spans, &wide(f32::INFINITY));
+    assert!(!l1.is_shared());
+    assert_eq!(single.layout_bytes(), 0);
+    // 2nd sighting admits; 3rd hits with shared Arcs.
+    let l2 = ParagraphLayout::new(&mut single, open, &open_spans, &wide(f32::INFINITY));
+    assert!(l2.is_shared());
+    assert!(single.layout_bytes() > 0);
+    let l3 = ParagraphLayout::new(&mut single, open, &open_spans, &wide(f32::INFINITY));
+    assert_eq!(l2.shared_ptrs(), l3.shared_ptrs());
+
+    // Stream of 500 unique one-shot layouts does not fill LayoutCache.
+    let mut stream = ShapeCache::new();
+    for i in 0..500usize {
+        let text = format!("unique streaming row {i:04} with distinct text");
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: base_style.clone(),
+        }];
+        let _ = ParagraphLayout::new(&mut stream, &text, &spans, &wide(600.0));
+        assert!(stream.bytes() <= crate::shape::BUDGET);
+    }
+    assert!(
+        stream.layout_bytes() < 64 * 1024,
+        "one-shot stream should stay near 2 KiB doorkeeper, got {} bytes",
+        stream.layout_bytes()
+    );
+
+    // 20 distinct items × 3 passes: pass 1 unadmitted, pass 2 admitted, pass 3 all hit.
+    let mut menu = ShapeCache::new();
+    let items: Vec<String> = (0..20).map(|i| format!("Menu item {i:02}")).collect();
+    for text in &items {
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: base_style.clone(),
+        }];
+        let l = ParagraphLayout::new(&mut menu, text, &spans, &wide(400.0));
+        assert!(!l.is_shared(), "pass 1 should not admit {text:?}");
+    }
+    let admitted: Vec<_> = items
+        .iter()
+        .map(|text| {
+            let spans = [StyleSpan {
+                range: 0..text.len(),
+                style: base_style.clone(),
+            }];
+            let l = ParagraphLayout::new(&mut menu, text, &spans, &wide(400.0));
+            assert!(l.is_shared(), "pass 2 should admit {text:?}");
+            let _ = l.lines().flat_map(|line| line.runs()).count();
+            l.shared_ptrs()
+        })
+        .collect();
+    for (text, want) in items.iter().zip(&admitted) {
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: base_style.clone(),
+        }];
+        let l = ParagraphLayout::new(&mut menu, text, &spans, &wide(400.0));
+        assert_eq!(&l.shared_ptrs(), want, "pass 3 should hit {text:?}");
+        assert!(l.line_body_cached(0));
     }
 }

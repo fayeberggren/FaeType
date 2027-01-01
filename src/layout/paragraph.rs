@@ -20,6 +20,7 @@ use super::shaped::{
     Frame, Kind as Class, Orientation, ScriptMetrics, about, is_break, is_space, length, on_grid,
     pixels,
 };
+use super::tabs::TabStops;
 use super::units::{
     ANY, MID, State, UNIT_ASCII, UNIT_NEGATIVE_ADVANCE, UNIT_SINGLE_GRAPHEME, UNIT_SINGLE_SCRIPT,
     Units, unit_end,
@@ -369,13 +370,98 @@ fn style_heap_bytes(style: &Style) -> usize {
     faces + style.features.capacity() * size_of::<Feature>() + style.language.capacity()
 }
 
+/// Number of 64-bit words in the 2 KiB Bloom doorkeeper (`16.384` bits).
+const DOORKEEPER_WORDS: usize = 256;
+
+/// Bitmask for indexing the `16.384`-bit Bloom doorkeeper.
+const DOORKEEPER_MASK: usize = DOORKEEPER_WORDS * 64 - 1;
+
+/// Maximum distinct markings before resetting the doorkeeper.
+const DOORKEEPER_RESET_AT: u16 = 2048;
+
+/// Zero-allocation empty [`Prose`] placeholder used when promoting [`CowArc::Owned`] to `Shared`.
+fn empty_prose() -> Prose {
+    Prose {
+        text: String::new(),
+        spans: Vec::new(),
+        lays: Vec::new(),
+        flow: Flow::default(),
+        tabs: TabStops::default(),
+        has_tabs: false,
+        mixed: false,
+        no_paint_splits: true,
+        marks: Vec::new(),
+        frames: Vec::new(),
+        rest: None,
+    }
+}
+
+/// Copy-on-write wrapper that keeps one-shot layout data inline (zero `Arc` allocation)
+/// until cloned or admitted to [`LayoutCache`].
+enum CowArc<T> {
+    Owned(T),
+    Shared(Arc<T>),
+}
+
+impl<T> std::ops::Deref for CowArc<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        match self {
+            CowArc::Owned(v) => v,
+            CowArc::Shared(arc) => arc,
+        }
+    }
+}
+
+impl<T: Clone> Clone for CowArc<T> {
+    #[inline]
+    fn clone(&self) -> CowArc<T> {
+        match self {
+            CowArc::Owned(v) => CowArc::Owned(v.clone()),
+            CowArc::Shared(arc) => CowArc::Shared(Arc::clone(arc)),
+        }
+    }
+}
+
+impl<T> CowArc<T> {
+    /// Returns a mutable reference to the inner value, cloning only if shared. O(1) when unique.
+    #[inline(always)]
+    fn make_mut(&mut self) -> &mut T
+    where
+        T: Clone,
+    {
+        match self {
+            CowArc::Owned(v) => v,
+            CowArc::Shared(arc) => Arc::make_mut(arc),
+        }
+    }
+
+    /// Promotes `Owned(v)` into `Shared(Arc::new(v))` without cloning `v`, or clones the
+    /// existing `Arc`. O(1).
+    fn share(&mut self, empty: T) -> Arc<T> {
+        match self {
+            CowArc::Shared(arc) => Arc::clone(arc),
+            CowArc::Owned(_) => {
+                let CowArc::Owned(value) = std::mem::replace(self, CowArc::Owned(empty)) else {
+                    unreachable!()
+                };
+                let arc = Arc::new(value);
+                *self = CowArc::Shared(Arc::clone(&arc));
+                arc
+            }
+        }
+    }
+}
+
 /// Fixed byte cost of a [`LayoutEntry`] excluding its [`LineBodies`] payload budget.
 /// O(spans).
 fn layout_base_bytes(
     prose: &Prose,
     lines: &Vec<Break>,
     extra_spans: Option<&[StyleSpan]>,
-    line_bodies: &LineBodies,
+    line_count: usize,
 ) -> usize {
     let arc_hdr = 2 * size_of::<usize>();
     let prose_bytes = arc_hdr
@@ -408,9 +494,8 @@ fn layout_base_bytes(
                 .map(|s| style_heap_bytes(&s.style))
                 .sum::<usize>()
     });
-    let bodies_hdr = arc_hdr
-        + size_of::<LineBodies>()
-        + line_bodies.cells.len() * size_of::<OnceLock<CachedLineBody>>();
+    let bodies_hdr =
+        arc_hdr + size_of::<LineBodies>() + line_count * size_of::<OnceLock<CachedLineBody>>();
     size_of::<LayoutEntry>() + prose_bytes + lines_bytes + extra_bytes + bodies_hdr
 }
 
@@ -431,10 +516,8 @@ pub(crate) struct LineBodies {
 }
 
 impl LineBodies {
-    /// Allocates empty cells with a byte cap proportional to text and line count. O(lines).
-    fn new(text_len: usize, line_count: usize) -> LineBodies {
-        let limit = (text_len.saturating_mul(48) + line_count.saturating_mul(384))
-            .min(MAX_LINE_BODIES_BUDGET);
+    /// Allocates empty cells with precomputed byte cap `limit`. O(lines).
+    fn new(line_count: usize, limit: usize) -> LineBodies {
         LineBodies {
             cells: (0..line_count).map(|_| OnceLock::new()).collect(),
             first_baselines: OnceLock::new(),
@@ -521,8 +604,8 @@ impl LayoutEntry {
     /// Builds a CoW [`ParagraphLayout`] sharing this entry's immutable `Arc`s. O(1).
     fn to_layout(&self) -> ParagraphLayout {
         ParagraphLayout {
-            prose: Arc::clone(&self.prose),
-            lines: Arc::clone(&self.lines),
+            prose: CowArc::Shared(Arc::clone(&self.prose)),
+            lines: CowArc::Shared(Arc::clone(&self.lines)),
             mode: self.mode,
             align: self.align,
             max_width: self.max_width,
@@ -543,9 +626,11 @@ struct LayoutSlot {
     entry: Option<LayoutEntry>,
 }
 
-/// Bounded CLOCK cache of [`ParagraphLayout`] results living inside [`ShapeCache`].
+/// Bounded CLOCK cache of [`ParagraphLayout`] results living inside [`ShapeCache`],
+/// gated by a 2 KiB 2-hash Bloom doorkeeper so one-shot layouts are not admitted.
 pub(crate) struct LayoutCache {
-    seed: Seed,
+    doorkeeper: [u64; DOORKEEPER_WORDS],
+    doorkeeper_marks: u16,
     places: Table<u32>,
     slots: Vec<LayoutSlot>,
     free: u32,
@@ -557,7 +642,8 @@ pub(crate) struct LayoutCache {
 impl LayoutCache {
     pub(crate) fn new() -> LayoutCache {
         LayoutCache {
-            seed: Seed::new(),
+            doorkeeper: [0; DOORKEEPER_WORDS],
+            doorkeeper_marks: 0,
             places: Table::default(),
             slots: Vec::new(),
             free: NO_FREE,
@@ -567,13 +653,48 @@ impl LayoutCache {
     }
 
     #[inline]
-    pub(crate) fn seed(&self) -> &Seed {
-        &self.seed
-    }
-
-    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.places.len() == 0
+    }
+
+    /// Tests whether both Bloom bits of non-zero `hash` are set, marking them and resetting
+    /// the filter once `doorkeeper_marks` reaches [`DOORKEEPER_RESET_AT`]. O(1).
+    #[inline]
+    pub(crate) fn doorkeeper_seen_and_mark(&mut self, hash: u64) -> bool {
+        let b0 = (hash as usize) & DOORKEEPER_MASK;
+        let b1 = ((hash >> 14) as usize) & DOORKEEPER_MASK;
+        let (w0, m0) = (b0 >> 6, 1u64 << (b0 & 63));
+        let (w1, m1) = (b1 >> 6, 1u64 << (b1 & 63));
+        let seen = (self.doorkeeper[w0] & m0) != 0 && (self.doorkeeper[w1] & m1) != 0;
+        if !seen {
+            if self.doorkeeper_marks >= DOORKEEPER_RESET_AT {
+                self.doorkeeper.fill(0);
+                self.doorkeeper_marks = 0;
+            }
+            self.doorkeeper[w0] |= m0;
+            self.doorkeeper[w1] |= m1;
+            self.doorkeeper_marks += 1;
+        }
+        seen
+    }
+
+    /// Marks non-zero `hash` in the Bloom doorkeeper without testing admission, resetting
+    /// the filter once `doorkeeper_marks` reaches [`DOORKEEPER_RESET_AT`]. O(1).
+    #[inline]
+    pub(crate) fn doorkeeper_mark_only(&mut self, hash: u64) {
+        let b0 = (hash as usize) & DOORKEEPER_MASK;
+        let b1 = ((hash >> 14) as usize) & DOORKEEPER_MASK;
+        let (w0, m0) = (b0 >> 6, 1u64 << (b0 & 63));
+        let (w1, m1) = (b1 >> 6, 1u64 << (b1 & 63));
+        if (self.doorkeeper[w0] & m0) == 0 || (self.doorkeeper[w1] & m1) == 0 {
+            if self.doorkeeper_marks >= DOORKEEPER_RESET_AT {
+                self.doorkeeper.fill(0);
+                self.doorkeeper_marks = 0;
+            }
+            self.doorkeeper[w0] |= m0;
+            self.doorkeeper[w1] |= m1;
+            self.doorkeeper_marks += 1;
+        }
     }
 
     /// Minimum total bytes of a freshly allocated [`LayoutCache`] with room for `more` entries. O(1).
@@ -607,15 +728,15 @@ impl LayoutCache {
         size_of::<LayoutCache>() + self.held + self.frame(more)
     }
 
-    /// Looks up `(text, spans, style)`, marking its CLOCK bit on hit.
+    /// Looks up `(text, spans, style)` by precomputed `hash`, marking its CLOCK bit on hit.
     /// O(PROBES × (text bytes + spans × style size)).
     fn get(
         &mut self,
+        hash: u64,
         text: &str,
         spans: &[StyleSpan],
         style: &NormParagraphStyle,
     ) -> Option<ParagraphLayout> {
-        let hash = hash_layout(&self.seed, text, spans, style);
         let place = *self.places.find(hash, |&place| {
             self.slots[place as usize]
                 .entry
@@ -700,8 +821,8 @@ impl LayoutCache {
 /// its text, and [`ParagraphLayout::rebreak`] its lines. Two layouts are
 /// equal when they place the same lines, clusters, and glyphs.
 pub struct ParagraphLayout {
-    prose: Arc<Prose>,
-    lines: Arc<Vec<Break>>,
+    prose: CowArc<Prose>,
+    lines: CowArc<Vec<Break>>,
     pub(super) mode: WritingMode,
     align: Align,
     /// Not negative, or infinite.
@@ -723,8 +844,8 @@ pub struct ParagraphLayout {
 impl Clone for ParagraphLayout {
     fn clone(&self) -> ParagraphLayout {
         ParagraphLayout {
-            prose: Arc::clone(&self.prose),
-            lines: Arc::clone(&self.lines),
+            prose: self.prose.clone(),
+            lines: self.lines.clone(),
             mode: self.mode,
             align: self.align,
             max_width: self.max_width,
@@ -939,11 +1060,17 @@ impl ParagraphLayout {
         check_spans(text, spans);
         let norm = NormParagraphStyle::from_style(style);
         let cacheable_input = text.len() <= MAX_CACHED_TEXT && !spans_have_nan(spans);
-        if cacheable_input
-            && let Some(hit) = cache.find_layout(|layouts| layouts.get(text, spans, &norm))
-        {
-            return hit;
-        }
+        let (hash, admit) = if cacheable_input {
+            match cache.probe_layout(
+                |seed| hash_layout(seed, text, spans, &norm),
+                |layouts, hash| layouts.get(hash, text, spans, &norm),
+            ) {
+                Ok(hit) => return hit,
+                Err((hash, admit)) => (hash, admit),
+            }
+        } else {
+            (0, false)
+        };
         let (first_styled, machine) = machine_for(spans);
         let flow = Flow {
             level: style
@@ -955,8 +1082,8 @@ impl ParagraphLayout {
             most: style.max_lines.map(|most| most.get()),
         };
         let mut layout = ParagraphLayout {
-            prose: Arc::new(Prose::new(flow)),
-            lines: Arc::new(Vec::new()),
+            prose: CowArc::Owned(Prose::new(flow)),
+            lines: CowArc::Owned(Vec::new()),
             mode: style.writing_mode,
             align: style.align,
             max_width: 0.0,
@@ -972,49 +1099,49 @@ impl ParagraphLayout {
             let machine = Arc::clone(&layout.machine);
             let mut m = machine.lock().unwrap_or_else(|e| e.into_inner());
             m.units.renew();
-            Arc::make_mut(&mut layout.prose).init(&mut m, cache, text, spans, first_styled);
+            layout
+                .prose
+                .make_mut()
+                .init(&mut m, cache, text, spans, first_styled);
             layout.again(&mut m, cache);
         }
-        if cacheable_input && layout.lines.len() <= MAX_CACHED_LINES {
-            let line_bodies = Arc::new(LineBodies::new(text.len(), layout.lines.len()));
+        if admit && layout.lines.len() <= MAX_CACHED_LINES {
+            let line_count = layout.lines.len();
+            let bodies_limit = (text.len().saturating_mul(48) + line_count.saturating_mul(384))
+                .min(MAX_LINE_BODIES_BUDGET);
             let extra_spans = (!prose_matches_input(&layout.prose, spans)).then(|| spans.into());
             let entry_bytes = layout_base_bytes(
                 &layout.prose,
                 &layout.lines,
                 extra_spans.as_deref(),
-                &line_bodies,
+                line_count,
             )
-            .saturating_add(line_bodies.limit);
+            .saturating_add(bodies_limit);
             let max_width = layout.max_width;
             let content_width = layout.content_width;
             let mode = layout.mode;
             let align = layout.align;
-            let prose = Arc::clone(&layout.prose);
-            let lines = Arc::clone(&layout.lines);
-            let machine = Arc::clone(&layout.machine);
-            let bodies_for_cache = Arc::clone(&line_bodies);
-            let inserted = cache.insert_layout(entry_bytes, |seed| {
-                let hash = hash_layout(seed, text, spans, &norm);
-                (
+            let mut created_bodies = None;
+            let inserted = cache.insert_layout(hash, entry_bytes, || {
+                let line_bodies = Arc::new(LineBodies::new(line_count, bodies_limit));
+                created_bodies = Some(Arc::clone(&line_bodies));
+                LayoutEntry {
                     hash,
-                    LayoutEntry {
-                        hash,
-                        accounted_bytes: entry_bytes,
-                        style: norm,
-                        prose,
-                        extra_spans,
-                        lines,
-                        machine,
-                        line_bodies: bodies_for_cache,
-                        max_width,
-                        content_width,
-                        mode,
-                        align,
-                    },
-                )
+                    accounted_bytes: entry_bytes,
+                    style: norm,
+                    prose: layout.prose.share(empty_prose()),
+                    extra_spans,
+                    lines: layout.lines.share(Vec::new()),
+                    machine: Arc::clone(&layout.machine),
+                    line_bodies,
+                    max_width,
+                    content_width,
+                    mode,
+                    align,
+                }
             });
             if inserted {
-                layout.line_bodies = Some(line_bodies);
+                layout.line_bodies = created_bodies;
             }
         }
         layout
@@ -1109,7 +1236,9 @@ impl ParagraphLayout {
             len
         };
         let delta = text.len() as i64 - range.len() as i64;
-        Arc::make_mut(&mut self.prose).edit(machine, cache, start..end, range, text, spans);
+        self.prose
+            .make_mut()
+            .edit(machine, cache, start..end, range, text, spans);
         let elsewhere = || {
             self.prose.has_tabs
                 && (self.prose.text[..start].contains('\t')
@@ -1137,7 +1266,7 @@ impl ParagraphLayout {
         }
         let bottom = cur_bottom;
         let dy = bottom - old;
-        let lines = Arc::make_mut(&mut self.lines);
+        let lines = self.lines.make_mut();
         for line in &mut lines[last..] {
             line.start = (i64::from(line.start) + delta) as u32;
             line.end = (i64::from(line.end) + delta) as u32;
@@ -1178,7 +1307,7 @@ impl ParagraphLayout {
         let new_most = max_lines.map(NonZeroUsize::get);
         self.align = align;
         if new_most != old_most {
-            Arc::make_mut(&mut self.prose).flow.most = new_most;
+            self.prose.make_mut().flow.most = new_most;
         }
         if self.align != old_align || self.max_width != old_width || new_most != old_most {
             self.hit_cache = OnceLock::new();
@@ -1270,7 +1399,7 @@ impl ParagraphLayout {
                         break None;
                     }
                     Err(Unmarked) => {
-                        Arc::make_mut(&mut self.prose).mark(machine, cache, start);
+                        self.prose.make_mut().mark(machine, cache, start);
                     }
                 }
             };
@@ -1344,23 +1473,31 @@ impl ParagraphLayout {
         })
     }
 
-    /// Replaces `self.lines` with an empty buffer without cloning a shared `Arc<Vec<Break>>`. O(1).
+    /// Replaces `self.lines` with an empty reusable buffer without cloning a shared `Arc`. O(1).
     fn take_empty_lines(&mut self) -> Vec<Break> {
-        match Arc::get_mut(&mut self.lines) {
-            Some(v) => {
-                let mut out = std::mem::take(v);
-                out.clear();
-                out
+        match &mut self.lines {
+            CowArc::Owned(v) => {
+                v.clear();
+                std::mem::take(v)
             }
-            None => Vec::new(),
+            CowArc::Shared(arc) => match Arc::get_mut(arc) {
+                Some(v) => {
+                    v.clear();
+                    std::mem::take(v)
+                }
+                None => Vec::new(),
+            },
         }
     }
 
-    /// Stores `lines` back into `self.lines`, reusing the existing unique `Arc` when possible. O(1).
+    /// Stores `lines` back into `self.lines`, reusing unique storage without allocating a new `Arc`. O(1).
     fn store_lines(&mut self, lines: Vec<Break>) {
-        match Arc::get_mut(&mut self.lines) {
-            Some(slot) => *slot = lines,
-            None => self.lines = Arc::new(lines),
+        match &mut self.lines {
+            CowArc::Owned(slot) => *slot = lines,
+            CowArc::Shared(arc) => match Arc::get_mut(arc) {
+                Some(slot) => *slot = lines,
+                None => self.lines = CowArc::Owned(lines),
+            },
         }
     }
 
@@ -1770,7 +1907,7 @@ impl ParagraphLayout {
                 .is_some_and(|most| out.len() + 1 >= most);
             let mut found = machine.line(&self.prose.road(), para_start, at, state, limit);
             if is_last && found.is_ok_and(|found| (found.0.end as usize) < self.prose.text.len()) {
-                Arc::make_mut(&mut self.prose).cut(machine, start, at);
+                self.prose.make_mut().cut(machine, start, at);
                 found = match self.prose.turns_later(start) {
                     true => Err(Unmarked),
                     false => machine
@@ -1780,7 +1917,7 @@ impl ParagraphLayout {
             }
             let Ok((mut line, next)) = found else {
                 // With its marks it begins anew.
-                Arc::make_mut(&mut self.prose).mark(machine, cache, start);
+                self.prose.make_mut().mark(machine, cache, start);
                 out.truncate(count);
                 *bottom = saved_bottom;
                 (state, at) = (Node::first(&self.prose.text[start..]), start);
@@ -2455,10 +2592,21 @@ impl ParagraphLayout {
     }
 
     #[cfg(test)]
-    pub(super) fn shared_ptrs(&self) -> (usize, usize, Option<usize>) {
+    pub(super) fn is_shared(&self) -> bool {
+        matches!(self.prose, CowArc::Shared(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn shared_ptrs(&self) -> (Option<usize>, Option<usize>, Option<usize>) {
+        fn addr<T>(c: &CowArc<T>) -> Option<usize> {
+            match c {
+                CowArc::Owned(_) => None,
+                CowArc::Shared(arc) => Some(Arc::as_ptr(arc).addr()),
+            }
+        }
         (
-            Arc::as_ptr(&self.prose).addr(),
-            Arc::as_ptr(&self.lines).addr(),
+            addr(&self.prose),
+            addr(&self.lines),
             self.line_bodies.as_ref().map(|b| Arc::as_ptr(b).addr()),
         )
     }
@@ -2554,7 +2702,7 @@ impl ParagraphLayout {
         let mut lines = Vec::new();
         assert!(Self::rebreak_para_soa(&para, &rc, 0..4, limit, &mut lines));
         let out = lines.iter().map(|l| (l.start, l.end, l.width)).collect();
-        self.lines = Arc::new(lines);
+        self.lines = CowArc::Owned(lines);
         out
     }
 }
