@@ -5,13 +5,16 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::draw::{Drawn, Part, WideTable, y_off_of};
-use super::faces::{Faces, Styled};
+use super::draw::{Drawn, Part, WideTable, WideYOff, y_off_of};
+use super::faces::{Faces, StyleFaces, Styled};
 use super::itemize::Presentation;
-use super::marks::{Flow, Kind, Lay, Prose, held, units};
-use super::row::{HitRow, Row, ascii_gdef_carets, ligature_ends_from_carets, ligature_equal_end};
+use super::marks::{Flow, Kind, Lay, Mark, Prose, held, units};
+use super::row::{
+    Cell, HitRow, Row, ascii_gdef_carets, ligature_ends_from_carets, ligature_equal_end,
+};
 use super::rules::{Node, own_script, way};
 use super::shaped::{
     Frame, Kind as Class, Orientation, ScriptMetrics, about, is_break, is_space, length, on_grid,
@@ -27,7 +30,10 @@ use super::{
     WritingMode,
 };
 use crate::face::FaceInstance;
-use crate::shape::{Direction, ShapeCache, Tail, is_default_ignorable, joins};
+use crate::lookup::{Seed, Table, same_bytes};
+use crate::shape::{
+    Direction, Feature, ShapeCache, ShapedGlyph, Tail, is_default_ignorable, joins,
+};
 use crate::tables::base::Baselines;
 use crate::unicode::props::{Place, Script};
 use crate::unicode::segment::{self, GRAPHEMES};
@@ -104,13 +110,598 @@ impl HitCache {
     }
 }
 
+/// Maximum text byte length eligible for [`LayoutCache`].
+pub(super) const MAX_CACHED_TEXT: usize = 64 * 1024;
+
+/// Maximum line count eligible for [`LayoutCache`].
+pub(super) const MAX_CACHED_LINES: usize = 1024;
+
+/// Maximum per-layout heap budget for lazily populated [`LineBodies`].
+const MAX_LINE_BODIES_BUDGET: usize = 512 << 10;
+
+/// Sentinel marking the end of [`LayoutCache`]'s intrusive free list.
+const NO_FREE: u32 = u32::MAX;
+
+/// Canonicalises `-0.0` to `+0.0` bits for non-`NaN` floats so hashing and equality match `f32::eq`.
+#[inline(always)]
+fn canon_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Normalised paragraph-level style matching [`ParagraphLayout::new`]'s exact clamping and `NaN` rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NormParagraphStyle {
+    writing_mode: WritingMode,
+    direction: Option<Direction>,
+    max_width: u32,
+    max_lines: Option<usize>,
+    align: Align,
+    line_height: Option<u32>,
+    indent: u32,
+}
+
+impl NormParagraphStyle {
+    /// Normalises `style` identically to [`ParagraphLayout::new`]. O(1).
+    fn from_style(style: &ParagraphStyle) -> NormParagraphStyle {
+        let max_width = if style.max_width.is_nan() {
+            f32::INFINITY
+        } else {
+            style.max_width.max(0.0)
+        };
+        let line_height = style.line_height.map(|h| canon_bits(length(h).max(0.0)));
+        let indent = canon_bits(length(style.indent));
+        NormParagraphStyle {
+            writing_mode: style.writing_mode,
+            direction: style.direction,
+            max_width: canon_bits(max_width),
+            max_lines: style.max_lines.map(NonZeroUsize::get),
+            align: style.align,
+            line_height,
+            indent,
+        }
+    }
+}
+
+/// Returns `true` if any float in `spans` is `NaN` so caching is skipped cleanly.
+/// O(spans + families + variations).
+fn spans_have_nan(spans: &[StyleSpan]) -> bool {
+    spans.iter().any(|span| {
+        let s = &span.style;
+        let faces_nan = match &s.faces {
+            Faces::Chain(_) => false,
+            #[cfg(target_os = "linux")]
+            Faces::Families(fam) => {
+                fam.query.weight.is_nan()
+                    || fam.query.width.is_nan()
+                    || fam.query.size.is_some_and(f32::is_nan)
+                    || matches!(fam.query.slope, crate::discovery::Slope::Oblique(a) if a.is_nan())
+                    || fam.variations.iter().any(|&(_, v)| v.is_nan())
+            }
+        };
+        faces_nan
+            || s.size.is_nan()
+            || s.letter_spacing.is_nan()
+            || s.color.iter().any(|c| c.is_nan())
+            || s.inline_box
+                .is_some_and(|b| b.width.is_nan() || b.ascent.is_nan() || b.descent.is_nan())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn same_slope(a: crate::discovery::Slope, b: crate::discovery::Slope) -> bool {
+    use crate::discovery::Slope;
+    match (a, b) {
+        (Slope::Normal, Slope::Normal) | (Slope::Italic, Slope::Italic) => true,
+        (Slope::Oblique(a), Slope::Oblique(b)) => canon_bits(a) == canon_bits(b),
+        _ => false,
+    }
+}
+
+/// Exact face comparison using monotonic `FontCollection::id()` instead of `Arc::ptr_eq`.
+/// O(faces + families + variations).
+fn same_faces_exact(a: &Faces, b: &Faces) -> bool {
+    match (a, b) {
+        (Faces::Chain(a), Faces::Chain(b)) => a == b,
+        #[cfg(target_os = "linux")]
+        (Faces::Families(a), Faces::Families(b)) => {
+            a.collection.id() == b.collection.id()
+                && a.query.families == b.query.families
+                && canon_bits(a.query.weight) == canon_bits(b.query.weight)
+                && canon_bits(a.query.width) == canon_bits(b.query.width)
+                && same_slope(a.query.slope, b.query.slope)
+                && a.query.size.map(canon_bits) == b.query.size.map(canon_bits)
+                && a.variations.len() == b.variations.len()
+                && a.variations
+                    .iter()
+                    .zip(&b.variations)
+                    .all(|((ta, va), (tb, vb))| ta == tb && canon_bits(*va) == canon_bits(*vb))
+        }
+        #[cfg(target_os = "linux")]
+        _ => false,
+    }
+}
+
+/// Exact field-by-field [`Style`] comparison for non-`NaN` styles (unlike `Style::shapes_like`).
+/// O(faces + families + variations + features + language).
+fn same_style_exact(a: &Style, b: &Style) -> bool {
+    same_faces_exact(&a.faces, &b.faces)
+        && canon_bits(a.size) == canon_bits(b.size)
+        && canon_bits(a.letter_spacing) == canon_bits(b.letter_spacing)
+        && a.features == b.features
+        && same_bytes(a.language.as_bytes(), b.language.as_bytes())
+        && [0, 1, 2, 3]
+            .iter()
+            .all(|&i| canon_bits(a.color[i]) == canon_bits(b.color[i]))
+        && a.decoration == b.decoration
+        && match (a.inline_box, b.inline_box) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                canon_bits(a.width) == canon_bits(b.width)
+                    && canon_bits(a.ascent) == canon_bits(b.ascent)
+                    && canon_bits(a.descent) == canon_bits(b.descent)
+            }
+            _ => false,
+        }
+}
+
+/// Whether `prose.spans` corresponds 1-to-1 to the validated input `spans`.
+/// O(spans × style size).
+fn prose_matches_input(prose: &Prose, spans: &[StyleSpan]) -> bool {
+    prose.spans.len() == spans.len()
+        && prose
+            .spans
+            .iter()
+            .zip(spans)
+            .all(|((end, styled, _), input)| {
+                *end == input.range.end && same_style_exact(&styled.style, &input.style)
+            })
+}
+
+/// Hashes every field a cached [`ParagraphLayout`] depends on.
+/// O(text bytes + spans + faces + families + variations + features + language).
+fn hash_layout(seed: &Seed, text: &str, spans: &[StyleSpan], style: &NormParagraphStyle) -> u64 {
+    let pair = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
+    let mut mix = seed.mix();
+    let mode_dir_align = (style.writing_mode as u32)
+        | (style.direction.map_or(2, |d| d as u32) << 4)
+        | ((style.align as u32) << 8);
+    mix.pair(
+        pair(mode_dir_align, style.max_width),
+        pair(style.line_height.unwrap_or(u32::MAX), style.indent),
+    );
+    mix.pair(
+        style.max_lines.unwrap_or(usize::MAX) as u64,
+        pair(text.len() as u32, spans.len() as u32),
+    );
+    mix.bytes(text.as_bytes());
+    for span in spans {
+        let s = &span.style;
+        mix.pair(
+            pair(span.range.start as u32, span.range.end as u32),
+            pair(canon_bits(s.size), canon_bits(s.letter_spacing)),
+        );
+        match &s.faces {
+            Faces::Chain(chain) => {
+                mix.pair(0, chain.len() as u64);
+                for face in chain {
+                    mix.pair(face.hash(), 0);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Faces::Families(fam) => {
+                let slope_tag = match fam.query.slope {
+                    crate::discovery::Slope::Normal => (0_u32, 0_u32),
+                    crate::discovery::Slope::Italic => (1_u32, 0_u32),
+                    crate::discovery::Slope::Oblique(a) => (2_u32, canon_bits(a)),
+                };
+                mix.pair(1, fam.collection.id());
+                mix.pair(
+                    pair(canon_bits(fam.query.weight), canon_bits(fam.query.width)),
+                    pair(slope_tag.0, slope_tag.1),
+                );
+                mix.pair(
+                    u64::from(fam.query.size.map_or(u32::MAX, canon_bits)),
+                    pair(fam.query.families.len() as u32, fam.variations.len() as u32),
+                );
+                for family in &fam.query.families {
+                    mix.bytes(family.as_bytes());
+                }
+                for &(tag, val) in &fam.variations {
+                    mix.pair(
+                        u64::from(u32::from_be_bytes(tag.0)),
+                        u64::from(canon_bits(val)),
+                    );
+                }
+            }
+        }
+        mix.pair(
+            s.features.len() as u64,
+            u64::from(s.decoration.underline)
+                | (u64::from(s.decoration.overline) << 1)
+                | (u64::from(s.decoration.line_through) << 2),
+        );
+        for feature in &s.features {
+            let range = feature
+                .range
+                .as_ref()
+                .map_or(u64::MAX, |r| pair(r.start, r.end));
+            mix.pair(
+                pair(u32::from_be_bytes(feature.tag.0), feature.value),
+                range,
+            );
+        }
+        mix.bytes(s.language.as_bytes());
+        mix.pair(
+            pair(canon_bits(s.color[0]), canon_bits(s.color[1])),
+            pair(canon_bits(s.color[2]), canon_bits(s.color[3])),
+        );
+        match s.inline_box {
+            None => mix.pair(0, 0),
+            Some(b) => mix.pair(
+                pair(1, canon_bits(b.width)),
+                pair(canon_bits(b.ascent), canon_bits(b.descent)),
+            ),
+        }
+    }
+    mix.finish()
+}
+
+/// Heap bytes owned by `style`. O(families).
+fn style_heap_bytes(style: &Style) -> usize {
+    let faces = match &style.faces {
+        Faces::Chain(chain) => chain.capacity() * size_of::<FaceInstance>(),
+        #[cfg(target_os = "linux")]
+        Faces::Families(fam) => {
+            fam.query.families.capacity() * size_of::<String>()
+                + fam
+                    .query
+                    .families
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>()
+                + fam.variations.capacity() * size_of::<crate::outline::Setting>()
+        }
+    };
+    faces + style.features.capacity() * size_of::<Feature>() + style.language.capacity()
+}
+
+/// Fixed byte cost of a [`LayoutEntry`] excluding its [`LineBodies`] payload budget.
+/// O(spans).
+fn layout_base_bytes(
+    prose: &Prose,
+    lines: &Vec<Break>,
+    extra_spans: Option<&[StyleSpan]>,
+    line_bodies: &LineBodies,
+) -> usize {
+    let arc_hdr = 2 * size_of::<usize>();
+    let prose_bytes = arc_hdr
+        + size_of::<Prose>()
+        + prose.text.capacity()
+        + prose.spans.capacity() * size_of::<(usize, Arc<Styled>, u16)>()
+        + prose
+            .spans
+            .iter()
+            .map(|(_, styled, _)| {
+                arc_hdr
+                    + size_of::<Styled>()
+                    + arc_hdr
+                    + size_of::<StyleFaces>()
+                    + style_heap_bytes(&styled.style)
+            })
+            .sum::<usize>()
+        + prose.lays.capacity() * size_of::<Lay>()
+        + prose.marks.capacity() * size_of::<Mark>()
+        + prose.frames.capacity() * size_of::<(usize, Frame)>()
+        + prose
+            .rest
+            .as_ref()
+            .map_or(0, |r| r.glyphs.capacity() * size_of::<ShapedGlyph>());
+    let lines_bytes = arc_hdr + size_of::<Vec<Break>>() + lines.capacity() * size_of::<Break>();
+    let extra_bytes = extra_spans.map_or(0, |extra| {
+        size_of_val(extra)
+            + extra
+                .iter()
+                .map(|s| style_heap_bytes(&s.style))
+                .sum::<usize>()
+    });
+    let bodies_hdr = arc_hdr
+        + size_of::<LineBodies>()
+        + line_bodies.cells.len() * size_of::<OnceLock<CachedLineBody>>();
+    size_of::<LayoutEntry>() + prose_bytes + lines_bytes + extra_bytes + bodies_hdr
+}
+
+/// Cached geometry and placed glyphs of one line inside [`LineBodies`].
+struct CachedLineBody {
+    indent_u: i64,
+    width_u: i64,
+    hang_u: i64,
+    body: LineBody,
+}
+
+/// Budget-capped, lock-free per-line body cache shared across hits of a cached layout.
+pub(crate) struct LineBodies {
+    cells: Box<[OnceLock<CachedLineBody>]>,
+    first_baselines: OnceLock<(Script, Baselines)>,
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl LineBodies {
+    /// Allocates empty cells with a byte cap proportional to text and line count. O(lines).
+    fn new(text_len: usize, line_count: usize) -> LineBodies {
+        let limit = (text_len.saturating_mul(48) + line_count.saturating_mul(384))
+            .min(MAX_LINE_BODIES_BUDGET);
+        LineBodies {
+            cells: (0..line_count).map(|_| OnceLock::new()).collect(),
+            first_baselines: OnceLock::new(),
+            used: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// Reserves budget and stores `entry` at `nr`. Returns `Ok(())` when `cells[nr]` is
+    /// populated on return, or `Err(entry)` if storing would exceed `self.limit`. O(1) uncontended.
+    fn try_store(&self, nr: usize, entry: CachedLineBody) -> Result<(), CachedLineBody> {
+        let Some(cell) = self.cells.get(nr) else {
+            return Err(entry);
+        };
+        if cell.get().is_some() {
+            return Ok(());
+        }
+        let cost = entry.body.heap_bytes();
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = match cur.checked_add(cost) {
+                Some(n) if n <= self.limit => n,
+                _ => {
+                    return if cell.get().is_some() {
+                        Ok(())
+                    } else {
+                        Err(entry)
+                    };
+                }
+            };
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        if cell.set(entry).is_err() {
+            self.used.fetch_sub(cost, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+}
+
+/// A cached paragraph layout entry stored inside [`LayoutCache`].
+pub(crate) struct LayoutEntry {
+    hash: u64,
+    /// Constant accounted byte cost (`base_bytes + line_bodies.limit`).
+    accounted_bytes: usize,
+    style: NormParagraphStyle,
+    prose: Arc<Prose>,
+    /// Populated only when `prose.spans` does not match the caller's input spans 1-to-1
+    /// (empty spans dropped or adjacent equal styles coalesced).
+    extra_spans: Option<Box<[StyleSpan]>>,
+    lines: Arc<Vec<Break>>,
+    machine: Arc<Mutex<Machine>>,
+    line_bodies: Arc<LineBodies>,
+    max_width: f32,
+    content_width: f32,
+    mode: WritingMode,
+    align: Align,
+}
+
+impl LayoutEntry {
+    /// Exact match against validated `(text, spans, style)`.
+    /// O(text bytes + spans × style size).
+    fn matches(&self, text: &str, spans: &[StyleSpan], style: &NormParagraphStyle) -> bool {
+        if self.style != *style || !same_bytes(self.prose.text.as_bytes(), text.as_bytes()) {
+            return false;
+        }
+        match &self.extra_spans {
+            None => prose_matches_input(&self.prose, spans),
+            Some(extra) => {
+                extra.len() == spans.len()
+                    && extra
+                        .iter()
+                        .zip(spans)
+                        .all(|(a, b)| a.range == b.range && same_style_exact(&a.style, &b.style))
+            }
+        }
+    }
+
+    /// Builds a CoW [`ParagraphLayout`] sharing this entry's immutable `Arc`s. O(1).
+    fn to_layout(&self) -> ParagraphLayout {
+        ParagraphLayout {
+            prose: Arc::clone(&self.prose),
+            lines: Arc::clone(&self.lines),
+            mode: self.mode,
+            align: self.align,
+            max_width: self.max_width,
+            content_width: self.content_width,
+            machine: Arc::clone(&self.machine),
+            rebreak_cache: None,
+            hit_cache: OnceLock::new(),
+            first_baselines: OnceLock::new(),
+            line_bodies: Some(Arc::clone(&self.line_bodies)),
+        }
+    }
+}
+
+struct LayoutSlot {
+    /// When occupied: `0` (untouched) or `1` (touched since last sweep).
+    /// When vacant: index of next vacant slot, or [`NO_FREE`].
+    meta: u32,
+    entry: Option<LayoutEntry>,
+}
+
+/// Bounded CLOCK cache of [`ParagraphLayout`] results living inside [`ShapeCache`].
+pub(crate) struct LayoutCache {
+    seed: Seed,
+    places: Table<u32>,
+    slots: Vec<LayoutSlot>,
+    free: u32,
+    hand: usize,
+    /// Sum of `LayoutEntry::accounted_bytes` for all occupied slots.
+    held: usize,
+}
+
+impl LayoutCache {
+    pub(crate) fn new() -> LayoutCache {
+        LayoutCache {
+            seed: Seed::new(),
+            places: Table::default(),
+            slots: Vec::new(),
+            free: NO_FREE,
+            hand: 0,
+            held: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn seed(&self) -> &Seed {
+        &self.seed
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.places.len() == 0
+    }
+
+    /// Minimum total bytes of a freshly allocated [`LayoutCache`] with room for `more` entries. O(1).
+    pub(crate) fn overhead_for(more: usize) -> usize {
+        size_of::<LayoutCache>()
+            + Table::<u32>::default().bytes(more)
+            + usize::from(more > 0) * 8 * size_of::<LayoutSlot>()
+    }
+
+    /// Bytes of `places` and `slots` with room for `more` entries (0 or 1). O(1).
+    fn frame(&self, more: usize) -> usize {
+        self.places.bytes(more) + self.room(more) * size_of::<LayoutSlot>()
+    }
+
+    /// Slot capacity with room for `more` entries (0 or 1). O(1).
+    fn room(&self, more: usize) -> usize {
+        let room = self.slots.capacity();
+        let grows = self.free == NO_FREE && self.slots.len() + more > room;
+        if grows { 2 * room.max(8) } else { room }
+    }
+
+    /// Total accounted bytes held by this cache. O(1).
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<LayoutCache>() + self.held + self.frame(0)
+    }
+
+    /// Projected accounted bytes with room for `more` entries (0 or 1). O(1).
+    #[inline]
+    pub(crate) fn projected_bytes(&self, more: usize) -> usize {
+        size_of::<LayoutCache>() + self.held + self.frame(more)
+    }
+
+    /// Looks up `(text, spans, style)`, marking its CLOCK bit on hit.
+    /// O(PROBES × (text bytes + spans × style size)).
+    fn get(
+        &mut self,
+        text: &str,
+        spans: &[StyleSpan],
+        style: &NormParagraphStyle,
+    ) -> Option<ParagraphLayout> {
+        let hash = hash_layout(&self.seed, text, spans, style);
+        let place = *self.places.find(hash, |&place| {
+            self.slots[place as usize]
+                .entry
+                .as_ref()
+                .is_some_and(|e| e.matches(text, spans, style))
+        })?;
+        let slot = &mut self.slots[place as usize];
+        if slot.meta == 0 {
+            slot.meta = 1;
+        }
+        slot.entry.as_ref().map(LayoutEntry::to_layout)
+    }
+
+    /// Inserts `entry` (caller enforces budget beforehand). O(PROBES + cluster) amortised.
+    pub(crate) fn insert(&mut self, hash: u64, entry_bytes: usize, entry: LayoutEntry) {
+        debug_assert_eq!(entry.accounted_bytes, entry_bytes);
+        self.slots.reserve_exact(self.room(1) - self.slots.len());
+        let place = if self.free == NO_FREE {
+            let place = self.slots.len() as u32;
+            self.slots.push(LayoutSlot {
+                meta: 0,
+                entry: Some(entry),
+            });
+            place
+        } else {
+            let place = self.free;
+            let slot = &mut self.slots[place as usize];
+            self.free = slot.meta;
+            slot.meta = 0;
+            slot.entry = Some(entry);
+            place
+        };
+        self.held += entry_bytes;
+        if let Some(crowded) = self.places.insert(hash, place) {
+            self.release(crowded);
+        }
+    }
+
+    /// Evicts one untouched entry by CLOCK, returning `true` if evicted. O(slots) worst-case.
+    pub(crate) fn evict_one(&mut self) -> bool {
+        let len = self.slots.len();
+        if self.places.len() == 0 || len == 0 {
+            return false;
+        }
+        let oldest = loop {
+            if self.hand >= len {
+                self.hand = 0;
+            }
+            let place = self.hand;
+            self.hand += 1;
+            let slot = &mut self.slots[place];
+            if slot.entry.is_none() {
+                continue;
+            }
+            if slot.meta != 0 {
+                slot.meta = 0;
+                continue;
+            }
+            break place as u32;
+        };
+        let Some(entry) = &self.slots[oldest as usize].entry else {
+            return false;
+        };
+        let hash = entry.hash;
+        self.places.remove(hash, |&place| place == oldest);
+        self.release(oldest);
+        true
+    }
+
+    /// Releases the entry at `place` (already removed from `places`). O(1).
+    fn release(&mut self, place: u32) {
+        let slot = &mut self.slots[place as usize];
+        slot.meta = std::mem::replace(&mut self.free, place);
+        if let Some(entry) = slot.entry.take() {
+            self.held -= entry.accounted_bytes;
+        }
+    }
+}
+
 /// A laid out text of one or more paragraphs: its lines from the top, in
 /// pixels from its top left, y downward. [`ParagraphLayout::edit`] changes
 /// its text, and [`ParagraphLayout::rebreak`] its lines. Two layouts are
 /// equal when they place the same lines, clusters, and glyphs.
 pub struct ParagraphLayout {
-    prose: Prose,
-    lines: Vec<Break>,
+    prose: Arc<Prose>,
+    lines: Arc<Vec<Break>>,
     pub(super) mode: WritingMode,
     align: Align,
     /// Not negative, or infinite.
@@ -125,13 +716,15 @@ pub struct ParagraphLayout {
     hit_cache: OnceLock<Mutex<HitCache>>,
     /// Lazily cached baselines for single-span unmarked layouts.
     first_baselines: OnceLock<(Script, Baselines)>,
+    /// Shared lazily populated line bodies for cached layouts.
+    line_bodies: Option<Arc<LineBodies>>,
 }
 
 impl Clone for ParagraphLayout {
     fn clone(&self) -> ParagraphLayout {
         ParagraphLayout {
-            prose: self.prose.clone(),
-            lines: self.lines.clone(),
+            prose: Arc::clone(&self.prose),
+            lines: Arc::clone(&self.lines),
             mode: self.mode,
             align: self.align,
             max_width: self.max_width,
@@ -140,6 +733,7 @@ impl Clone for ParagraphLayout {
             rebreak_cache: self.rebreak_cache.clone(),
             hit_cache: OnceLock::new(),
             first_baselines: OnceLock::new(),
+            line_bodies: self.line_bodies.clone(),
         }
     }
 }
@@ -159,6 +753,35 @@ struct FastLine {
 enum LineBody {
     Fast(Arc<FastLine>),
     Full(Arc<Row>),
+}
+
+impl LineBody {
+    /// Approximate heap bytes owned by this body (including `Arc` counts and `Vec` capacities). O(1).
+    fn heap_bytes(&self) -> usize {
+        let arc_hdr = 2 * size_of::<usize>();
+        let wide_bytes = |wide: &WideTable| {
+            wide.as_deref().map_or(0, |w| {
+                size_of::<Vec<WideYOff>>() + w.capacity() * size_of::<WideYOff>()
+            })
+        };
+        match self {
+            LineBody::Fast(fast) => {
+                arc_hdr
+                    + size_of::<FastLine>()
+                    + fast.glyphs.capacity() * size_of::<Drawn>()
+                    + wide_bytes(&fast.wide)
+                    + fast.parts.capacity() * size_of::<Part>()
+            }
+            LineBody::Full(row) => {
+                arc_hdr
+                    + size_of::<Row>()
+                    + row.glyphs.capacity() * size_of::<Drawn>()
+                    + wide_bytes(&row.wide)
+                    + row.cells.capacity() * size_of::<Cell>()
+                    + row.parts.capacity() * size_of::<Part>()
+            }
+        }
+    }
 }
 
 /// A line with its glyphs, in pixels from the layout's top left.
@@ -182,6 +805,7 @@ pub struct Line<'a> {
     break_line: Break,
     machine: &'a Arc<Mutex<Machine>>,
     fill: Option<i64>,
+    shared: Option<(&'a LineBodies, usize)>,
     body: OnceLock<LineBody>,
 }
 
@@ -210,6 +834,7 @@ impl Clone for Line<'_> {
             break_line: self.break_line,
             machine: self.machine,
             fill: self.fill,
+            shared: self.shared,
             body,
         }
     }
@@ -312,6 +937,13 @@ impl ParagraphLayout {
             "layout text length must be less than i32::MAX"
         );
         check_spans(text, spans);
+        let norm = NormParagraphStyle::from_style(style);
+        let cacheable_input = text.len() <= MAX_CACHED_TEXT && !spans_have_nan(spans);
+        if cacheable_input
+            && let Some(hit) = cache.find_layout(|layouts| layouts.get(text, spans, &norm))
+        {
+            return hit;
+        }
         let (first_styled, machine) = machine_for(spans);
         let flow = Flow {
             level: style
@@ -323,8 +955,8 @@ impl ParagraphLayout {
             most: style.max_lines.map(|most| most.get()),
         };
         let mut layout = ParagraphLayout {
-            prose: Prose::new(flow),
-            lines: Vec::new(),
+            prose: Arc::new(Prose::new(flow)),
+            lines: Arc::new(Vec::new()),
             mode: style.writing_mode,
             align: style.align,
             max_width: 0.0,
@@ -333,14 +965,57 @@ impl ParagraphLayout {
             rebreak_cache: None,
             hit_cache: OnceLock::new(),
             first_baselines: OnceLock::new(),
+            line_bodies: None,
         };
         layout.fit(style.max_width);
         {
             let machine = Arc::clone(&layout.machine);
             let mut m = machine.lock().unwrap_or_else(|e| e.into_inner());
             m.units.renew();
-            layout.prose.init(&mut m, cache, text, spans, first_styled);
+            Arc::make_mut(&mut layout.prose).init(&mut m, cache, text, spans, first_styled);
             layout.again(&mut m, cache);
+        }
+        if cacheable_input && layout.lines.len() <= MAX_CACHED_LINES {
+            let line_bodies = Arc::new(LineBodies::new(text.len(), layout.lines.len()));
+            let extra_spans = (!prose_matches_input(&layout.prose, spans)).then(|| spans.into());
+            let entry_bytes = layout_base_bytes(
+                &layout.prose,
+                &layout.lines,
+                extra_spans.as_deref(),
+                &line_bodies,
+            )
+            .saturating_add(line_bodies.limit);
+            let max_width = layout.max_width;
+            let content_width = layout.content_width;
+            let mode = layout.mode;
+            let align = layout.align;
+            let prose = Arc::clone(&layout.prose);
+            let lines = Arc::clone(&layout.lines);
+            let machine = Arc::clone(&layout.machine);
+            let bodies_for_cache = Arc::clone(&line_bodies);
+            let inserted = cache.insert_layout(entry_bytes, |seed| {
+                let hash = hash_layout(seed, text, spans, &norm);
+                (
+                    hash,
+                    LayoutEntry {
+                        hash,
+                        accounted_bytes: entry_bytes,
+                        style: norm,
+                        prose,
+                        extra_spans,
+                        lines,
+                        machine,
+                        line_bodies: bodies_for_cache,
+                        max_width,
+                        content_width,
+                        mode,
+                        align,
+                    },
+                )
+            });
+            if inserted {
+                layout.line_bodies = Some(line_bodies);
+            }
         }
         layout
     }
@@ -377,9 +1052,6 @@ impl ParagraphLayout {
         text: &str,
         spans: &[StyleSpan],
     ) -> Range<f32> {
-        self.rebreak_cache = None;
-        self.hit_cache = OnceLock::new();
-        self.first_baselines = OnceLock::new();
         let (len, width, tabs, mixed) = (
             self.prose.text.len(),
             self.width(),
@@ -402,6 +1074,10 @@ impl ParagraphLayout {
             "layout text length must be less than i32::MAX"
         );
         check_spans(text, spans);
+        self.line_bodies = None;
+        self.rebreak_cache = None;
+        self.hit_cache = OnceLock::new();
+        self.first_baselines = OnceLock::new();
         // The lines of the paragraphs from the one of the character before it to that of the one behind it.
         let before = self.prose.text[..range.start]
             .char_indices()
@@ -433,8 +1109,7 @@ impl ParagraphLayout {
             len
         };
         let delta = text.len() as i64 - range.len() as i64;
-        self.prose
-            .edit(machine, cache, start..end, range, text, spans);
+        Arc::make_mut(&mut self.prose).edit(machine, cache, start..end, range, text, spans);
         let elsewhere = || {
             self.prose.has_tabs
                 && (self.prose.text[..start].contains('\t')
@@ -462,16 +1137,17 @@ impl ParagraphLayout {
         }
         let bottom = cur_bottom;
         let dy = bottom - old;
-        for line in &mut self.lines[last..] {
+        let lines = Arc::make_mut(&mut self.lines);
+        for line in &mut lines[last..] {
             line.start = (i64::from(line.start) + delta) as u32;
             line.end = (i64::from(line.end) + delta) as u32;
             line.para_start = (i64::from(line.para_start) + delta) as u32;
             line.bottom += dy;
         }
         if fresh.len() == last - first {
-            self.lines[first..last].copy_from_slice(&fresh);
+            lines[first..last].copy_from_slice(&fresh);
         } else {
-            self.lines.splice(first..last, fresh);
+            lines.splice(first..last, fresh);
         }
         self.update_content_width();
         if self.width() != width {
@@ -501,9 +1177,12 @@ impl ParagraphLayout {
         self.fit(max_width);
         let new_most = max_lines.map(NonZeroUsize::get);
         self.align = align;
-        self.prose.flow.most = new_most;
+        if new_most != old_most {
+            Arc::make_mut(&mut self.prose).flow.most = new_most;
+        }
         if self.align != old_align || self.max_width != old_width || new_most != old_most {
             self.hit_cache = OnceLock::new();
+            self.line_bodies = None;
         }
         if self.max_width == old_width && new_most == old_most {
             return;
@@ -538,7 +1217,7 @@ impl ParagraphLayout {
         // Extract paragraph byte ranges from existing lines.
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut p_start = 0usize;
-        for line in &self.lines {
+        for line in &*self.lines {
             if line.then == Then::Paragraph || line.then == Then::Nothing {
                 ranges.push((p_start, line.end as usize));
                 p_start = line.end as usize;
@@ -591,7 +1270,7 @@ impl ParagraphLayout {
                         break None;
                     }
                     Err(Unmarked) => {
-                        self.prose.mark(machine, cache, start);
+                        Arc::make_mut(&mut self.prose).mark(machine, cache, start);
                     }
                 }
             };
@@ -665,11 +1344,23 @@ impl ParagraphLayout {
         })
     }
 
+    /// Replaces `self.lines` with an empty buffer without cloning a shared `Arc<Vec<Break>>`. O(1).
+    fn take_empty_lines(&mut self) -> Vec<Break> {
+        match Arc::get_mut(&mut self.lines) {
+            Some(v) => {
+                let mut out = std::mem::take(v);
+                out.clear();
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
     /// Re-breaks all paragraphs using the precomputed SoA atom table, falling back to `paragraph()`
     /// for any ineligible, unsafe-cut, or single-atom-overflowing paragraph. O(lines × log(atoms/line))
     /// when monotone, else O(atoms).
     fn rebreak_from_cache(&mut self, rc: &RebreakCache, cache: &mut ShapeCache) {
-        self.lines.clear();
+        let mut lines = self.take_empty_lines();
         let limit = if self.max_width.is_finite() {
             units(self.max_width.into())
         } else {
@@ -678,17 +1369,19 @@ impl ParagraphLayout {
         let machine_arc = Arc::clone(&self.machine);
         let mut machine_guard: Option<std::sync::MutexGuard<'_, Machine>> = None;
         for para in &rc.paras {
-            let saved = self.lines.len();
+            let saved = lines.len();
             if let Some(range) = para.atoms.clone()
-                && self.rebreak_para_soa(para, rc, range, limit)
+                && Self::rebreak_para_soa(para, rc, range, limit, &mut lines)
             {
                 continue;
             }
-            self.lines.truncate(saved);
+            lines.truncate(saved);
             let m = machine_guard
                 .get_or_insert_with(|| machine_arc.lock().unwrap_or_else(|e| e.into_inner()));
-            self.paragraph(m, cache, para.start as usize);
+            let mut bottom = lines.last().map_or(0.0, |line| line.bottom);
+            self.paragraph_into(m, cache, para.start as usize, &mut bottom, &mut lines);
         }
+        self.lines = Arc::new(lines);
         self.update_content_width();
     }
 
@@ -699,11 +1392,11 @@ impl ParagraphLayout {
     /// overflows an empty line or a soft break hits an `ATOM_UNSAFE` cut.
     /// O(lines × log(atoms/line)) for monotone paragraphs, else O(atoms in paragraph).
     fn rebreak_para_soa(
-        &mut self,
         para: &ParaAtoms,
         rc: &RebreakCache,
         range: Range<usize>,
         limit: i64,
+        out: &mut Vec<Break>,
     ) -> bool {
         let end = &rc.end[range.clone()];
         let px = &rc.px[range.clone()];
@@ -712,7 +1405,7 @@ impl ParagraphLayout {
         let kern = para.kern_start.map(|ks| &rc.kern[ks..ks + range.len()]);
         let n = px.len();
         let scale = para.scale;
-        let mut bottom = self.bottom();
+        let mut bottom = out.last().map_or(0.0, |line| line.bottom);
         let mut line_start = para.start;
         let mut line_state = para.start_state;
         let mut line_indent = para.indent;
@@ -731,7 +1424,7 @@ impl ParagraphLayout {
         if n == 0 {
             bottom += para.line_height;
             let width = line_indent.max(0);
-            self.lines.push(Break {
+            out.push(Break {
                 width,
                 hang: if para.plain_hang { 0 } else { i64::MIN },
                 start: para.start,
@@ -761,7 +1454,7 @@ impl ParagraphLayout {
             } else {
                 i64::MIN
             };
-            self.lines.push(Break {
+            out.push(Break {
                 width,
                 hang: line_hang,
                 start: line_start,
@@ -795,7 +1488,7 @@ impl ParagraphLayout {
                     bottom += para.line_height;
                     let width = (line_indent + x_fu * scale).max(0);
                     let line_hang = if para.plain_hang { 0 } else { i64::MIN };
-                    self.lines.push(Break {
+                    out.push(Break {
                         width,
                         hang: line_hang,
                         start: line_start,
@@ -820,7 +1513,7 @@ impl ParagraphLayout {
                 let width = (line_indent + x_fu * scale).max(0);
                 let line_hang = if para.plain_hang { 0 } else { i64::MIN };
                 let prev_end = end_k & !ATOM_UNSAFE;
-                self.lines.push(Break {
+                out.push(Break {
                     width,
                     hang: line_hang,
                     start: line_start,
@@ -889,7 +1582,7 @@ impl ParagraphLayout {
                     } else {
                         i64::MIN
                     };
-                    self.lines.push(Break {
+                    out.push(Break {
                         width,
                         hang: line_hang,
                         start: line_start,
@@ -916,7 +1609,7 @@ impl ParagraphLayout {
                     i64::MIN
                 };
                 let prev_end = end_k & !ATOM_UNSAFE;
-                self.lines.push(Break {
+                out.push(Break {
                     width,
                     hang: line_hang,
                     start: line_start,
@@ -966,7 +1659,7 @@ impl ParagraphLayout {
                 } else {
                     i64::MIN
                 };
-                self.lines.push(Break {
+                out.push(Break {
                     width,
                     hang: line_hang,
                     start: line_start,
@@ -1007,7 +1700,7 @@ impl ParagraphLayout {
         } else {
             i64::MIN
         };
-        self.lines.push(Break {
+        out.push(Break {
             width,
             hang: line_hang,
             start: line_start,
@@ -1031,27 +1724,15 @@ impl ParagraphLayout {
 
     /// Breaks the whole text into lines. O(bytes).
     fn again(&mut self, machine: &mut Machine, cache: &mut ShapeCache) {
-        self.lines.clear();
+        let mut lines = self.take_empty_lines();
+        let mut bottom = 0.0;
         let mut start = Some(0);
         while let Some(at) = start {
-            start = self.paragraph(machine, cache, at);
+            start = self.paragraph_into(machine, cache, at, &mut bottom, &mut lines);
         }
+        self.lines = Arc::new(lines);
         self.update_content_width();
         machine.units.rest();
-    }
-
-    /// Lays out the paragraph at `start` into `self.lines`, and gives where the next one begins. O(its bytes).
-    fn paragraph(
-        &mut self,
-        machine: &mut Machine,
-        cache: &mut ShapeCache,
-        start: usize,
-    ) -> Option<usize> {
-        let mut bottom = self.bottom();
-        let mut lines = std::mem::take(&mut self.lines);
-        let next = self.paragraph_into(machine, cache, start, &mut bottom, &mut lines);
-        self.lines = lines;
-        next
     }
 
     /// Lays out the paragraph at `start` into `out`, advancing `bottom`. O(its bytes).
@@ -1081,7 +1762,7 @@ impl ParagraphLayout {
                 .is_some_and(|most| out.len() + 1 >= most);
             let mut found = machine.line(&self.prose.road(), para_start, at, state, limit);
             if is_last && found.is_ok_and(|found| (found.0.end as usize) < self.prose.text.len()) {
-                self.prose.cut(machine, start, at);
+                Arc::make_mut(&mut self.prose).cut(machine, start, at);
                 found = match self.prose.turns_later(start) {
                     true => Err(Unmarked),
                     false => machine
@@ -1091,7 +1772,7 @@ impl ParagraphLayout {
             }
             let Ok((mut line, next)) = found else {
                 // With its marks it begins anew.
-                self.prose.mark(machine, cache, start);
+                Arc::make_mut(&mut self.prose).mark(machine, cache, start);
                 out.truncate(count);
                 *bottom = saved_bottom;
                 (state, at) = (Node::first(&self.prose.text[start..]), start);
@@ -1178,7 +1859,7 @@ impl ParagraphLayout {
     /// The line `nr`. Plain lines with known hang defer glyph construction until [`Line::runs`]
     /// or another glyph-reading method is called. O(1) when deferred, else O(bytes).
     fn line_at_index(&self, nr: usize, layout_width: f32) -> Line<'_> {
-        let (line, prose) = (&self.lines[nr], &self.prose);
+        let (line, prose) = (&self.lines[nr], &*self.prose);
         let fill = self.fill(nr);
         let road = prose.road();
         let base = road.base(line.start as usize);
@@ -1190,27 +1871,71 @@ impl ParagraphLayout {
             && line.then != Then::Cut
             && plain_spans
             && (!spaced || prose.spans.len() == 1 && !back);
-        let (indent_u, width_u, hang_u, body) = if can_fast && !spaced && line.hang != i64::MIN {
-            let indent_u = road.indent(line.start as usize);
-            let hang_u = line.hang;
-            let width_u = line.width + hang_u;
-            (indent_u, width_u, hang_u, OnceLock::new())
-        } else {
-            let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
-            let (indent_u, width_u, hang_u, built) = build_line_body(
-                &mut machine,
-                prose,
-                &road,
-                line,
-                fill,
-                base,
-                can_fast,
-                spaced,
-            );
-            let cell = OnceLock::new();
-            let _ = cell.set(built);
-            (indent_u, width_u, hang_u, cell)
-        };
+        let (indent_u, width_u, hang_u, shared, body) =
+            if can_fast && !spaced && line.hang != i64::MIN {
+                let indent_u = road.indent(line.start as usize);
+                let hang_u = line.hang;
+                let width_u = line.width + hang_u;
+                (
+                    indent_u,
+                    width_u,
+                    hang_u,
+                    self.line_bodies.as_deref().map(|b| (b, nr)),
+                    OnceLock::new(),
+                )
+            } else if let Some(bodies) = self.line_bodies.as_deref()
+                && let Some(cached) = bodies.cells.get(nr).and_then(OnceLock::get)
+            {
+                (
+                    cached.indent_u,
+                    cached.width_u,
+                    cached.hang_u,
+                    Some((bodies, nr)),
+                    OnceLock::new(),
+                )
+            } else {
+                let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+                let (indent_u, width_u, hang_u, built) = build_line_body(
+                    &mut machine,
+                    prose,
+                    &road,
+                    line,
+                    fill,
+                    base,
+                    can_fast,
+                    spaced,
+                );
+                drop(machine);
+                match self.line_bodies.as_deref() {
+                    Some(bodies) => match bodies.try_store(
+                        nr,
+                        CachedLineBody {
+                            indent_u,
+                            width_u,
+                            hang_u,
+                            body: built,
+                        },
+                    ) {
+                        Ok(()) => (
+                            indent_u,
+                            width_u,
+                            hang_u,
+                            Some((bodies, nr)),
+                            OnceLock::new(),
+                        ),
+                        Err(entry) => {
+                            let cell = OnceLock::new();
+                            let _ = cell.set(entry.body);
+                            (indent_u, width_u, hang_u, None, cell)
+                        }
+                    },
+                    None => {
+                        let cell = OnceLock::new();
+                        let _ = cell.set(built);
+                        (indent_u, width_u, hang_u, None, cell)
+                    }
+                }
+            };
         let [ascent, descent, line_gap] = prose.metrics(line);
         let above = nr
             .checked_sub(1)
@@ -1259,19 +1984,24 @@ impl ParagraphLayout {
             break_line: *line,
             machine: &self.machine,
             fill,
+            shared,
             body,
         }
     }
 
     /// Cached baselines for paragraph starting at `start`. O(1) on single-span unmarked layouts.
     fn baselines(&self, start: usize) -> Baselines {
-        let prose = &self.prose;
+        let prose = &*self.prose;
         if let Ok(nr) = prose.frames.binary_search_by_key(&start, |its| its.0) {
             return prose.frames[nr].1.baselines;
         }
         let script = Node::first(&prose.text[start..]).script;
         if prose.spans.len() == 1 {
-            let &(cached_script, baselines) = self.first_baselines.get_or_init(|| {
+            let slot = self
+                .line_bodies
+                .as_deref()
+                .map_or(&self.first_baselines, |b| &b.first_baselines);
+            let &(cached_script, baselines) = slot.get_or_init(|| {
                 let styled = &prose.spans[0].1;
                 (
                     script,
@@ -1716,6 +2446,71 @@ impl ParagraphLayout {
         (hit_res.is_none(), caret_res.is_none())
     }
 
+    #[cfg(test)]
+    pub(super) fn shared_ptrs(&self) -> (usize, usize, Option<usize>) {
+        (
+            Arc::as_ptr(&self.prose).addr(),
+            Arc::as_ptr(&self.lines).addr(),
+            self.line_bodies.as_ref().map(|b| Arc::as_ptr(b).addr()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn line_bodies_usage(&self) -> Option<(usize, usize)> {
+        self.line_bodies
+            .as_deref()
+            .map(|b| (b.used.load(Ordering::Acquire), b.limit))
+    }
+
+    #[cfg(test)]
+    pub(super) fn line_body_cached(&self, nr: usize) -> bool {
+        self.line_bodies
+            .as_deref()
+            .is_some_and(|b| b.cells.get(nr).and_then(OnceLock::get).is_some())
+    }
+
+    /// Probes `LineBodies::try_store` budget enforcement directly with a tiny limit.
+    #[cfg(test)]
+    pub(super) fn line_bodies_budget_probe(&self) -> (usize, usize, bool, bool) {
+        let line = self.line_by_index(0);
+        let first_body = line.body().clone();
+        let cost = first_body.heap_bytes();
+        let bodies = LineBodies {
+            cells: (0..2).map(|_| OnceLock::new()).collect(),
+            first_baselines: OnceLock::new(),
+            used: AtomicUsize::new(0),
+            limit: cost,
+        };
+        let stored_first = bodies
+            .try_store(
+                0,
+                CachedLineBody {
+                    indent_u: 0,
+                    width_u: 0,
+                    hang_u: 0,
+                    body: first_body.clone(),
+                },
+            )
+            .is_ok();
+        let stored_second = bodies
+            .try_store(
+                1,
+                CachedLineBody {
+                    indent_u: 0,
+                    width_u: 0,
+                    hang_u: 0,
+                    body: first_body,
+                },
+            )
+            .is_ok();
+        (
+            bodies.used.load(Ordering::Acquire),
+            bodies.limit,
+            stored_first,
+            stored_second,
+        )
+    }
+
     /// Verifies `rebreak_para_soa`'s non-monotone fallback against linear breaking on a synthetic
     /// paragraph containing a negative atom advance.
     #[cfg(test)]
@@ -1748,12 +2543,11 @@ impl ParagraphLayout {
             ],
             paras: Vec::new(),
         };
-        self.lines.clear();
-        assert!(self.rebreak_para_soa(&para, &rc, 0..4, limit));
-        self.lines
-            .iter()
-            .map(|l| (l.start, l.end, l.width))
-            .collect()
+        let mut lines = Vec::new();
+        assert!(Self::rebreak_para_soa(&para, &rc, 0..4, limit, &mut lines));
+        let out = lines.iter().map(|l| (l.start, l.end, l.width)).collect();
+        self.lines = Arc::new(lines);
+        out
     }
 }
 
@@ -2635,35 +3429,56 @@ impl<'a> Line<'a> {
 
     /// Materializes the placed glyphs of this line on first access. O(bytes) on first call, O(1) after.
     fn body(&self) -> &LineBody {
-        self.body.get_or_init(|| {
-            let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
-            let road = self.prose.road();
-            let (_indent_u, width_u, hang_u, built) = build_line_body(
-                &mut machine,
-                self.prose,
-                &road,
-                &self.break_line,
-                self.fill,
-                self.level,
-                true,
-                false,
-            );
-            debug_assert_eq!(
-                hang_u,
-                self.break_line.hang,
-                "lazy hang mismatch on {:?} text={:?} then={:?}",
-                self.range,
-                &self.prose.text[self.range.clone()],
-                self.break_line.then,
-            );
-            debug_assert_eq!(
-                width_u,
-                self.break_line.width + self.break_line.hang,
-                "lazy width mismatch on {:?}",
-                self.range
-            );
-            built
-        })
+        if let Some((bodies, nr)) = self.shared
+            && let Some(cached) = bodies.cells.get(nr).and_then(OnceLock::get)
+        {
+            return &cached.body;
+        }
+        if let Some(body) = self.body.get() {
+            return body;
+        }
+        let mut machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+        let road = self.prose.road();
+        let (indent_u, width_u, hang_u, built) = build_line_body(
+            &mut machine,
+            self.prose,
+            &road,
+            &self.break_line,
+            self.fill,
+            self.level,
+            true,
+            false,
+        );
+        drop(machine);
+        debug_assert_eq!(
+            hang_u,
+            self.break_line.hang,
+            "lazy hang mismatch on {:?} text={:?} then={:?}",
+            self.range,
+            &self.prose.text[self.range.clone()],
+            self.break_line.then,
+        );
+        debug_assert_eq!(
+            width_u,
+            self.break_line.width + self.break_line.hang,
+            "lazy width mismatch on {:?}",
+            self.range
+        );
+        match self.shared {
+            Some((bodies, nr)) => match bodies.try_store(
+                nr,
+                CachedLineBody {
+                    indent_u,
+                    width_u,
+                    hang_u,
+                    body: built,
+                },
+            ) {
+                Ok(()) => &bodies.cells[nr].get().expect("just populated").body,
+                Err(entry) => self.body.get_or_init(|| entry.body),
+            },
+            None => self.body.get_or_init(|| built),
+        }
     }
 
     /// Where the separators begin that end it.

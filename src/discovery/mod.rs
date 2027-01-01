@@ -466,7 +466,6 @@ impl FontCollection {
 
     /// Monotonic identifier unique to this [`FontCollection`] instance, never
     /// reused after drop. O(1).
-    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }

@@ -30,6 +30,7 @@ pub use faces::Families;
 pub use hit::{Affinity, Caret, CaretRect, Cursor};
 pub use itemize::Presentation;
 pub use paragraph::{Glyph, GlyphRun, Line, ParagraphLayout, PlacedBox};
+pub(crate) use paragraph::{LayoutCache, LayoutEntry};
 use shaped::pixels;
 pub(crate) use walk::Machine;
 

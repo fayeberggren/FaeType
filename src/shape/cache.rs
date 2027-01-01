@@ -6,10 +6,14 @@ use std::sync::Arc;
 
 use super::{CONTEXT, Feature, Run, ShapedGlyph, ShapedRun, shape};
 use crate::face::FaceInstance;
+use crate::layout::{LayoutCache, LayoutEntry};
 use crate::lookup::{Seed, Table, same_bytes};
 
 /// The most bytes that a cache holds.
 pub const BUDGET: usize = 4 << 20;
+
+/// The most bytes that cached paragraph layouts may hold inside [`BUDGET`].
+pub(crate) const LAYOUT_BUDGET: usize = BUDGET / 2;
 
 /// Sentinel marking the end of the intrusive free list.
 const NO_FREE: u32 = u32::MAX;
@@ -80,6 +84,8 @@ pub struct ShapeCache {
     hand: usize,
     /// The bytes that the entries hold outside `slots`.
     held: usize,
+    /// Lazily allocated paragraph layout cache sharing [`BUDGET`].
+    layouts: Option<Box<LayoutCache>>,
 }
 
 struct Slot {
@@ -209,6 +215,7 @@ impl Default for ShapeCache {
             free: NO_FREE,
             hand: 0,
             held: 0,
+            layouts: None,
         }
     }
 }
@@ -231,7 +238,108 @@ impl ShapeCache {
 
     /// The bytes that it holds, [`BUDGET`] at most. O(1).
     pub fn bytes(&self) -> usize {
-        self.held + self.frame(0)
+        self.held + self.frame(0) + self.layout_bytes()
+    }
+
+    /// The bytes currently held by the layout cache, or 0 when unallocated. O(1).
+    #[inline]
+    pub(crate) fn layout_bytes(&self) -> usize {
+        self.layouts.as_deref().map_or(0, LayoutCache::bytes)
+    }
+
+    /// Projected layout cache bytes with room for `more` entries (0 or 1). O(1).
+    #[inline]
+    fn layout_projected_bytes(&self, more: usize) -> usize {
+        self.layouts.as_deref().map_or_else(
+            || LayoutCache::overhead_for(more),
+            |l| l.projected_bytes(more),
+        )
+    }
+
+    /// Looks up a cached layout in `self.layouts`. O(1) when unallocated, else as `f`.
+    #[inline]
+    pub(crate) fn find_layout<T>(
+        &mut self,
+        f: impl FnOnce(&mut LayoutCache) -> Option<T>,
+    ) -> Option<T> {
+        f(self.layouts.as_deref_mut()?)
+    }
+
+    /// Inserts a cached layout while enforcing `layout_bytes <= LAYOUT_BUDGET` and
+    /// `self.bytes() <= BUDGET`. Returns `true` if the layout was inserted.
+    /// O(slots) worst-case eviction.
+    pub(crate) fn insert_layout(
+        &mut self,
+        entry_bytes: usize,
+        make: impl FnOnce(&Seed) -> (u64, LayoutEntry),
+    ) -> bool {
+        if entry_bytes + LayoutCache::overhead_for(1) > LAYOUT_BUDGET {
+            return false;
+        }
+        let layouts = self
+            .layouts
+            .get_or_insert_with(|| Box::new(LayoutCache::new()));
+        while layouts.projected_bytes(1) + entry_bytes > LAYOUT_BUDGET {
+            if !layouts.evict_one() {
+                if layouts.is_empty() {
+                    self.layouts = None;
+                }
+                return false;
+            }
+        }
+        while self.frame(0) + self.held + self.layout_projected_bytes(1) + entry_bytes > BUDGET {
+            let shape_bytes = self.frame(0) + self.held;
+            let evicted = (shape_bytes > BUDGET / 2 && self.evict_one_run())
+                || self
+                    .layouts
+                    .as_deref_mut()
+                    .is_some_and(LayoutCache::evict_one)
+                || self.evict_one_run();
+            if !evicted {
+                if self.layouts.as_deref().is_some_and(LayoutCache::is_empty) {
+                    self.layouts = None;
+                }
+                return false;
+            }
+        }
+        let layouts = self
+            .layouts
+            .as_deref_mut()
+            .expect("layouts allocated above");
+        if layouts.projected_bytes(1) + entry_bytes > LAYOUT_BUDGET {
+            if layouts.is_empty() {
+                self.layouts = None;
+            }
+            return false;
+        }
+        let (hash, entry) = make(layouts.seed());
+        layouts.insert(hash, entry_bytes, entry);
+        true
+    }
+
+    /// Evicts one shaped run by CLOCK, returning `true` if a run was evicted. O(slots) worst-case.
+    fn evict_one_run(&mut self) -> bool {
+        let Some(oldest) = self.evict_next() else {
+            return false;
+        };
+        let Some(entry) = &self.slots[oldest as usize].entry else {
+            return false;
+        };
+        self.places.remove(entry.hash, |&place| place == oldest);
+        self.release(oldest);
+        true
+    }
+
+    /// Evicts one cached layout by CLOCK, freeing the empty container. O(layout slots) worst-case.
+    fn evict_one_layout(&mut self) -> bool {
+        let Some(layouts) = self.layouts.as_deref_mut() else {
+            return false;
+        };
+        let evicted = layouts.evict_one();
+        if layouts.is_empty() {
+            self.layouts = None;
+        }
+        evicted
     }
 
     /// What [`shape`] gives, the same `Arc` as long as the run is kept. O(bytes
@@ -351,18 +459,18 @@ impl ShapeCache {
     /// `slots` never shrinks under mixed sizes).
     fn keep(&mut self, entry: Entry) {
         let (hash, bytes) = (entry.hash, entry.bytes());
-        if self.frame(0) + bytes > BUDGET {
+        if self.frame(0) + bytes > BUDGET || self.frame(1) + bytes > BUDGET {
             return;
         }
-        while self.frame(1) + self.held + bytes > BUDGET {
-            let Some(oldest) = self.evict_next() else {
+        while self.frame(1) + self.held + self.layout_bytes() + bytes > BUDGET {
+            let layout_bytes = self.layout_bytes();
+            let shape_bytes = self.frame(1) + self.held;
+            let evicted = ((shape_bytes > BUDGET / 2 || layout_bytes == 0) && self.evict_one_run())
+                || self.evict_one_layout()
+                || self.evict_one_run();
+            if !evicted {
                 return;
-            };
-            let Some(entry) = &self.slots[oldest as usize].entry else {
-                return;
-            };
-            self.places.remove(entry.hash, |&place| place == oldest);
-            self.release(oldest);
+            }
         }
         self.slots.reserve_exact(self.room(1) - self.slots.len());
         let place = if self.free == NO_FREE {
@@ -547,7 +655,7 @@ mod tests {
     /// What [`ShapeCache::bytes`] says, counted entry by entry.
     fn counted(cache: &ShapeCache) -> usize {
         let entries = cache.slots.iter().filter_map(|slot| slot.entry.as_ref());
-        cache.frame(0) + entries.map(Entry::bytes).sum::<usize>()
+        cache.frame(0) + entries.map(Entry::bytes).sum::<usize>() + cache.layout_bytes()
     }
 
     #[test]

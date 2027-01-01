@@ -3112,7 +3112,7 @@ fn letter_spacing_shapes_nothing_again() {
         let range = 0..text.len();
         let spans = [StyleSpan { range, style }];
         ParagraphLayout::new(cache, text, &spans, &ParagraphStyle::default());
-        bytes.push(cache.bytes());
+        bytes.push(cache.bytes() - cache.layout_bytes());
     }
     assert_eq!(bytes, [bytes[0]; 3]);
 }
@@ -4801,4 +4801,660 @@ fn soa_rebreak_matches_fresh_across_edge_cases() {
         probe.rebreak_non_monotone_probe(9),
         vec![(0, 4, 5), (4, 6, 9)]
     );
+}
+
+#[test]
+fn layout_cache_hit_shares_arcs_and_cow_isolates_mutations() {
+    let [_, _, mono, _] = faces();
+    let mut cache = ShapeCache::new();
+    let text = "hello world one two three four five";
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&mono], MONO),
+    }];
+    let pstyle = wide(400.0);
+    let first = ParagraphLayout::new(&mut cache, text, &spans, &pstyle);
+    let second = ParagraphLayout::new(&mut cache, text, &spans, &pstyle);
+    assert_eq!(first, second);
+    let ptrs = first.shared_ptrs();
+    assert!(ptrs.2.is_some(), "cached layout must allocate LineBodies");
+    assert_eq!(ptrs, second.shared_ptrs());
+
+    // Materialising line bodies via `first` is visible through `second`.
+    let _ = first.lines().flat_map(|l| l.runs()).count();
+    assert!(second.line_body_cached(0));
+    let (used, limit) = second.line_bodies_usage().expect("shared LineBodies");
+    assert!(used > 0 && used <= limit, "used={used} limit={limit}");
+
+    // Width-only rebreak must NOT deep-clone `Prose`, and must detach `lines` and `line_bodies`.
+    let mut width_rebroken = first.clone();
+    width_rebroken.rebreak(&mut cache, 250.0, None, Align::Start);
+    let w_ptrs = width_rebroken.shared_ptrs();
+    assert_eq!(
+        w_ptrs.0, ptrs.0,
+        "width-only rebreak must keep shared Prose"
+    );
+    assert_ne!(
+        w_ptrs.1, ptrs.1,
+        "width-only rebreak must replace lines Arc"
+    );
+    assert!(
+        w_ptrs.2.is_none(),
+        "width-only rebreak must clear line_bodies"
+    );
+    assert_eq!(first.shared_ptrs(), ptrs);
+    assert_eq!(
+        ParagraphLayout::new(&mut cache, text, &spans, &pstyle).shared_ptrs(),
+        ptrs
+    );
+
+    // Align-only rebreak clears line_bodies and keeps shared Prose and lines.
+    let mut align_rebroken = first.clone();
+    align_rebroken.rebreak(&mut cache, 400.0, None, Align::Center);
+    assert_eq!(align_rebroken.shared_ptrs().0, ptrs.0);
+    assert_eq!(align_rebroken.shared_ptrs().1, ptrs.1);
+    assert!(align_rebroken.shared_ptrs().2.is_none());
+    assert_eq!(first.shared_ptrs(), ptrs);
+
+    // max_lines change clones Prose via CoW without touching cached entry.
+    let mut clamped = first.clone();
+    clamped.rebreak(&mut cache, 400.0, NonZeroUsize::new(1), Align::Start);
+    assert_ne!(clamped.shared_ptrs().0, ptrs.0);
+    assert_ne!(clamped.shared_ptrs().1, ptrs.1);
+    assert!(clamped.shared_ptrs().2.is_none());
+    assert!(clamped.truncated());
+    assert!(!first.truncated());
+    assert_eq!(
+        ParagraphLayout::new(&mut cache, text, &spans, &pstyle).shared_ptrs(),
+        ptrs
+    );
+
+    // edit clones Prose & lines via CoW without touching cached entry.
+    let mut edited = first.clone();
+    let replacement = "REPLACED";
+    let rep_spans = [StyleSpan {
+        range: 0..replacement.len(),
+        style: style(&[&mono], MONO),
+    }];
+    edited.edit(&mut cache, 0..5, replacement, &rep_spans);
+    assert_ne!(edited.shared_ptrs().0, ptrs.0);
+    assert_ne!(edited.shared_ptrs().1, ptrs.1);
+    assert!(edited.shared_ptrs().2.is_none());
+    assert_eq!(
+        ParagraphLayout::new(&mut cache, text, &spans, &pstyle).shared_ptrs(),
+        ptrs
+    );
+    assert_eq!(
+        first,
+        ParagraphLayout::new(&mut cache, text, &spans, &pstyle)
+    );
+
+    // Invalid edit panics before mutating `first` or invalidating its shared state.
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut target = first.clone();
+        let bad = [StyleSpan {
+            range: 0..1,
+            style: style(&[&mono], MONO),
+        }];
+        let _ = target.edit(&mut cache, 0..5, "ab", &bad);
+    }));
+    assert!(panic_res.is_err());
+    assert_eq!(first.shared_ptrs(), ptrs);
+}
+
+#[test]
+fn layout_cache_misses_on_every_field_change() {
+    let [_, _, mono, neue] = faces();
+    let mut cache = ShapeCache::new();
+    let text = "hello world";
+    let base_style = style(&[&mono], MONO);
+    let base_spans = [StyleSpan {
+        range: 0..text.len(),
+        style: base_style.clone(),
+    }];
+    let base_pstyle = ParagraphStyle {
+        writing_mode: WritingMode::Horizontal,
+        direction: None,
+        max_width: 400.0,
+        max_lines: None,
+        align: Align::Start,
+        line_height: None,
+        indent: 0.0,
+    };
+    let base = ParagraphLayout::new(&mut cache, text, &base_spans, &base_pstyle);
+    let base_ptrs = base.shared_ptrs();
+    assert!(base_ptrs.2.is_some());
+
+    let assert_miss = |cache: &mut ShapeCache, t: &str, sp: &[StyleSpan], ps: &ParagraphStyle| {
+        let other = ParagraphLayout::new(cache, t, sp, ps);
+        assert_ne!(
+            other.shared_ptrs().0,
+            base_ptrs.0,
+            "expected cache miss for text={t:?} ps={ps:?}"
+        );
+    };
+
+    // Text change.
+    assert_miss(&mut cache, "hello worl!", &base_spans, &base_pstyle);
+
+    // Every ParagraphStyle field.
+    for ps in [
+        ParagraphStyle {
+            writing_mode: WritingMode::VerticalRl,
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            writing_mode: WritingMode::VerticalLr,
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            direction: Some(Direction::LeftToRight),
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            direction: Some(Direction::RightToLeft),
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            max_width: 401.0,
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            max_lines: NonZeroUsize::new(2),
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            align: Align::Center,
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            line_height: Some(20.0),
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            line_height: Some(0.0),
+            ..base_pstyle
+        },
+        ParagraphStyle {
+            indent: 8.0,
+            ..base_pstyle
+        },
+    ] {
+        assert_miss(&mut cache, text, &base_spans, &ps);
+    }
+
+    // Span range split (even with identical styles, coalesced into `extra_spans`).
+    let split = [
+        StyleSpan {
+            range: 0..5,
+            style: base_style.clone(),
+        },
+        StyleSpan {
+            range: 5..text.len(),
+            style: base_style.clone(),
+        },
+    ];
+    let split_first = ParagraphLayout::new(&mut cache, text, &split, &base_pstyle);
+    assert_ne!(split_first.shared_ptrs().0, base_ptrs.0);
+    let split_second = ParagraphLayout::new(&mut cache, text, &split, &base_pstyle);
+    assert_eq!(split_first.shared_ptrs(), split_second.shared_ptrs());
+
+    // Empty leading span is stored in `extra_spans` and hits only when matched exactly.
+    let with_empty = [
+        StyleSpan {
+            range: 0..0,
+            style: style(&[&neue], MONO),
+        },
+        StyleSpan {
+            range: 0..text.len(),
+            style: base_style.clone(),
+        },
+    ];
+    let empty_first = ParagraphLayout::new(&mut cache, text, &with_empty, &base_pstyle);
+    assert_ne!(empty_first.shared_ptrs().0, base_ptrs.0);
+    assert_eq!(
+        empty_first.shared_ptrs(),
+        ParagraphLayout::new(&mut cache, text, &with_empty, &base_pstyle).shared_ptrs()
+    );
+
+    // Every Style field.
+    let mut style_variants = vec![
+        {
+            let mut s = base_style.clone();
+            s.faces = Faces::Chain(vec![neue.clone()]);
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.size = MONO + 1.0;
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.letter_spacing = 1.5;
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.features = vec![crate::shape::Feature::new(b"kern", 0)];
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.features = vec![crate::shape::Feature::new(b"liga", 0)];
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.features = vec![crate::shape::Feature {
+                tag: crate::tables::Tag::new(b"kern"),
+                value: 0,
+                range: Some(0..3),
+            }];
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.language = "en".into();
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.color = [1.0, 0.0, 0.0, 1.0];
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.decoration.underline = true;
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.decoration.overline = true;
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.decoration.line_through = true;
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.inline_box = Some(InlineBox {
+                width: 10.0,
+                ascent: 8.0,
+                descent: 2.0,
+            });
+            s
+        },
+    ];
+    // Different variation coords on the same variable face must miss.
+    let var_data = include_bytes!("../../tests/data/shaping/engine/fonts/round-advance.ttf");
+    let var_face = std::sync::Arc::new(
+        crate::face::Face::parse(var_data.as_slice().into(), 0).expect("variable font parses"),
+    );
+    let wght = crate::tables::Tag::new(b"wght");
+    let var_light = FaceInstance::new(var_face.clone(), &[(wght, 0.0)]);
+    let var_bold = FaceInstance::new(var_face, &[(wght, 1.0)]);
+    let light_spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&var_light], MONO),
+    }];
+    let bold_spans = [StyleSpan {
+        range: 0..text.len(),
+        style: style(&[&var_bold], MONO),
+    }];
+    let light_layout = ParagraphLayout::new(&mut cache, text, &light_spans, &base_pstyle);
+    let bold_layout = ParagraphLayout::new(&mut cache, text, &bold_spans, &base_pstyle);
+    assert_ne!(light_layout.shared_ptrs().0, bold_layout.shared_ptrs().0);
+
+    for s in style_variants.drain(..) {
+        let sp = [StyleSpan {
+            range: 0..text.len(),
+            style: s,
+        }];
+        assert_miss(&mut cache, text, &sp, &base_pstyle);
+    }
+
+    // check_spans must still panic even when `text` is already cached.
+    let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bad_spans = [StyleSpan {
+            range: 0..3,
+            style: base_style.clone(),
+        }];
+        let _ = ParagraphLayout::new(&mut cache, text, &bad_spans, &base_pstyle);
+    }));
+    assert!(bad.is_err());
+
+    // Original cached entry is still intact and matches `base_ptrs`.
+    assert_eq!(
+        ParagraphLayout::new(&mut cache, text, &base_spans, &base_pstyle).shared_ptrs(),
+        base_ptrs
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn layout_cache_misses_on_every_families_field() {
+    use crate::discovery::{Environment, FontCollection, Options, Query, Slope};
+    use crate::tables::Tag;
+
+    let empty_opts = || Options {
+        environment: Environment::default(),
+        config: None,
+        cache: None,
+        language: String::new(),
+        map_installed: true,
+    };
+    let col_a = std::sync::Arc::new(FontCollection::scan(empty_opts()));
+    let col_b = std::sync::Arc::new(FontCollection::scan(empty_opts()));
+    let mut cache = ShapeCache::new();
+    let text = "abc";
+    let base_fam = Families {
+        collection: col_a.clone(),
+        query: Query {
+            families: vec!["sans".into()],
+            weight: 400.0,
+            width: 100.0,
+            slope: Slope::Normal,
+            size: Some(12.0),
+        },
+        variations: vec![(Tag::new(b"wght"), 400.0)],
+    };
+    let make = |fam: Families| {
+        [StyleSpan {
+            range: 0..text.len(),
+            style: Style::new(Faces::Families(fam), 16.0),
+        }]
+    };
+    let ps = ParagraphStyle::default();
+    let base_sp = make(base_fam.clone());
+    let base = ParagraphLayout::new(&mut cache, text, &base_sp, &ps);
+    let base_ptrs = base.shared_ptrs();
+    assert_eq!(
+        ParagraphLayout::new(&mut cache, text, &base_sp, &ps).shared_ptrs(),
+        base_ptrs
+    );
+
+    let variants = [
+        Families {
+            collection: col_b,
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                families: vec!["serif".into()],
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                weight: 700.0,
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                width: 125.0,
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                slope: Slope::Italic,
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                slope: Slope::Oblique(10.0),
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                size: Some(14.0),
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                size: None,
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            variations: vec![(Tag::new(b"wght"), 600.0)],
+            ..base_fam.clone()
+        },
+    ];
+    for fam in variants {
+        let sp = make(fam);
+        let other = ParagraphLayout::new(&mut cache, text, &sp, &ps);
+        assert_ne!(other.shared_ptrs().0, base_ptrs.0);
+    }
+
+    // NaN inside any Families float skips caching.
+    let nan_variants = [
+        Families {
+            query: Query {
+                weight: f32::NAN,
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                width: f32::NAN,
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                size: Some(f32::NAN),
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            query: Query {
+                slope: Slope::Oblique(f32::NAN),
+                ..base_fam.query.clone()
+            },
+            ..base_fam.clone()
+        },
+        Families {
+            variations: vec![(Tag::new(b"wght"), f32::NAN)],
+            ..base_fam
+        },
+    ];
+    for fam in nan_variants {
+        let sp = make(fam);
+        let a = ParagraphLayout::new(&mut cache, text, &sp, &ps);
+        let b = ParagraphLayout::new(&mut cache, text, &sp, &ps);
+        assert!(a.line_bodies_usage().is_none());
+        assert_ne!(a.shared_ptrs().0, b.shared_ptrs().0);
+    }
+}
+
+#[test]
+fn layout_cache_nan_and_signed_zero_handling() {
+    let [_, _, mono, _] = faces();
+    let mut cache = ShapeCache::new();
+    let text = "normalise";
+    let base_style = style(&[&mono], MONO);
+    let spans = [StyleSpan {
+        range: 0..text.len(),
+        style: base_style.clone(),
+    }];
+
+    // ParagraphStyle NaN matches INFINITY; -0.0 matches +0.0.
+    let inf = ParagraphLayout::new(&mut cache, text, &spans, &wide(f32::INFINITY));
+    let nan = ParagraphLayout::new(&mut cache, text, &spans, &wide(f32::NAN));
+    assert_eq!(inf.shared_ptrs(), nan.shared_ptrs());
+
+    let p_pos = ParagraphStyle {
+        max_width: 0.0,
+        line_height: Some(0.0),
+        indent: 0.0,
+        ..ParagraphStyle::default()
+    };
+    let p_neg = ParagraphStyle {
+        max_width: -0.0,
+        line_height: Some(f32::NAN),
+        indent: f32::NAN,
+        ..ParagraphStyle::default()
+    };
+    let pos = ParagraphLayout::new(&mut cache, text, &spans, &p_pos);
+    let neg = ParagraphLayout::new(&mut cache, text, &spans, &p_neg);
+    assert_eq!(pos.shared_ptrs(), neg.shared_ptrs());
+
+    // NaN inside any Style float skips caching and never causes a false hit.
+    let nan_styles = [
+        {
+            let mut s = base_style.clone();
+            s.size = f32::NAN;
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.letter_spacing = f32::NAN;
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.color[2] = f32::NAN;
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.inline_box = Some(InlineBox {
+                width: f32::NAN,
+                ascent: 1.0,
+                descent: 1.0,
+            });
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.inline_box = Some(InlineBox {
+                width: 1.0,
+                ascent: f32::NAN,
+                descent: 1.0,
+            });
+            s
+        },
+        {
+            let mut s = base_style.clone();
+            s.inline_box = Some(InlineBox {
+                width: 1.0,
+                ascent: 1.0,
+                descent: f32::NAN,
+            });
+            s
+        },
+    ];
+    for ns in nan_styles {
+        let sp = [StyleSpan {
+            range: 0..text.len(),
+            style: ns,
+        }];
+        let a = ParagraphLayout::new(&mut cache, text, &sp, &p_pos);
+        let b = ParagraphLayout::new(&mut cache, text, &sp, &p_pos);
+        assert!(a.line_bodies_usage().is_none());
+        assert_ne!(a.shared_ptrs().0, b.shared_ptrs().0);
+    }
+}
+
+#[test]
+fn layout_cache_skips_oversize_and_respects_global_and_line_body_budgets() {
+    let [_, _, mono, _] = faces();
+    let mut cache = ShapeCache::new();
+    let base_style = style(&[&mono], MONO);
+
+    // Oversize text (> MAX_CACHED_TEXT) is not cached.
+    let long_text = "a".repeat(super::paragraph::MAX_CACHED_TEXT + 1);
+    let long_spans = [StyleSpan {
+        range: 0..long_text.len(),
+        style: base_style.clone(),
+    }];
+    let long_layout =
+        ParagraphLayout::new(&mut cache, &long_text, &long_spans, &wide(f32::INFINITY));
+    assert!(long_layout.line_bodies_usage().is_none());
+
+    // Too many lines (> MAX_CACHED_LINES) is not cached.
+    let many_lines = "a\n".repeat(super::paragraph::MAX_CACHED_LINES + 1);
+    let many_spans = [StyleSpan {
+        range: 0..many_lines.len(),
+        style: base_style.clone(),
+    }];
+    let many_layout =
+        ParagraphLayout::new(&mut cache, &many_lines, &many_spans, &wide(f32::INFINITY));
+    assert!(many_layout.line_bodies_usage().is_none());
+
+    // Eager non-fast path (Justify + multi-line) also populates and reuses LineBodies.
+    let para_text = "alpha beta gamma delta epsilon zeta eta theta";
+    let para_spans = [StyleSpan {
+        range: 0..para_text.len(),
+        style: base_style.clone(),
+    }];
+    let jstyle = ParagraphStyle {
+        max_width: 600.0,
+        align: Align::Justify,
+        ..ParagraphStyle::default()
+    };
+    let j1 = ParagraphLayout::new(&mut cache, para_text, &para_spans, &jstyle);
+    assert!(!j1.line_body_cached(0));
+    let _ = j1.lines().next();
+    assert!(j1.line_body_cached(0));
+    let j2 = ParagraphLayout::new(&mut cache, para_text, &para_spans, &jstyle);
+    assert_eq!(j1.shared_ptrs(), j2.shared_ptrs());
+
+    // LineBodies budget probe: first store succeeds, second over limit returns Err cleanly.
+    let (used, limit, first_ok, second_ok) = j1.line_bodies_budget_probe();
+    assert!(first_ok && !second_ok);
+    assert!(used <= limit);
+
+    // Mixed run + layout churn strictly respects ShapeCache::bytes() <= BUDGET.
+    let mut churn = ShapeCache::new();
+    let run_word = "two ".repeat(350);
+    for i in 0..1600usize {
+        let text = format!("label number {i:04} with several words to fill cache");
+        let spans = [StyleSpan {
+            range: 0..text.len(),
+            style: base_style.clone(),
+        }];
+        let layout = ParagraphLayout::new(&mut churn, &text, &spans, &wide(500.0));
+        let _ = layout.lines().flat_map(|l| l.runs()).count();
+        assert!(
+            churn.bytes() <= crate::shape::BUDGET,
+            "budget exceeded at layout {i}: {}",
+            churn.bytes()
+        );
+        if i % 8 == 0 {
+            let rtext = format!("{run_word}{i}");
+            let r = crate::shape::Run {
+                text: &rtext,
+                range: 0..rtext.len(),
+                script: Script::Latin,
+                language: "en",
+                direction: Direction::LeftToRight,
+                size: 16,
+            };
+            churn.shape(&mono, &r, &[]);
+            assert!(
+                churn.bytes() <= crate::shape::BUDGET,
+                "budget exceeded after run {i}: {}",
+                churn.bytes()
+            );
+        }
+    }
 }
