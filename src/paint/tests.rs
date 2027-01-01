@@ -4003,3 +4003,228 @@ fn phase2_live_range_splitting_scenarios_preserve_exact_pixels() {
     let halo = &pic_mt.pixels[(150 * size_mt as usize + 512) * 4..][..4];
     assert!(halo[3] > 0 && halo[0] > 0, "multitier halo wrong: {halo:?}");
 }
+
+#[test]
+fn texture_kernels_match_bit_for_bit_and_over_clear_overwrites_all() {
+    use super::pixels::CLEAR;
+    use super::texture::Texture;
+    use super::tiles::{Brush, Covers, Drawn, Pixels};
+    use crate::simd::{Kernel, Task};
+
+    struct Run<F>(F);
+    impl<F: FnOnce()> Task for Run<F> {
+        #[inline(always)]
+        fn run(self) {
+            (self.0)();
+        }
+    }
+
+    fn assert_pixels_eq(got: &Pixels, want: &Pixels, ctx: &str) {
+        for b in 0..got.len() {
+            for c in 0..4 {
+                for i in 0..LANES {
+                    assert_eq!(
+                        got[b].0[c][i].to_bits(),
+                        want[b].0[c][i].to_bits(),
+                        "{ctx}: block {b} channel {c} lane {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 7 × 5 varied straight RGBA texels (transparent, translucent, opaque).
+    let (w, h) = (7u32, 5u32);
+    let texels: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let r = ((i * 53 + 11) % 256) as u8;
+            let g = ((i * 97 + 29) % 256) as u8;
+            let b = ((i * 151 + 71) % 256) as u8;
+            let a = match i % 5 {
+                0 => 0,
+                1 => 255,
+                _ => ((i * 41 + 17) % 254 + 1) as u8,
+            };
+            [r, g, b, a]
+        })
+        .collect();
+    let img = texture(w, h, &texels);
+    let raw_bytes = texels;
+
+    let mut partial_covers: Covers = [[0; LANES]; 16];
+    for (b, cov) in partial_covers.iter_mut().enumerate() {
+        *cov = match b % 4 {
+            0 => [0; LANES],
+            1 => [255; LANES],
+            2 => [0, 32, 64, 128, 192, 224, 254, 255],
+            _ => [255, 0, 17, 0, 128, 255, 1, 0],
+        };
+    }
+
+    let sentinel = Block([
+        [f32::from_bits(0x7fc0_1234); LANES],
+        [-9.5; LANES],
+        [3.25; LANES],
+        [0.77; LANES],
+    ]);
+    let clear_tile = [CLEAR; 16];
+    let dirty_tile = [sentinel; 16];
+
+    let transforms: &[(&str, Affine)] = &[
+        ("upright_1x", IDENTITY),
+        ("upright_shifted", [1.0, 0.0, 0.0, 1.0, 2.3, -1.7]),
+        ("upscaled", [3.5, 0.0, 0.0, 2.75, -1.2, 0.4]),
+        ("downscaled", [0.3, 0.0, 0.0, 0.4, 1.0, 0.5]),
+        ("mirrored", [-1.5, 0.0, 0.0, -0.8, 10.0, 6.0]),
+        ("skewed", SKEWED),
+    ];
+
+    let kernels = Kernel::supported();
+    for &(tname, transform) in transforms {
+        for &extend in &[Extend::Pad, Extend::Repeat, Extend::Reflect] {
+            for &space in &[Space::Srgb, Space::Linear] {
+                let paint = ImagePaint {
+                    image: img.clone(),
+                    transform,
+                    extend,
+                };
+                let tex = Texture::new(&paint, space).unwrap();
+                for &(cname, covers, start_x) in &[
+                    ("partial", &partial_covers, 0),
+                    ("whole", &WHOLE, 0),
+                    ("clipped_col", &WHOLE, 16),
+                ] {
+                    let region = Bounds {
+                        x0: start_x,
+                        y0: 0,
+                        x1: 16,
+                        y1: 8,
+                    };
+                    let mut ref_over_clear = None::<Pixels>;
+                    let mut ref_onto_clear = None::<Pixels>;
+                    let mut ref_onto_dirty = None::<Pixels>;
+                    for &kernel in &kernels {
+                        let mut over_clear = dirty_tile;
+                        let mut onto_clear = clear_tile;
+                        let mut onto_dirty = [Block::splat([0.2, 0.4, 0.6, 0.5]); 16];
+                        kernel.run(Run(|| {
+                            let mut b = tex.brush(&raw_bytes);
+                            b.start(&region);
+                            let _ = b.tile([0, 0], None);
+                            b.pixels_over_clear([0, 0], covers, &mut over_clear);
+
+                            let mut b = tex.brush(&raw_bytes);
+                            b.start(&region);
+                            let _ = b.tile([0, 0], None);
+                            b.pixels([0, 0], covers, &mut onto_clear);
+
+                            let mut b = tex.brush(&raw_bytes);
+                            b.start(&region);
+                            let _ = b.tile([0, 0], None);
+                            b.pixels([0, 0], covers, &mut onto_dirty);
+                        }));
+                        let ctx = format!("{tname}/{extend:?}/{space:?}/{cname}/{}", kernel.name());
+                        // Every sentinel bit must be overwritten by `pixels_over_clear`.
+                        assert_pixels_eq(&over_clear, &onto_clear, &format!("{ctx} over_clear"));
+                        match (&ref_over_clear, &ref_onto_clear, &ref_onto_dirty) {
+                            (Some(r1), Some(r2), Some(r3)) => {
+                                assert_pixels_eq(&over_clear, r1, &format!("{ctx} k_over"));
+                                assert_pixels_eq(&onto_clear, r2, &format!("{ctx} k_clear"));
+                                assert_pixels_eq(&onto_dirty, r3, &format!("{ctx} k_dirty"));
+                            }
+                            _ => {
+                                ref_over_clear = Some(over_clear);
+                                ref_onto_clear = Some(onto_clear);
+                                ref_onto_dirty = Some(onto_dirty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Flat-tile rejection when only one corner/neighbour differs.
+    let base_color = [10u8, 20, 30, 255];
+    let diff_color = [10u8, 20, 31, 255];
+    let side = 16u32;
+    for &(label, dx, dy) in &[
+        ("top_right", side - 1, 0),
+        ("bottom_left", 0, 7),
+        ("bottom_right", side - 1, 7),
+        ("left_plus_one", 1, 0),
+        ("interior", 7, 3),
+    ] {
+        let mut buf = base_color.repeat((side * 8) as usize);
+        let idx = ((dy * side + dx) * 4) as usize;
+        buf[idx..idx + 4].copy_from_slice(&diff_color);
+        let img = texture(side, 8, &buf);
+        let tex = Texture::new(
+            &ImagePaint {
+                image: img,
+                transform: IDENTITY,
+                extend: Extend::Pad,
+            },
+            Space::Srgb,
+        )
+        .unwrap();
+        let mut b = tex.brush(&buf);
+        b.start(&Bounds {
+            x0: 0,
+            y0: 0,
+            x1: 16,
+            y1: 8,
+        });
+        assert!(
+            matches!(b.tile([0, 0], None), Drawn::Pixels),
+            "{label} falsely reported flat"
+        );
+    }
+
+    // Flat opaque tile: `pixels_over_clear` still overwrites every sentinel lane.
+    let flat_buf = [40u8, 80, 120, 255].repeat((side * 8) as usize);
+    let flat_img = texture(side, 8, &flat_buf);
+    let flat_tex = Texture::new(
+        &ImagePaint {
+            image: flat_img,
+            transform: IDENTITY,
+            extend: Extend::Pad,
+        },
+        Space::Linear,
+    )
+    .unwrap();
+    let mut b = flat_tex.brush(&flat_buf);
+    b.start(&Bounds {
+        x0: 0,
+        y0: 0,
+        x1: 16,
+        y1: 8,
+    });
+    let _ = b.tile([0, 0], None);
+    let mut over_clear = dirty_tile;
+    let mut onto_clear = clear_tile;
+    b.pixels_over_clear([0, 0], &partial_covers, &mut over_clear);
+    b.pixels([0, 0], &partial_covers, &mut onto_clear);
+    assert_pixels_eq(&over_clear, &onto_clear, "flat solid over_clear");
+
+    // Zero-size texture: `pixels_over_clear` writes CLEAR to every block.
+    let empty_tex = Texture::new(
+        &ImagePaint {
+            image: Arc::new(Image::drawn(0, 0, Vec::new())),
+            transform: IDENTITY,
+            extend: Extend::Pad,
+        },
+        Space::Srgb,
+    )
+    .unwrap();
+    let mut b = empty_tex.brush(&[]);
+    b.start(&Bounds {
+        x0: 0,
+        y0: 0,
+        x1: 16,
+        y1: 8,
+    });
+    let mut over_clear = dirty_tile;
+    b.pixels_over_clear([0, 0], &WHOLE, &mut over_clear);
+    assert_pixels_eq(&over_clear, &clear_tile, "zero-size over_clear");
+}

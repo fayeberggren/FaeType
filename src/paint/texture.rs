@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use super::gradient::{Extend, Solid};
-use super::pixels::{self, Block, CENTERS, LANES, lanes};
-use super::tiles::{self, Brush, COLUMNS, Covers, Drawn, Pixels, Place, ROWS, Tile};
+use super::pixels::{self, Block, CENTERS, CLEAR, Cover, LANES, lanes, weights};
+use super::tiles::{Brush, COLUMNS, Covers, Drawn, Pixels, Place, ROWS, Tile};
 use super::{Affine, Bounds, Image, ImagePaint, Space, invert};
 use crate::image::color::decode_table;
 
@@ -65,6 +65,39 @@ fn texels(image: &[[u8; 4]], at: impl Fn(usize) -> usize) -> [u32; LANES] {
     })
 }
 
+/// Wraps `at` into `0..n` according to `extend`. O(1).
+#[inline(always)]
+fn wrap_axis(extend: Extend, at: [i32; LANES], n: i32) -> [usize; LANES] {
+    let wrapped = match extend {
+        Extend::Pad => lanes(|i| at[i].clamp(0, n - 1)),
+        Extend::Repeat => {
+            let at = lanes(|i| if at[i] < n { at[i] } else { at[i] - n });
+            lanes(|i| if at[i] < n { at[i] } else { at[i] - n })
+        }
+        Extend::Reflect => {
+            let at = lanes(|i| if at[i] < 2 * n { at[i] } else { 0 });
+            lanes(|i| at[i].min(2 * n - 1 - at[i]))
+        }
+    };
+    lanes(|i| wrapped[i] as usize)
+}
+
+/// Writes or composites `block` into `dst` under non-zero `cover`. O(1).
+#[inline(always)]
+fn write_block<const OVER_CLEAR: bool>(dst: &mut Block, block: &Block, cover: &Cover) {
+    if OVER_CLEAR {
+        let bits = u64::from_ne_bytes(*cover);
+        if bits == u64::MAX {
+            *dst = *block;
+        } else {
+            let w = weights(cover);
+            *dst = Block::of(|c| lanes(|i| block.0[c][i] * w[i]));
+        }
+    } else {
+        dst.cover(block, cover);
+    }
+}
+
 impl Texture {
     /// `paint` prepared for `space`; `None` for a transform that collapses the
     /// image. O(1).
@@ -112,22 +145,10 @@ impl Texture {
         // Adding 1,5 × 2⁵² leaves a whole number in the low bits.
         const WHOLE: f64 = 6_755_399_441_055_744.0;
         let first = lanes(|i| (floor[i] + WHOLE).to_bits() as i32);
-        let wrap = |at: [i32; LANES]| match self.extend {
-            Extend::Pad => lanes(|i| at[i].clamp(0, n - 1)),
-            Extend::Repeat => {
-                let at = lanes(|i| if at[i] < n { at[i] } else { at[i] - n });
-                lanes(|i| if at[i] < n { at[i] } else { at[i] - n })
-            }
-            Extend::Reflect => {
-                let at = lanes(|i| if at[i] < 2 * n { at[i] } else { 0 });
-                lanes(|i| at[i].min(2 * n - 1 - at[i]))
-            }
-        };
-        let texels = [wrap(first), wrap(lanes(|i| first[i].wrapping_add(1)))];
         Between {
             texels: [
-                lanes(|i| texels[0][i] as usize),
-                lanes(|i| texels[1][i] as usize),
+                wrap_axis(self.extend, first, n),
+                wrap_axis(self.extend, lanes(|i| first[i].wrapping_add(1)), n),
             ],
             share: lanes(|i| (at[i] - floor[i]) as f32),
         }
@@ -138,13 +159,21 @@ impl Texture {
     fn colors(&self, texels: [u32; LANES]) -> Block {
         let alpha = lanes(|i| (texels[i] >> 24) as i32 as f32 / 255.0);
         let mut colors = Block([[0.0; LANES], [0.0; LANES], [0.0; LANES], alpha]);
-        for (c, color) in colors.0[..3].iter_mut().enumerate() {
-            let steps = lanes(|i| texels[i] >> (8 * c) & 255);
-            let values = match self.decode {
-                Some(table) => lanes(|i| table[steps[i] as usize & 255]),
-                None => lanes(|i| steps[i] as i32 as f32 / 255.0),
-            };
-            *color = lanes(|i| values[i] * alpha[i]);
+        match self.decode {
+            Some(table) => {
+                for (c, color) in colors.0[..3].iter_mut().enumerate() {
+                    let steps = lanes(|i| texels[i] >> (8 * c) & 255);
+                    let values = lanes(|i| table[steps[i] as usize & 255]);
+                    *color = lanes(|i| values[i] * alpha[i]);
+                }
+            }
+            None => {
+                for (c, color) in colors.0[..3].iter_mut().enumerate() {
+                    let steps = lanes(|i| texels[i] >> (8 * c) & 255);
+                    let values = lanes(|i| steps[i] as i32 as f32 / 255.0);
+                    *color = lanes(|i| values[i] * alpha[i]);
+                }
+            }
         }
         colors
     }
@@ -154,20 +183,36 @@ impl Texture {
     fn mix(&self, row: &[[u8; 4]], columns: &Columns) -> Block {
         let [first, second] = &columns.texels.texels;
         // Neighbours, as most are, load at once.
-        let run = row
-            .get(first[0]..first[0] + LANES + 1)
-            .filter(|_| columns.run);
-        let block = self.colors(match run {
-            Some(run) => texels(run, |i| i),
-            None => texels(row, |i| first[i]),
-        });
+        if columns.run
+            && let Some(run) = row.get(first[0]..first[0] + LANES + 1)
+        {
+            let block = self.colors(texels(run, |i| i));
+            if columns.whole {
+                return block;
+            }
+            let second = self.colors(texels(&run[1..], |i| i));
+            return block.mix(&second, &columns.texels.share);
+        }
+        if columns.ends[1] < row.len() {
+            // SAFETY: `columns.ends[1]` is the maximum index across both `first`
+            // and `second`, so every lane index is strictly less than `row.len()`.
+            let block = self.colors(lanes(|i| unsafe {
+                u32::from_le_bytes(*row.get_unchecked(first[i]))
+            }));
+            if columns.whole {
+                return block;
+            }
+            // SAFETY: `columns.ends[1]` covers every index in `second`.
+            let second = self.colors(lanes(|i| unsafe {
+                u32::from_le_bytes(*row.get_unchecked(second[i]))
+            }));
+            return block.mix(&second, &columns.texels.share);
+        }
+        let block = self.colors(texels(row, |i| first[i]));
         if columns.whole {
             return block;
         }
-        let second = self.colors(match run {
-            Some(run) => texels(&run[1..], |i| i),
-            None => texels(row, |i| second[i]),
-        });
+        let second = self.colors(texels(row, |i| second[i]));
         block.mix(&second, &columns.texels.share)
     }
 
@@ -179,7 +224,6 @@ impl Texture {
             columns: Vec::new(),
             first: 0,
             rows: None,
-            colors: Pixels::default(),
             solid: None,
             flat: false,
         }
@@ -219,8 +263,6 @@ struct Sample<'a> {
     first: i32,
     /// The rows of texels that those of a row of tiles show, their ends, and this one.
     rows: Option<(i32, Between, [usize; 2])>,
-    /// The colours of the tile it draws on.
-    colors: Pixels,
     /// The last texel that was all that a tile shows, as a brush, and whether it is of
     /// this one.
     solid: Option<([u8; 4], Solid)>,
@@ -268,6 +310,7 @@ impl Sample<'_> {
         let size = self.texture.image.size();
         if size.width == 0
             || size.height == 0
+            || left > right
             || right.wrapping_sub(left) > LOOKED
             || bottom.wrapping_sub(top) > LOOKED
         {
@@ -275,6 +318,13 @@ impl Sample<'_> {
         }
         let width = size.width as usize;
         let first = *self.texels.get(top * width + left)?;
+        if *self.texels.get(top * width + right)? != first
+            || *self.texels.get(bottom * width + left)? != first
+            || *self.texels.get(bottom * width + right)? != first
+            || (right > left && *self.texels.get(top * width + left + 1)? != first)
+        {
+            return None;
+        }
         for row in top..=bottom {
             let row = self.texels.get(row * width + left..=row * width + right)?;
             let differs = |all, texel: &[u8; 4]| {
@@ -287,14 +337,23 @@ impl Sample<'_> {
         Some(first)
     }
 
-    /// Computes the colours that the image has on the blocks of a tile that `covers`
-    /// has some of. O(1).
+    /// Writes or composites the image directly into `onto` on the blocks that
+    /// `covers` covers. When `OVER_CLEAR` is true, every block of `onto` is
+    /// overwritten without reading prior contents. O(1).
     #[inline(always)]
-    fn paint(&mut self, [x, y]: Place, covers: &Covers) {
+    fn paint_onto<const OVER_CLEAR: bool>(
+        &mut self,
+        [x, y]: Place,
+        covers: &Covers,
+        onto: &mut Pixels,
+    ) {
         const { assert!(ROWS == LANES) };
         let (texture, image) = (self.texture, self.texels);
         let (size, [a, b, c, d, e, f]) = (texture.image.size(), texture.inverse);
         if size.width == 0 || size.height == 0 {
+            if OVER_CLEAR {
+                *onto = [CLEAR; COLUMNS * ROWS];
+            }
             return;
         }
         let width = size.width as usize;
@@ -302,8 +361,11 @@ impl Sample<'_> {
         let blocks = [0, 1].map(|c| x * COLUMNS as i32 + c);
         if !texture.is_upright() {
             let across = blocks.map(Texture::centers);
-            for (i, cover) in covers.iter().enumerate() {
+            for ((i, cover), dst) in covers.iter().enumerate().zip(onto.iter_mut()) {
                 if *cover == [0; LANES] {
+                    if OVER_CLEAR {
+                        *dst = CLEAR;
+                    }
                     continue;
                 }
                 let (left, y) = (&across[i % COLUMNS], down[i / COLUMNS]);
@@ -318,13 +380,18 @@ impl Sample<'_> {
                 let [a0, a1] = [texture.colors(corner(0, 0)), texture.colors(corner(1, 0))];
                 let [b0, b1] = [texture.colors(corner(0, 1)), texture.colors(corner(1, 1))];
                 let (above, below) = (a0.mix(&a1, &x.share), b0.mix(&b1, &x.share));
-                self.colors[i] = above.mix(&below, &y.share);
+                write_block::<OVER_CLEAR>(dst, &above.mix(&below, &y.share), cover);
             }
             return;
         }
         let (rows, _) = self.rows(y);
         for (c, at) in blocks.into_iter().enumerate() {
             let Some(columns) = self.columns.get((at - self.first) as usize) else {
+                if OVER_CLEAR {
+                    for r in 0..ROWS {
+                        onto[r * COLUMNS + c] = CLEAR;
+                    }
+                }
                 continue;
             };
             // The rows of texels above and below that of pixels, mixed across, and
@@ -332,7 +399,12 @@ impl Sample<'_> {
             let mut held = [(usize::MAX, Block::default()); 2];
             let mut first = 0;
             for r in 0..ROWS {
-                if covers[r * COLUMNS + c] == [0; LANES] {
+                let idx = r * COLUMNS + c;
+                let cover = &covers[idx];
+                if *cover == [0; LANES] {
+                    if OVER_CLEAR {
+                        onto[idx] = CLEAR;
+                    }
                     continue;
                 }
                 let wanted = [rows.texels[0][r], rows.texels[1][r]];
@@ -350,11 +422,12 @@ impl Sample<'_> {
                     }
                 }
                 let (above, below) = (&held[first].1, &held[first ^ 1].1);
-                self.colors[r * COLUMNS + c] = if share == 0.0 {
+                let block = if share == 0.0 {
                     *above
                 } else {
                     above.mix(below, &[share; LANES])
                 };
+                write_block::<OVER_CLEAR>(&mut onto[idx], &block, cover);
             }
         }
     }
@@ -400,7 +473,17 @@ impl<'a> Brush<'a> for Sample<'_> {
             solid.pixels(place, covers, onto);
             return;
         }
-        self.paint(place, covers);
-        tiles::cover(onto, &self.colors, covers);
+        self.paint_onto::<false>(place, covers, onto);
+    }
+
+    #[inline(always)]
+    fn pixels_over_clear(&mut self, place: Place, covers: &Covers, onto: &mut Pixels) {
+        if let Some((_, solid)) = &mut self.solid
+            && self.flat
+        {
+            solid.pixels_over_clear(place, covers, onto);
+            return;
+        }
+        self.paint_onto::<true>(place, covers, onto);
     }
 }
