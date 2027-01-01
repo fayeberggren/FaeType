@@ -482,8 +482,7 @@ fn sample_linear_scalar(
         let (r1, rest1) = n1.split_at(dst_w);
         let (g1, rest1) = rest1.split_at(dst_w);
         let (b1, a1) = rest1.split_at(dst_w);
-        let mut prev_in = [u16::MAX; 4];
-        let mut prev_out = [0u8; 4];
+        let mut prev: Option<([u16; 4], [u8; 4])> = None;
         for (x, px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let ta = a0[x];
             let ba = a1[x];
@@ -500,13 +499,13 @@ fn sample_linear_scalar(
                     ((u32::from(ta) * w0 + u32::from(ba) * w1 + 16384) >> 15) as u16,
                 ]
             };
-            if ch == prev_in {
-                *px = prev_out;
-            } else {
-                let enc = encode_px(ch);
-                prev_in = ch;
-                prev_out = enc;
-                *px = enc;
+            match prev {
+                Some((pin, pout)) if ch == pin => *px = pout,
+                _ => {
+                    let enc = encode_px(ch);
+                    prev = Some((ch, enc));
+                    *px = enc;
+                }
             }
         }
     }
@@ -1051,6 +1050,11 @@ mod tests {
         let white = [255u8, 255, 255, 255].repeat(512 * 512);
         let one = resize(&white, 512, 512, 1, 1);
         assert_eq!(one, [255, 255, 255, 255]);
+        // Direct scalar check for opaque white (`[u16::MAX; 4]`) on row start.
+        assert_eq!(
+            sample_linear_scalar(&[[u16::MAX; 4]; 2], 2, 1, 2, 1),
+            [255, 255, 255, 255, 255, 255, 255, 255]
+        );
     }
 
     #[test]
