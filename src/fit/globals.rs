@@ -99,15 +99,20 @@ fn outward(y: f32, top: bool) -> f32 {
 }
 
 impl Style {
-    /// The style at `scale` pixels per font unit: each zone's reference
-    /// rounded to a whole pixel, and its overshoot on the same pixel while
-    /// the zone is under 3/4 pixel tall, else the zone's height rounded
+    /// The style at `scale` pixels per font unit: while a zone is under 3/4
+    /// pixel tall, each non-zero zone's optical midpoint rounds to a whole
+    /// pixel (baseline 0 stays pinned at 0) with its overshoot on the same
+    /// pixel; otherwise its reference rounds and the zone's height rounds
     /// from it. O(z) for z zones.
     pub fn scaled(&self, scale: f32) -> ScaledStyle {
         let mut zones = [Vec::new(), Vec::new()];
         for zone in &self.zones {
-            let fitted_reference = round(zone.reference * scale);
             let height = (zone.overshoot - zone.reference) * scale;
+            let fitted_reference = if height.abs() < 0.75 && zone.reference != 0.0 {
+                round(0.5 * (zone.reference + zone.overshoot) * scale)
+            } else {
+                round(zone.reference * scale)
+            };
             let fitted_overshoot = if height.abs() < 0.75 {
                 fitted_reference
             } else {

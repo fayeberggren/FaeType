@@ -54,8 +54,9 @@ use super::hinted;
 use super::points::{Point, Points};
 use super::segments::{self, FLAT_SLOPE, NO_CURVE, NONE, Segment};
 use super::{
-    DpScratch, LAMBDA_G, StemSpec, on_grid, pinned_du, place_free_unary, place_from, round,
-    solve_chain_dp_cold, solve_dag_cold, stem_width_single, within_a_pixel,
+    DpScratch, LAMBDA_G, StemSpec, on_grid, pinned_du, place_both_blue, place_free_unary,
+    place_from, round, row_contrast_cost, solve_chain_dp_cold, solve_dag_cold, stem_width_single,
+    within_a_pixel,
 };
 
 /// How many neighbours in order of position a link search examines on
@@ -189,13 +190,16 @@ fn total_key(value: f32) -> u32 {
     }
 }
 
-/// Sorts `segments` into `order` and finds each one's best opposite one
-/// across ink, more than `level` font units away: the least distance plus
-/// penalty for a short overlap. O(s log s), each segment against at most
-/// [`LINK_CANDIDATES`] before it.
+/// Sorts `segments` into `order` (packing `segment.top` into bit 0 so bottom
+/// and top candidates are filtered before indexing `segments`) and finds each
+/// one's best opposite one across ink, more than `level` font units away: the
+/// least distance plus penalty for a short overlap. O(s log s), each segment
+/// against at most [`LINK_CANDIDATES`] before it.
 fn link(units_per_em: f32, level: f32, segments: &mut [Segment], order: &mut Vec<u64>) {
     order.clear();
-    let key = |(index, segment): (u64, &Segment)| u64::from(total_key(segment.pos)) << 32 | index;
+    let key = |(index, segment): (u64, &Segment)| {
+        u64::from(total_key(segment.pos)) << 32 | (index << 1) | u64::from(segment.top)
+    };
     order.extend((0..).zip(&*segments).map(key));
     order.sort_unstable();
     // The least overlap, and the penalty's numerator.
@@ -203,19 +207,27 @@ fn link(units_per_em: f32, level: f32, segments: &mut [Segment], order: &mut Vec
     let (least, penalty) = ((8.0 * unit).max(f32::MIN_POSITIVE), 3000.0 * unit * unit);
     // Ink lies above a bottom and below its partner, a top after it.
     for at in 0..order.len() {
-        let index = order[at] as u32;
-        let high = segments[index as usize];
-        if !high.top {
+        let raw_key = order[at];
+        if (raw_key & 1) == 0 {
             continue;
         }
+        let index = (raw_key as u32) >> 1;
+        let (high_pos, high_min, high_max) = {
+            let h = &segments[index as usize];
+            (h.pos, h.min, h.max)
+        };
         let (mut best, mut score) = (NONE, f32::MAX);
         for &key in order[at.saturating_sub(LINK_CANDIDATES)..at].iter().rev() {
-            let low = &mut segments[key as u32 as usize];
-            let distance = high.pos - low.pos;
-            if low.top || distance < level || distance >= score && distance >= low.score {
+            if (key & 1) != 0 {
                 continue;
             }
-            let overlap = high.max.min(low.max) - high.min.max(low.min);
+            let low_idx = (key as u32) >> 1;
+            let low = &mut segments[low_idx as usize];
+            let distance = high_pos - low.pos;
+            if distance < level || distance >= score && distance >= low.score {
+                continue;
+            }
+            let overlap = high_max.min(low.max) - high_min.max(low.min);
             if overlap >= least {
                 if (score - distance) * overlap <= penalty
                     && (low.score - distance) * overlap <= penalty
@@ -224,7 +236,7 @@ fn link(units_per_em: f32, level: f32, segments: &mut [Segment], order: &mut Vec
                 }
                 let this = distance + penalty / overlap;
                 if this < score {
-                    (best, score) = (key as u32, this);
+                    (best, score) = (low_idx, this);
                 }
                 if this < low.score {
                     (low.best, low.score) = (index, this);
@@ -259,7 +271,7 @@ fn group(threshold: f32, scratch: &mut Scratch) {
     // The last bottom edge and the last top one, and where they start.
     let (mut open, mut start) = ([NONE; 2], [f32::NAN; 2]);
     for &key in &*order {
-        let segment = &mut segments[key as u32 as usize];
+        let segment = &mut segments[((key as u32) >> 1) as usize];
         let side = usize::from(segment.top);
         if segment.pos - start[side] <= threshold {
             let edge = &mut edges[open[side] as usize];
@@ -341,7 +353,7 @@ fn place(scratch: &mut Scratch, standard: Option<f32>) {
     } = scratch;
     stems.clear();
     let mut has_prev = false;
-    let (mut prev_lo, mut prev_hi, mut prev_fhi) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut prev_lo, mut prev_hi, mut prev_flo, mut prev_fhi) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut conflict = false;
     let mut total_g = 0.0f32;
     let mut min_du = f32::INFINITY;
@@ -359,11 +371,15 @@ fn place(scratch: &mut Scratch, standard: Option<f32>) {
                             conflict = true;
                         } else {
                             let dg = g_fit - g_raw;
-                            total_g += LAMBDA_G * dg * dg;
+                            total_g += LAMBDA_G * dg * dg
+                                + row_contrast_cost(
+                                    g_raw, g_fit, prev_flo, prev_fhi, e.fitted, e.fitted,
+                                );
                         }
                     }
                 }
-                (has_prev, prev_lo, prev_hi, prev_fhi) = (true, e.original, e.original, e.fitted);
+                (has_prev, prev_lo, prev_hi, prev_flo, prev_fhi) =
+                    (true, e.original, e.original, e.fitted, e.fitted);
             }
             continue;
         }
@@ -383,22 +399,16 @@ fn place(scratch: &mut Scratch, standard: Option<f32>) {
         };
         let ((fl, fh), du) = match (lo.blue, hi.blue) {
             (true, true) => {
-                let span = hi.fitted - lo.fitted;
-                if span >= (if raw_w >= 1.0 { 1.0 } else { raw_w }) - 1e-3 {
-                    ((lo.fitted, hi.fitted), f32::INFINITY)
-                } else if let Some(fl) = place_from(hi.fitted, lo.original, w, false) {
-                    (
-                        (fl, hi.fitted),
-                        pinned_du(lo.original, hi.original, w, fl, hi.fitted, false),
-                    )
-                } else if let Some(fh) = place_from(lo.fitted, hi.original, w, true) {
-                    (
-                        (lo.fitted, fh),
-                        pinned_du(lo.original, hi.original, w, lo.fitted, fh, true),
-                    )
-                } else {
-                    place_free_unary(lo.original, hi.original, w, is_int)
-                }
+                let (pair, du, _, _) = place_both_blue(
+                    lo.original,
+                    hi.original,
+                    raw_w,
+                    w,
+                    is_int,
+                    lo.fitted,
+                    hi.fitted,
+                );
+                (pair, du)
             }
             (true, false) => place_from(lo.fitted, hi.original, w, true).map_or_else(
                 || place_free_unary(lo.original, hi.original, w, is_int),
@@ -440,11 +450,12 @@ fn place(scratch: &mut Scratch, standard: Option<f32>) {
                     conflict = true;
                 } else {
                     let dg = g_fit - g_raw;
-                    total_g += LAMBDA_G * dg * dg;
+                    total_g += LAMBDA_G * dg * dg
+                        + row_contrast_cost(g_raw, g_fit, prev_flo, prev_fhi, fl, fh);
                 }
             }
         }
-        (has_prev, prev_lo, prev_hi, prev_fhi) = (true, lo.original, hi.original, fh);
+        (has_prev, prev_lo, prev_hi, prev_flo, prev_fhi) = (true, lo.original, hi.original, fl, fh);
     }
     if conflict || (total_g > 0.0 && total_g >= min_du - 1e-5) {
         resolve_dp_cold(edges, sorted, standard, dp);
@@ -524,7 +535,7 @@ fn resolve_dp_cold(edges: &mut [Edge], sorted: &[u32], standard: Option<f32>, dp
         if raw_w <= 0.0 {
             continue;
         }
-        let (w, _) = if on_grid(lo.original) && on_grid(hi.original) && raw_w >= 0.5 {
+        let (w, is_int) = if on_grid(lo.original) && on_grid(hi.original) && raw_w >= 0.5 {
             (round(raw_w), true)
         } else {
             stem_width_single(raw_w, standard)
@@ -532,15 +543,22 @@ fn resolve_dp_cold(edges: &mut [Edge], sorted: &[u32], standard: Option<f32>, dp
         let (mut pinned, mut bl, mut bh) = (None, None, None);
         match (lo.blue, hi.blue) {
             (true, true) => {
-                let span = hi.fitted - lo.fitted;
-                if span >= (if raw_w >= 1.0 { 1.0 } else { raw_w }) - 1e-3 {
-                    pinned = Some((lo.fitted, hi.fitted));
-                } else if let Some(fl) = place_from(hi.fitted, lo.original, w, false) {
-                    pinned = Some((fl, hi.fitted));
-                    bh = Some(hi.fitted);
-                } else if let Some(fh) = place_from(lo.fitted, hi.original, w, true) {
-                    pinned = Some((lo.fitted, fh));
-                    bl = Some(lo.fitted);
+                let (pair, _, b_lo, b_hi) = place_both_blue(
+                    lo.original,
+                    hi.original,
+                    raw_w,
+                    w,
+                    is_int,
+                    lo.fitted,
+                    hi.fitted,
+                );
+                if b_lo.is_some()
+                    || b_hi.is_some()
+                    || super::both_blue_fits(raw_w, w, hi.fitted - lo.fitted)
+                {
+                    pinned = Some(pair);
+                    bl = b_lo;
+                    bh = b_hi;
                 }
             }
             (true, false) => {

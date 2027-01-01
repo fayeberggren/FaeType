@@ -145,10 +145,11 @@ impl Blues {
     /// Where a stem edge at `edge` font units lands at `scale` pixels per
     /// font unit when an alignment zone of its side (`top` for a stem's
     /// upper edge) holds it within `BlueFuzz`, in pixels: below
-    /// `BlueScale`'s size, the zone's flat position rounded, which
-    /// suppresses overshoot; above it, an edge `BlueShift` units or half a
-    /// pixel or more past the flat position keeps an overshoot of at least
-    /// a pixel. `None` outside every zone. O(z).
+    /// `BlueScale`'s size, the zone's optical midpoint rounded (baseline 0
+    /// stays pinned at 0), which suppresses overshoot; above it, an edge
+    /// `BlueShift` units or half a pixel or more past the flat position keeps
+    /// an overshoot of at least a pixel. `None` outside every zone. O(z).
+    #[inline(always)]
     pub fn place(&self, edge: f32, top: bool, scale: f32) -> Option<f32> {
         let mut found = None;
         for zone in &self.zones {
@@ -161,13 +162,21 @@ impl Blues {
             }
         }
         let zone = found?;
+        if scale < self.scale {
+            let target = if zone.flat() != 0.0 {
+                0.5 * (zone.low + zone.high)
+            } else {
+                0.0
+            };
+            return Some(round(target * scale));
+        }
         let flat = round(zone.flat() * scale);
         let past = if top {
             edge - zone.flat()
         } else {
             zone.flat() - edge
         };
-        if scale < self.scale || past <= 0.0 || (past < self.shift && past * scale < 0.5) {
+        if past <= 0.0 || (past < self.shift && past * scale < 0.5) {
             return Some(flat);
         }
         let overshoot = round(past * scale).max(1.0);

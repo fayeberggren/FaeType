@@ -15,8 +15,9 @@ use super::super::outline::{Command, Hints, MAX_STEMS};
 use super::blues::Blues;
 use super::points::ys;
 use super::{
-    DpScratch, LAMBDA_G, StemSpec, on_grid, pair_cost, pinned_du, place_free_unary, place_from,
-    round, solve_chain_dp_cold, solve_dag_cold, stem_width_snaps, within_a_pixel,
+    DpScratch, LAMBDA_G, StemSpec, both_blue_fits, on_grid, pair_cost, pinned_du, place_both_blue,
+    place_free_unary, place_from, round, row_contrast_cost, solve_chain_dp_cold, solve_dag_cold,
+    stem_width_snaps, within_a_pixel,
 };
 
 /// One fitted stem edge: before and after fitting in font units, and its
@@ -39,7 +40,7 @@ pub struct Scratch {
     mask_cache: Vec<(u128, u32, u32)>,
     dp: DpScratch,
     h_idx: Vec<usize>,
-    placed_info: Vec<(f32, f32, f32, u64)>,
+    placed_info: Vec<(f32, f32, f32, f32, u64)>,
     mask_bits: Vec<u128>,
 }
 
@@ -166,8 +167,8 @@ fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool
             if !is_fixed(&specs[j]) {
                 return false;
             }
-            let (p_hi, p_fhi) = (specs[j].high, specs[j].pinned.unwrap().1);
-            best_cost += pair_cost(p_hi, s.low, p_fhi, bfl);
+            let (p_flo, p_fhi) = specs[j].pinned.unwrap();
+            best_cost += pair_cost(specs[j].high, s.low, p_flo, p_fhi, bfl, bfh);
         }
         let i_bit = 1u64 << i;
         for m in (i + 1)..k {
@@ -177,8 +178,8 @@ fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool
             if !is_fixed(&specs[m]) {
                 return false;
             }
-            let (p_lo, p_flo) = (specs[m].low, specs[m].pinned.unwrap().0);
-            best_cost += pair_cost(s.high, p_lo, bfh, p_flo);
+            let (p_flo, p_fhi) = specs[m].pinned.unwrap();
+            best_cost += pair_cost(s.high, specs[m].low, bfl, bfh, p_flo, p_fhi);
         }
         let cands = [
             (lf, lf + s.width),
@@ -201,13 +202,18 @@ fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool
             while bm != 0 {
                 let j = bm.trailing_zeros() as usize;
                 bm &= bm - 1;
-                cost += pair_cost(specs[j].high, s.low, specs[j].pinned.unwrap().1, fl);
+                let (p_flo, p_fhi) = specs[j].pinned.unwrap();
+                cost += pair_cost(specs[j].high, s.low, p_flo, p_fhi, fl, fh);
+            }
+            if cost > best_cost + 1e-6 {
+                continue;
             }
             for m in (i + 1)..k {
                 if (below_bits[m] & i_bit) == 0 {
                     continue;
                 }
-                cost += pair_cost(s.high, specs[m].low, fh, specs[m].pinned.unwrap().0);
+                let (p_flo, p_fhi) = specs[m].pinned.unwrap();
+                cost += pair_cost(s.high, specs[m].low, fl, fh, p_flo, p_fhi);
             }
             if cost <= best_cost + 1e-6 {
                 return false;
@@ -325,6 +331,71 @@ fn resolve_hints_dp_cold(
     }
 }
 
+/// Updates the fast-path optimality certificate against the previously placed
+/// co-active stem(s) (or single preceding stem without masks). O(1) without
+/// masks; O(m) for m placed stems with masks.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn check_prev(
+    has_masks: bool,
+    lo: f32,
+    fl: f32,
+    fh: f32,
+    my_mask: u64,
+    placed_info: &[(f32, f32, f32, f32, u64)],
+    has_prev: &mut bool,
+    prev_lo: &mut f32,
+    prev_hi: &mut f32,
+    prev_flo: &mut f32,
+    prev_fhi: &mut f32,
+    conflict: &mut bool,
+    total_g: &mut f32,
+) {
+    if !has_masks {
+        if *has_prev {
+            let g_raw = lo - *prev_hi;
+            if lo < *prev_lo || lo <= *prev_hi + 1.0 / 1024.0 {
+                *conflict = true;
+            } else if g_raw > 1.0 / 1024.0 {
+                let g_fit = fl - *prev_fhi;
+                if g_fit < g_raw.min(0.5) {
+                    *conflict = true;
+                } else {
+                    let dg = g_fit - g_raw;
+                    *total_g += LAMBDA_G * dg * dg
+                        + row_contrast_cost(g_raw, g_fit, *prev_flo, *prev_fhi, fl, fh);
+                }
+            }
+        }
+        *has_prev = true;
+        *prev_lo = lo;
+    } else {
+        let mut uncovered = my_mask;
+        for &(p_lo, p_hi, p_flo, p_fhi, p_mask) in placed_info.iter().rev() {
+            if (uncovered & p_mask) == 0 {
+                continue;
+            }
+            uncovered &= !p_mask;
+            let g_raw = lo - p_hi;
+            if lo < p_lo || lo <= p_hi + 1.0 / 1024.0 {
+                *conflict = true;
+            } else if g_raw > 1.0 / 1024.0 {
+                let g_fit = fl - p_fhi;
+                if g_fit < g_raw.min(0.5) {
+                    *conflict = true;
+                } else {
+                    let dg = g_fit - g_raw;
+                    *total_g +=
+                        LAMBDA_G * dg * dg + row_contrast_cost(g_raw, g_fit, p_flo, p_fhi, fl, fh);
+                }
+            }
+            if uncovered == 0 || *conflict {
+                break;
+            }
+        }
+    }
+}
+
 /// Fits `commands` by the horizontal stems of `hints` against `blues`
 /// (including `StdHW`/`StemSnapH`) at `scale` pixels per font unit, and
 /// rewrites those stems at their fitted positions, pushing each fitted
@@ -359,61 +430,8 @@ pub fn fit(
     let mut total_g = 0.0f32;
     let mut min_du = f32::INFINITY;
     let mut has_prev = false;
-    let (mut prev_lo, mut prev_hi, mut prev_fhi) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut prev_lo, mut prev_hi, mut prev_flo, mut prev_fhi) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut horiz_bits = 0u128;
-
-    let check_prev = |lo: f32,
-                      fl: f32,
-                      my_mask: u64,
-                      placed_info: &[(f32, f32, f32, u64)],
-                      has_prev: &mut bool,
-                      prev_lo: &mut f32,
-                      prev_hi: &mut f32,
-                      prev_fhi: &mut f32,
-                      conflict: &mut bool,
-                      total_g: &mut f32| {
-        if !has_masks {
-            if *has_prev {
-                let g_raw = lo - *prev_hi;
-                if lo < *prev_lo || lo <= *prev_hi + 1.0 / 1024.0 {
-                    *conflict = true;
-                } else if g_raw > 1.0 / 1024.0 {
-                    let g_fit = fl - *prev_fhi;
-                    if g_fit < g_raw.min(0.5) {
-                        *conflict = true;
-                    } else {
-                        let dg = g_fit - g_raw;
-                        *total_g += LAMBDA_G * dg * dg;
-                    }
-                }
-            }
-            *has_prev = true;
-            *prev_lo = lo;
-        } else {
-            let mut uncovered = my_mask;
-            for &(p_lo, p_hi, p_fhi, p_mask) in placed_info.iter().rev() {
-                if (uncovered & p_mask) == 0 {
-                    continue;
-                }
-                uncovered &= !p_mask;
-                let g_raw = lo - p_hi;
-                if lo < p_lo || lo <= p_hi + 1.0 / 1024.0 {
-                    *conflict = true;
-                } else if g_raw > 1.0 / 1024.0 {
-                    let g_fit = fl - p_fhi;
-                    if g_fit < g_raw.min(0.5) {
-                        *conflict = true;
-                    } else {
-                        let dg = g_fit - g_raw;
-                        *total_g += LAMBDA_G * dg * dg;
-                    }
-                }
-                if uncovered == 0 || *conflict {
-                    break;
-                }
-            }
-        }
-    };
 
     for (index, stem) in hints.stems.iter().enumerate().take(MAX_STEMS) {
         if !stem.horizontal {
@@ -438,22 +456,25 @@ pub fn fit(
             let my_mask = stem_mask_bits(&scratch.mask_bits, pre_mask, index);
             if !conflict {
                 check_prev(
+                    has_masks,
                     at,
+                    fitted,
                     fitted,
                     my_mask,
                     &scratch.placed_info,
                     &mut has_prev,
                     &mut prev_lo,
                     &mut prev_hi,
+                    &mut prev_flo,
                     &mut prev_fhi,
                     &mut conflict,
                     &mut total_g,
                 );
             }
             if has_masks {
-                scratch.placed_info.push((at, at, fitted, my_mask));
+                scratch.placed_info.push((at, at, fitted, fitted, my_mask));
             } else {
-                (prev_hi, prev_fhi) = (at, fitted);
+                (prev_hi, prev_flo, prev_fhi) = (at, fitted, fitted);
             }
             scratch.h_idx.push(index);
             scratch.dp.masks.push(my_mask);
@@ -486,22 +507,25 @@ pub fn fit(
                 let my_mask = stem_mask_bits(&scratch.mask_bits, pre_mask, index);
                 if !conflict {
                     check_prev(
+                        has_masks,
                         lo,
+                        fitted,
                         fitted,
                         my_mask,
                         &scratch.placed_info,
                         &mut has_prev,
                         &mut prev_lo,
                         &mut prev_hi,
+                        &mut prev_flo,
                         &mut prev_fhi,
                         &mut conflict,
                         &mut total_g,
                     );
                 }
                 if has_masks {
-                    scratch.placed_info.push((lo, lo, fitted, my_mask));
+                    scratch.placed_info.push((lo, lo, fitted, fitted, my_mask));
                 } else {
-                    (prev_hi, prev_fhi) = (lo, fitted);
+                    (prev_hi, prev_flo, prev_fhi) = (lo, fitted, fitted);
                 }
                 scratch.h_idx.push(index);
                 scratch.dp.masks.push(my_mask);
@@ -544,16 +568,22 @@ pub fn fit(
                     .map(|t| within_a_pixel(t, hi))
             };
             let (mut pinned, mut bl, mut bh) = (None, None, None);
-            let ((mut fl, mut fh), mut du) = if let Some(b) = lo_blue.and_then(|b| {
-                if let Some(t) = hi_blue.filter(|&t| t - b >= 1.0 - 1e-3) {
-                    return Some((b, t, true));
+            let ((mut fl, mut fh), mut du) = if let (Some(b), Some(t)) = (lo_blue, hi_blue) {
+                let (pair, du, b_lo, b_hi) = place_both_blue(lo, hi, raw_w, w, is_int, b, t);
+                let both_pinned = b_lo.is_none() && b_hi.is_none() && du.is_infinite();
+                if both_pinned || b_lo.is_some() || b_hi.is_some() {
+                    pinned = Some(pair);
+                    bl = b_lo;
+                    bh = b_hi;
                 }
+                (pair, du)
+            } else if let Some(b) = lo_blue.and_then(|b| {
                 let fh = place_from(b, hi, w, true)?;
                 if !on_grid(fh)
                     && let Some(t) = blues
                         .place(fh * inv_scale, true, scale)
                         .map(|t| within_a_pixel(t, hi))
-                        .filter(|&t| t - b >= 1.0 - 1e-3)
+                        .filter(|&t| both_blue_fits(raw_w, w, t - b))
                 {
                     return Some((b, t, true));
                 }
@@ -575,7 +605,7 @@ pub fn fit(
                     && let Some(b) = blues
                         .place(fl * inv_scale, false, scale)
                         .map(|b| within_a_pixel(b, lo))
-                        .filter(|&b| t - b >= 1.0 - 1e-3)
+                        .filter(|&b| both_blue_fits(raw_w, w, t - b))
                 {
                     return Some((b, t, true));
                 }
@@ -638,22 +668,25 @@ pub fn fit(
             let my_mask = stem_mask_bits(&scratch.mask_bits, pre_mask, index);
             if !conflict {
                 check_prev(
+                    has_masks,
                     lo,
                     fl,
+                    fh,
                     my_mask,
                     &scratch.placed_info,
                     &mut has_prev,
                     &mut prev_lo,
                     &mut prev_hi,
+                    &mut prev_flo,
                     &mut prev_fhi,
                     &mut conflict,
                     &mut total_g,
                 );
             }
             if has_masks {
-                scratch.placed_info.push((lo, hi, fh, my_mask));
+                scratch.placed_info.push((lo, hi, fl, fh, my_mask));
             } else {
-                (prev_hi, prev_fhi) = (hi, fh);
+                (prev_hi, prev_flo, prev_fhi) = (hi, fl, fh);
             }
             scratch.h_idx.push(index);
             scratch.dp.masks.push(my_mask);
@@ -1225,7 +1258,7 @@ mod tests {
         use crate::tables::cff::HintValues;
 
         let values = HintValues {
-            blue_values: vec![0.0, 10.0, 140.0, 160.0],
+            blue_values: vec![0.0, 10.0, 100.0, 120.0],
             other_blues: Vec::new(),
             blue_scale: Some(0.039625),
             blue_shift: Some(7.0),
@@ -1234,18 +1267,18 @@ mod tests {
             stem_snap_h: Vec::new(),
         };
         let blues = Blues::new(&values, 1000.0);
-        // Scale 0.01: stem [5, 145] -> [0.05, 1.45] px (width 1.40 px, > 1 px),
-        // bottom hits zone 0 (0 px), top hits zone 140 (1.0 or 2.0 px).
-        // Second stem [160, 260] -> [1.60, 2.60] presses against its top.
+        // Scale 0.01: stem [5, 105] -> [0.05, 1.05] px (width 1.00 px),
+        // bottom hits zone 0 (0 px), top hits zone 100 (1.0 px), spanning 1.0 px.
+        // Second stem [120, 220] -> [1.20, 2.20] presses against its top.
         let mut hints = Hints {
             stems: vec![
                 Stem {
                     position: 5.0,
-                    width: 140.0,
+                    width: 100.0,
                     horizontal: true,
                 },
                 Stem {
-                    position: 160.0,
+                    position: 120.0,
                     width: 100.0,
                     horizontal: true,
                 },
@@ -1254,8 +1287,8 @@ mod tests {
         };
         let mut cmds = vec![
             Command::Move([0.0, 5.0]),
-            Command::Line([100.0, 145.0]),
-            Command::Line([100.0, 260.0]),
+            Command::Line([100.0, 105.0]),
+            Command::Line([100.0, 220.0]),
             Command::Close,
         ];
         let mut scratch = Scratch::default();
@@ -1334,5 +1367,108 @@ mod tests {
         assert_eq!(y_of(&cmds[0]), y_of(&cmds[2]), "contour 1 tore on close");
         assert_eq!(y_of(&cmds[4]), 50.0, "contour 2 inherited stale move y");
         assert_eq!(y_of(&cmds[4]), y_of(&cmds[6]), "contour 2 tore on close");
+    }
+
+    #[test]
+    fn fast_path_certificate_matches_dp_with_row_contrast_cost() {
+        use crate::outline::Stem;
+        use crate::tables::cff::HintValues;
+
+        let run_case = |stems: &[Stem], blues: &Blues| {
+            let mut hints = Hints {
+                stems: stems.to_vec(),
+                masks: Vec::new(),
+            };
+            let mut cmds = vec![
+                Command::Move([0.0, 0.0]),
+                Command::Line([100.0, 0.0]),
+                Command::Line([100.0, 300.0]),
+                Command::Close,
+            ];
+            let mut scratch = Scratch::default();
+            let mut out_stems = Vec::new();
+            assert!(fit(
+                &mut cmds,
+                &mut hints,
+                blues,
+                0.01,
+                &mut scratch,
+                &mut out_stems
+            ));
+            let mut dp = DpScratch {
+                specs: scratch.dp.specs.clone(),
+                order: (0..stems.len()).collect(),
+                ..DpScratch::default()
+            };
+            solve_chain_dp_cold(&mut dp);
+            let got: Vec<(f32, f32)> = hints
+                .stems
+                .iter()
+                .map(|s| (s.position * 0.01, (s.position + s.width) * 0.01))
+                .collect();
+            (got, dp.solved, scratch.dp.solved.len())
+        };
+        // Case A: 0 < row_contrast_cost < min_du (fast path skips cold DP and matches it).
+        let blues_a = Blues::new(
+            &HintValues {
+                blue_values: vec![-10.0, 0.0, 100.0, 110.0],
+                other_blues: Vec::new(),
+                blue_scale: Some(0.039625),
+                blue_shift: Some(7.0),
+                blue_fuzz: Some(1.0),
+                std_hw: None,
+                stem_snap_h: Vec::new(),
+            },
+            1000.0,
+        );
+        let stems_a = [
+            Stem {
+                position: 0.0,
+                width: 100.0,
+                horizontal: true,
+            },
+            Stem {
+                position: 162.0,
+                width: 38.0,
+                horizontal: true,
+            },
+        ];
+        let (got_a, dp_a, dp_len_a) = run_case(&stems_a, &blues_a);
+        assert_eq!(dp_len_a, 0, "Case A should stay on the fast path");
+        for (g, d) in got_a.iter().zip(&dp_a) {
+            assert!(
+                (g.0 - d.0).abs() < 1e-4 && (g.1 - d.1).abs() < 1e-4,
+                "{g:?} vs {d:?}"
+            );
+        }
+        // Case B: row_contrast_cost pushes total_g >= min_du (cold DP runs and moves stem 1).
+        let stems_b = [
+            Stem {
+                position: 102.0,
+                width: 40.0,
+                horizontal: true,
+            },
+            Stem {
+                position: 168.0,
+                width: 30.0,
+                horizontal: true,
+            },
+        ];
+        let (got_b, dp_b, dp_len_b) = run_case(&stems_b, &Blues::default());
+        assert_eq!(
+            dp_len_b, 2,
+            "Case B should trigger cold DP via row contrast"
+        );
+        for (g, d) in got_b.iter().zip(&dp_b) {
+            assert!(
+                (g.0 - d.0).abs() < 1e-4 && (g.1 - d.1).abs() < 1e-4,
+                "{g:?} vs {d:?}"
+            );
+        }
+        assert!(
+            (got_b[1].0 - 2.0).abs() < 1e-4 && (got_b[1].1 - 2.3).abs() < 1e-4,
+            "expected stem 1 separated to (2.0, 2.3), got {:?}",
+            got_b[1]
+        );
     }
 }
