@@ -284,13 +284,15 @@ impl<'a> MathTable<'a> {
             0
         };
         let info = subtable(data, 6);
-        let indexed = |at: usize| info.and_then(|info| Indexed::new(info, at));
+        let indexed = |at: usize, record_size: usize| {
+            info.and_then(|info| Indexed::new(info, at, record_size))
+        };
         MathTable {
             constants: subtable(data, 4),
-            italics: indexed(0),
-            accents: indexed(2),
+            italics: indexed(0, 4),
+            accents: indexed(2, 4),
             extended: info.and_then(|info| subtable(info, 4)),
-            kerns: indexed(6),
+            kerns: indexed(6, 8),
             variants: subtable(data, 8),
             scale: Scale {
                 factor: size / f32::from(upem),
@@ -421,11 +423,13 @@ struct Indexed<'a> {
 impl<'a> Indexed<'a> {
     /// The table at the 16-bit offset at `at` of `parent`, `None` when it,
     /// its coverage, or its count is absent, or its coverage format is
-    /// invalid or truncated. O(1).
-    fn new(parent: &'a [u8], at: usize) -> Option<Indexed<'a>> {
+    /// invalid or truncated. `count` is clamped to the number of whole
+    /// `record_size`-byte records present in `table`. O(1).
+    fn new(parent: &'a [u8], at: usize, record_size: usize) -> Option<Indexed<'a>> {
         let table = subtable(parent, at)?;
         let coverage = subtable(table, 0)?;
-        let count = word(table, 2)?;
+        let avail = table.len().saturating_sub(4) / record_size;
+        let count = word(table, 2)?.min(avail.min(usize::from(u16::MAX)) as u16);
         let covered = usize::from(word(coverage, 2)?);
         let valid = match word(coverage, 0)? {
             1 => coverage.len() >= 4 + 2 * covered,
@@ -2157,6 +2161,18 @@ mod tests {
         let tk_info = trunc_kern_face.math(1000.0).unwrap().glyph_info();
         assert!(tk_info.kern(2, Corner::TopRight).is_none());
         assert_eq!(tk_info.kern_at(2, Corner::TopRight, 10.0), 0.0);
+        // Truncated MathTopAccentAttachment falls back to advance / 2.0 rather
+        // than returning 0.0 (coverage index 2 exceeds the 2 records that fit).
+        let mut trunc_accent = Bytes::default();
+        trunc_accent.u16(0).u16(5);
+        let trunc_accent = parent(trunc_accent.0, vec![(0, coverage1(&[0, 1, 2]))]);
+        let trunc_accent_face = instance(math(
+            None,
+            Some(parent(vec![0; 8], vec![(2, trunc_accent)])),
+            None,
+        ));
+        let ta_info = trunc_accent_face.math(1000.0).unwrap().glyph_info();
+        assert_eq!(ta_info.top_accent_attachment(2, 500.0), 250.0);
         let mut trunc_parts = Bytes::default();
         trunc_parts.i16(0).u16(0).u16(50);
         let trunc_parts = parent(vec![0, 0, 0, 0], vec![(0, trunc_parts.0)]);
