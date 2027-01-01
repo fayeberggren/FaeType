@@ -15,8 +15,8 @@ use super::super::outline::{Command, Hints, MAX_STEMS};
 use super::blues::Blues;
 use super::points::ys;
 use super::{
-    DpScratch, LAMBDA_G, StemSpec, on_grid, pinned_du, place_free_unary, place_from, round,
-    solve_chain_dp_cold, solve_dag_cold, stem_width_snaps, within_a_pixel,
+    DpScratch, LAMBDA_G, StemSpec, on_grid, pair_cost, pinned_du, place_free_unary, place_from,
+    round, solve_chain_dp_cold, solve_dag_cold, stem_width_snaps, within_a_pixel,
 };
 
 /// One fitted stem edge: before and after fitting in font units, and its
@@ -31,26 +31,175 @@ struct Edge {
 #[derive(Debug, Default)]
 pub struct Scratch {
     edges: Vec<Edge>,
-    active: Vec<(f32, f32)>,
+    /// Packed `(original, fitted, interval_slope)` entries for each distinct
+    /// horizontal `hintmask` seen in the current glyph.
+    active: Vec<(f32, f32, f32)>,
+    /// Cached `(horiz_mask, start, end)` slices into `active` so repeated
+    /// horizontal masks are built at most once per glyph.
+    mask_cache: Vec<(u128, u32, u32)>,
     dp: DpScratch,
     h_idx: Vec<usize>,
     placed_info: Vec<(f32, f32, f32, u64)>,
+    mask_bits: Vec<u128>,
+}
+
+/// Packs a 96-stem `hintmask` byte array into the top 96 bits of a `u128` so
+/// stem `si` (`si < 96`) is bit `127 - si`. O(1).
+#[inline(always)]
+fn mask_to_u128(m: &[u8; MAX_STEMS / 8]) -> u128 {
+    const { assert!(MAX_STEMS / 8 == 12) };
+    u128::from_be_bytes([
+        m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], 0, 0, 0, 0,
+    ])
 }
 
 /// Bitset of which of the first 64 mask intervals (bit 0 = before first mask,
-/// bits 1..=63 = `hints.masks[0..63]`) activate stem `si`. O(m) for m ≤ 63.
+/// bits 1..=63 = `mask_bits[0..63]`) activate stem `si`. Hoists the bit probe
+/// outside the loop so `x86-64-v2` never executes variable 128-bit shifts per
+/// mask. O(m) for m ≤ 63.
 #[inline(always)]
-fn stem_mask_bits(hints: &Hints, si: usize) -> u64 {
-    if hints.masks.is_empty() {
+fn stem_mask_bits(mask_bits: &[u128], pre_mask: bool, si: usize) -> u64 {
+    if mask_bits.is_empty() {
         return 1;
     }
-    let mut bits = if hints.masks[0].0 > 0 { 1u64 } else { 0u64 };
-    for (mi, &(_, m)) in hints.masks.iter().enumerate().take(63) {
-        if m[si / 8] & (0x80 >> (si % 8)) != 0 {
-            bits |= 1u64 << (mi + 1);
+    let mut bits = u64::from(pre_mask);
+    if si < 64 {
+        let probe = 1u64 << (63 - si);
+        for (mi, &mb) in mask_bits.iter().enumerate().take(63) {
+            if ((mb >> 64) as u64) & probe != 0 {
+                bits |= 1u64 << (mi + 1);
+            }
+        }
+    } else {
+        let probe = 1u64 << (127 - si);
+        for (mi, &mb) in mask_bits.iter().enumerate().take(63) {
+            if (mb as u64) & probe != 0 {
+                bits |= 1u64 << (mi + 1);
+            }
         }
     }
     bits
+}
+
+/// Exact decoupled certificate for sorted stems where `total_g >= min_du`
+/// only because of non-collapsing gaps against fixed (`pinned`, unrelaxable)
+/// neighbours. Returns `true` only when every free stem has `width < 1.0`,
+/// shares no co-active edge with another free stem, and its unary optimum
+/// strictly beats every alternative candidate under exact incident `pair_cost`.
+/// O(k²).
+#[inline(always)]
+fn decoupled_cert_ok(specs: &[StemSpec], masks: &[u64], has_masks: bool) -> bool {
+    let k = specs.len();
+    if k == 0 || k > 64 || (k > 1 && !specs.windows(2).all(|w| w[0].low <= w[1].low)) {
+        return false;
+    }
+    let is_fixed = |s: &StemSpec| {
+        matches!(
+            s.pinned,
+            Some((pl, ph))
+                if !(s.raw_width > 0.0
+                    && (ph - pl) > 1.0 + 1e-4
+                    && (s.blue_low.is_some() || s.blue_high.is_some()))
+        )
+    };
+    let coactive = |a: usize, b: usize| !has_masks || (masks[a] & masks[b]) != 0;
+    for i in 0..k {
+        let s = &specs[i];
+        if is_fixed(s) {
+            continue;
+        }
+        // Handle free sub-pixel stems (width < 1.0); defer larger/relaxed stems to DP.
+        if s.pinned.is_some() || s.width >= 1.0 {
+            return false;
+        }
+        let ((bfl, bfh), _) = place_free_unary(s.low, s.high, s.width, false);
+        let mid = 0.5 * (s.low + s.high);
+        let u = |fl: f32, fh: f32| {
+            let d = 0.5 * (fl + fh) - mid;
+            d * d + if on_grid(fl) { 0.0 } else { 1e-5 }
+        };
+        let mut best_cost = u(bfl, bfh);
+        // Immediate co-active neighbours below and above `i` (all must be fixed).
+        let mut below = [0usize; 8];
+        let mut n_below = 0usize;
+        for j in (0..i).rev() {
+            if s.low <= specs[j].high + 1.0 / 1024.0 || !coactive(j, i) {
+                continue;
+            }
+            if (0..n_below).any(|bi| {
+                let m = below[bi];
+                specs[m].low > specs[j].high + 1.0 / 1024.0 && coactive(j, m)
+            }) {
+                continue;
+            }
+            if !is_fixed(&specs[j]) || n_below == below.len() {
+                return false;
+            }
+            below[n_below] = j;
+            n_below += 1;
+            let (p_hi, p_fhi) = (specs[j].high, specs[j].pinned.unwrap().1);
+            best_cost += pair_cost(p_hi, s.low, p_fhi, bfl);
+            if !has_masks {
+                break;
+            }
+        }
+        let mut above = [0usize; 8];
+        let mut n_above = 0usize;
+        for j in (i + 1)..k {
+            if specs[j].low <= s.high + 1.0 / 1024.0 || !coactive(i, j) {
+                continue;
+            }
+            if (0..n_above).any(|ai| {
+                let m = above[ai];
+                specs[j].low > specs[m].high + 1.0 / 1024.0 && coactive(m, j)
+            }) {
+                continue;
+            }
+            if !is_fixed(&specs[j]) || n_above == above.len() {
+                return false;
+            }
+            above[n_above] = j;
+            n_above += 1;
+            let (p_lo, p_flo) = (specs[j].low, specs[j].pinned.unwrap().0);
+            best_cost += pair_cost(s.high, p_lo, bfh, p_flo);
+            if !has_masks {
+                break;
+            }
+        }
+        let lf = s.low.floor();
+        let hf = s.high.floor();
+        if s.low - lf <= 1e-5 || s.high - hf <= 1e-5 {
+            return false;
+        }
+        let cands = [
+            (lf, lf + s.width),
+            (lf + 1.0, lf + 1.0 + s.width),
+            (hf - s.width, hf),
+            (hf + 1.0 - s.width, hf + 1.0),
+        ];
+        for (fl, fh) in cands {
+            if (fl - s.low).abs() > 1.0 + 1e-5 || (fh - s.high).abs() > 1.0 + 1e-5 {
+                continue;
+            }
+            if (fl - bfl).abs() < 1e-4 && (fh - bfh).abs() < 1e-4 {
+                continue;
+            }
+            let mut cost = u(fl, fh);
+            if cost >= best_cost {
+                continue;
+            }
+            for &j in &below[..n_below] {
+                cost += pair_cost(specs[j].high, s.low, specs[j].pinned.unwrap().1, fl);
+            }
+            for &j in &above[..n_above] {
+                cost += pair_cost(s.high, specs[j].low, fh, specs[j].pinned.unwrap().0);
+            }
+            if cost < best_cost - 1e-6 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Cold two-sided global 1D DP/DAG resolution reusing pass-1 `StemSpec`s so
@@ -67,10 +216,7 @@ fn resolve_hints_dp_cold(
     stems: &mut Vec<[f32; 2]>,
 ) {
     let Scratch {
-        edges,
-        dp,
-        h_idx,
-        ..
+        edges, dp, h_idx, ..
     } = scratch;
     let k = dp.specs.len();
     if k == 0 {
@@ -187,32 +333,47 @@ pub fn fit(
     scratch.dp.masks.clear();
     scratch.h_idx.clear();
     scratch.placed_info.clear();
+    scratch.mask_bits.clear();
+    let pre_mask = has_masks && hints.masks[0].0 > 0;
+    if has_masks {
+        scratch
+            .mask_bits
+            .extend(hints.masks.iter().map(|(_, m)| mask_to_u128(m)));
+    }
     let mut conflict = false;
     let mut total_g = 0.0f32;
     let mut min_du = f32::INFINITY;
+    let mut has_prev = false;
+    let (mut prev_lo, mut prev_hi, mut prev_fhi) = (0.0f32, 0.0f32, 0.0f32);
+    let mut horiz_bits = 0u128;
 
     let check_prev = |lo: f32,
                       fl: f32,
                       my_mask: u64,
                       placed_info: &[(f32, f32, f32, u64)],
+                      has_prev: &mut bool,
+                      prev_lo: &mut f32,
+                      prev_hi: &mut f32,
+                      prev_fhi: &mut f32,
                       conflict: &mut bool,
                       total_g: &mut f32| {
-        let Some(&(prev_lo, prev_hi, prev_fhi, _)) = placed_info.last() else {
-            return;
-        };
         if !has_masks {
-            let g_raw = lo - prev_hi;
-            if lo < prev_lo || lo <= prev_hi + 1.0 / 1024.0 {
-                *conflict = true;
-            } else if g_raw > 1.0 / 1024.0 {
-                let g_fit = fl - prev_fhi;
-                if g_fit < g_raw.min(0.5) {
+            if *has_prev {
+                let g_raw = lo - *prev_hi;
+                if lo < *prev_lo || lo <= *prev_hi + 1.0 / 1024.0 {
                     *conflict = true;
-                } else {
-                    let dg = g_fit - g_raw;
-                    *total_g += LAMBDA_G * dg * dg;
+                } else if g_raw > 1.0 / 1024.0 {
+                    let g_fit = fl - *prev_fhi;
+                    if g_fit < g_raw.min(0.5) {
+                        *conflict = true;
+                    } else {
+                        let dg = g_fit - g_raw;
+                        *total_g += LAMBDA_G * dg * dg;
+                    }
                 }
             }
+            *has_prev = true;
+            *prev_lo = lo;
         } else {
             for &(p_lo, p_hi, p_fhi, p_mask) in placed_info.iter().rev() {
                 if (my_mask & p_mask) == 0 {
@@ -239,6 +400,7 @@ pub fn fit(
         if !stem.horizontal {
             continue;
         }
+        horiz_bits |= 1u128 << (127 - index);
         if stem.width == -20.0 || stem.width == -21.0 || stem.width == 0.0 {
             let top = stem.width != -21.0;
             let orig_u = if top {
@@ -254,18 +416,26 @@ pub fn fit(
                     .place(orig_u, top, scale)
                     .map_or(round(at), |target| within_a_pixel(target, at))
             };
-            let my_mask = stem_mask_bits(hints, index);
+            let my_mask = stem_mask_bits(&scratch.mask_bits, pre_mask, index);
             if !conflict {
                 check_prev(
                     at,
                     fitted,
                     my_mask,
                     &scratch.placed_info,
+                    &mut has_prev,
+                    &mut prev_lo,
+                    &mut prev_hi,
+                    &mut prev_fhi,
                     &mut conflict,
                     &mut total_g,
                 );
             }
-            scratch.placed_info.push((at, at, fitted, my_mask));
+            if has_masks {
+                scratch.placed_info.push((at, at, fitted, my_mask));
+            } else {
+                (prev_hi, prev_fhi) = (at, fitted);
+            }
             scratch.h_idx.push(index);
             scratch.dp.masks.push(my_mask);
             scratch.dp.specs.push(StemSpec {
@@ -294,18 +464,26 @@ pub fn fit(
                         .place(orig_lo, true, scale)
                         .map_or(round(lo), |target| within_a_pixel(target, lo))
                 };
-                let my_mask = stem_mask_bits(hints, index);
+                let my_mask = stem_mask_bits(&scratch.mask_bits, pre_mask, index);
                 if !conflict {
                     check_prev(
                         lo,
                         fitted,
                         my_mask,
                         &scratch.placed_info,
+                        &mut has_prev,
+                        &mut prev_lo,
+                        &mut prev_hi,
+                        &mut prev_fhi,
                         &mut conflict,
                         &mut total_g,
                     );
                 }
-                scratch.placed_info.push((lo, lo, fitted, my_mask));
+                if has_masks {
+                    scratch.placed_info.push((lo, lo, fitted, my_mask));
+                } else {
+                    (prev_hi, prev_fhi) = (lo, fitted);
+                }
                 scratch.h_idx.push(index);
                 scratch.dp.masks.push(my_mask);
                 scratch.dp.specs.push(StemSpec {
@@ -329,34 +507,79 @@ pub fn fit(
             } else {
                 stem_width_snaps(raw_w, snaps_u, scale)
             };
-            let ze = |epx: f32, eu: f32, top: bool| {
-                if on_grid(epx) {
-                    None
-                } else {
-                    blues.place(eu, top, scale)
-                }
+            // Evaluate each endpoint's blue zone at most once per stem.
+            let lo_on = on_grid(lo);
+            let hi_on = on_grid(hi);
+            let lo_blue = if lo_on {
+                None
+            } else {
+                blues
+                    .place(orig_lo, false, scale)
+                    .map(|t| within_a_pixel(t, lo))
+            };
+            let hi_blue = if hi_on {
+                None
+            } else {
+                blues
+                    .place(orig_hi, true, scale)
+                    .map(|t| within_a_pixel(t, hi))
             };
             let (mut pinned, mut bl, mut bh) = (None, None, None);
-            let ((fl, fh), du) = if let Some(b) = ze(lo, orig_lo, false)
-                .map(|t| within_a_pixel(t, lo))
-                .and_then(|b| Some((b, place_from(b, hi, w, true)?)))
-            {
-                bl = Some(b.0);
-                pinned = Some(b);
-                (b, pinned_du(lo, hi, w, b.0, b.1, true))
-            } else if let Some(t) = ze(hi, orig_hi, true)
-                .map(|t| within_a_pixel(t, hi))
-                .and_then(|t| Some((place_from(t, lo, w, false)?, t)))
-            {
-                bh = Some(t.1);
-                pinned = Some(t);
-                (t, pinned_du(lo, hi, w, t.0, t.1, false))
-            } else if on_grid(lo) && !on_grid(hi) {
+            let ((mut fl, mut fh), mut du) = if let Some(b) = lo_blue.and_then(|b| {
+                if let Some(t) = hi_blue.filter(|&t| t - b >= 1.0 - 1e-3) {
+                    return Some((b, t, true));
+                }
+                let fh = place_from(b, hi, w, true)?;
+                if !on_grid(fh)
+                    && let Some(t) = blues
+                        .place(fh * inv_scale, true, scale)
+                        .map(|t| within_a_pixel(t, hi))
+                        .filter(|&t| t - b >= 1.0 - 1e-3)
+                {
+                    return Some((b, t, true));
+                }
+                Some((b, fh, false))
+            }) {
+                let both_blue = b.2;
+                let pair = (b.0, b.1);
+                bl = Some(pair.0);
+                let du = if both_blue {
+                    bh = Some(pair.1);
+                    f32::INFINITY
+                } else {
+                    pinned_du(lo, hi, w, pair.0, pair.1, true)
+                };
+                pinned = Some(pair);
+                (pair, du)
+            } else if let Some(t) = hi_blue.and_then(|t| {
+                let fl = place_from(t, lo, w, false)?;
+                if !on_grid(fl)
+                    && let Some(b) = blues
+                        .place(fl * inv_scale, false, scale)
+                        .map(|b| within_a_pixel(b, lo))
+                        .filter(|&b| t - b >= 1.0 - 1e-3)
+                {
+                    return Some((b, t, true));
+                }
+                Some((fl, t, false))
+            }) {
+                let both_blue = t.2;
+                let pair = (t.0, t.1);
+                bh = Some(pair.1);
+                let du = if both_blue {
+                    bl = Some(pair.0);
+                    f32::INFINITY
+                } else {
+                    pinned_du(lo, hi, w, pair.0, pair.1, false)
+                };
+                pinned = Some(pair);
+                (pair, du)
+            } else if lo_on && !hi_on {
                 // Refit 1-ULP guard: preserve an already bottom-anchored optical stem.
                 let b = round(lo);
                 pinned = Some((b, b + raw_w));
                 ((b, b + raw_w), f32::INFINITY)
-            } else if on_grid(hi) && !on_grid(lo) {
+            } else if hi_on && !lo_on {
                 // Refit 1-ULP guard: preserve an already top-anchored optical stem.
                 let t = round(hi);
                 pinned = Some((t - raw_w, t));
@@ -364,6 +587,29 @@ pub fn fit(
             } else {
                 place_free_unary(lo, hi, w, is_int)
             };
+            if pinned.is_none() && !on_grid(fh - fl) {
+                if !on_grid(fh) {
+                    if let Some(top) = blues.place(fh * inv_scale, true, scale) {
+                        let top = within_a_pixel(top, hi);
+                        if let Some(bot) = place_from(top, lo, w, false) {
+                            (fl, fh) = (bot, top);
+                            bh = Some(top);
+                            pinned = Some((bot, top));
+                            du = pinned_du(lo, hi, w, bot, top, false);
+                        }
+                    }
+                } else if !on_grid(fl)
+                    && let Some(bot) = blues.place(fl * inv_scale, false, scale)
+                {
+                    let bot = within_a_pixel(bot, lo);
+                    if let Some(top) = place_from(bot, hi, w, true) {
+                        (fl, fh) = (bot, top);
+                        bl = Some(bot);
+                        pinned = Some((bot, top));
+                        du = pinned_du(lo, hi, w, bot, top, true);
+                    }
+                }
+            }
             let spec_w = if pinned.is_some() && bl.is_none() && bh.is_none() {
                 raw_w
             } else {
@@ -372,18 +618,26 @@ pub fn fit(
             if du < min_du {
                 min_du = du;
             }
-            let my_mask = stem_mask_bits(hints, index);
+            let my_mask = stem_mask_bits(&scratch.mask_bits, pre_mask, index);
             if !conflict {
                 check_prev(
                     lo,
                     fl,
                     my_mask,
                     &scratch.placed_info,
+                    &mut has_prev,
+                    &mut prev_lo,
+                    &mut prev_hi,
+                    &mut prev_fhi,
                     &mut conflict,
                     &mut total_g,
                 );
             }
-            scratch.placed_info.push((lo, hi, fh, my_mask));
+            if has_masks {
+                scratch.placed_info.push((lo, hi, fh, my_mask));
+            } else {
+                (prev_hi, prev_fhi) = (hi, fh);
+            }
             scratch.h_idx.push(index);
             scratch.dp.masks.push(my_mask);
             scratch.dp.specs.push(StemSpec {
@@ -415,7 +669,27 @@ pub fn fit(
     }
 
     if conflict || (total_g > 0.0 && total_g >= min_du - 1e-5) {
-        resolve_hints_dp_cold(hints, blues, scale, inv_scale, scratch, stems);
+        let cert_ok = !conflict
+            && hints.masks.len() <= 63
+            && decoupled_cert_ok(&scratch.dp.specs, &scratch.dp.masks, has_masks);
+        if !cert_ok {
+            resolve_hints_dp_cold(hints, blues, scale, inv_scale, scratch, stems);
+        } else {
+            let mut i = 0usize;
+            while i < scratch.edges.len() {
+                let si = scratch.edges[i].stem;
+                let stem = &mut hints.stems[si];
+                if i + 1 < scratch.edges.len() && scratch.edges[i + 1].stem == si {
+                    let (lu, hu) = (scratch.edges[i].fitted, scratch.edges[i + 1].fitted);
+                    (stem.position, stem.width) = (lu, hu - lu);
+                    i += 2;
+                } else {
+                    let fu = scratch.edges[i].fitted;
+                    stem.position = if stem.width != -21.0 { fu } else { fu + 21.0 };
+                    i += 1;
+                }
+            }
+        }
     } else {
         let mut i = 0usize;
         while i < scratch.edges.len() {
@@ -433,72 +707,161 @@ pub fn fit(
         }
     }
 
-    let Scratch { edges, active, .. } = scratch;
+    let Scratch {
+        edges,
+        active,
+        mask_cache,
+        mask_bits,
+        ..
+    } = scratch;
     if edges.len() > 1 && !edges.windows(2).all(|w| w[0].original <= w[1].original) {
         edges.sort_unstable_by(|a, b| a.original.total_cmp(&b.original));
     }
     if hints.masks.is_empty() {
         active.clear();
-        for e in &*edges {
-            match active.last() {
-                Some(&(original, _)) if original == e.original => {}
-                Some(&(_, fitted)) => active.push((e.original, e.fitted.max(fitted))),
-                None => active.push((e.original, e.fitted)),
+        select_u128(edges, u128::MAX, active);
+        let active = active.as_slice();
+        if let Some(&(f0, ff0, _)) = active.first() {
+            let last = active.len() - 1;
+            let (fl, ffl, _) = active[last];
+            let (shift_lo, shift_hi) = (ff0 - f0, ffl - fl);
+            if active.len() <= 8 {
+                for command in commands {
+                    ys(command, |y| {
+                        *y = map_packed_small(active, f0, shift_lo, fl, shift_hi, last, *y);
+                    });
+                }
+            } else {
+                for command in commands {
+                    ys(command, |y| *y = map_packed_wide(active, *y));
+                }
             }
-        }
-        for command in commands {
-            ys(command, |y| *y = map(active, *y));
         }
         return true;
     }
 
     // Single-pass multi-mask mapping with closing endpoint y-sync so mid-contour
-    // hintmask switches never tear closed contours open.
-    let all = [0xff; MAX_STEMS / 8];
-    let masks = std::iter::once(&all).chain(hints.masks.iter().map(|(_, mask)| mask));
+    // hintmask switches never tear closed contours open, caching each distinct
+    // horizontal mask's packed table so repeated/vertical-only masks never
+    // rebuild it.
+    active.clear();
+    mask_cache.clear();
+    let masks = std::iter::once(u128::MAX).chain(mask_bits.iter().copied());
     let ends = hints.masks.iter().map(|(at, _)| *at);
     let mut from = 0usize;
+    let mut prev: Option<(u128, usize, usize)> = None;
     let mut move_orig: Option<[f32; 2]> = None;
     let mut move_fitted_y = 0.0f32;
     let mut last_orig_end: Option<(usize, [f32; 2])> = None;
-    for (mask, end) in masks.zip(ends.chain([usize::MAX])) {
+    for (mask_u128, end) in masks.zip(ends.chain([usize::MAX])) {
         let stop = end.min(commands.len());
         if stop <= from {
             continue;
         }
-        select(edges, mask, active);
-        for i in from..stop {
-            match &mut commands[i] {
-                Command::Move(p) => {
-                    move_orig = Some(*p);
-                    p[1] = map(active, p[1]);
-                    move_fitted_y = p[1];
-                    last_orig_end = None;
-                }
-                Command::Line(p) => {
-                    last_orig_end = Some((i, *p));
-                    p[1] = map(active, p[1]);
-                }
-                Command::Quad(c, p) => {
-                    last_orig_end = Some((i, *p));
-                    c[1] = map(active, c[1]);
-                    p[1] = map(active, p[1]);
-                }
-                Command::Cubic(c0, c1, p) => {
-                    last_orig_end = Some((i, *p));
-                    c0[1] = map(active, c0[1]);
-                    c1[1] = map(active, c1[1]);
-                    p[1] = map(active, p[1]);
-                }
-                Command::Close => {
-                    if let (Some(mp), Some((li, lp))) = (move_orig.take(), last_orig_end.take())
-                        && mp == lp
-                    {
-                        match &mut commands[li] {
-                            Command::Line(p) | Command::Quad(_, p) | Command::Cubic(_, _, p) => {
-                                p[1] = move_fitted_y;
+        let hm = mask_u128 & horiz_bits;
+        let (a_start, a_end) = match prev {
+            Some((phm, s, e)) if phm == hm => (s, e),
+            _ => {
+                let found = mask_cache.iter().find(|&&(k, _, _)| k == hm);
+                let (s, e) = match found {
+                    Some(&(_, s, e)) => (s as usize, e as usize),
+                    None => {
+                        let s = active.len();
+                        select_u128(edges, hm, active);
+                        let e = active.len();
+                        mask_cache.push((hm, s as u32, e as u32));
+                        (s, e)
+                    }
+                };
+                prev = Some((hm, s, e));
+                (s, e)
+            }
+        };
+        let slice = &active[a_start..a_end];
+        if slice.is_empty() {
+            from = stop;
+            continue;
+        }
+        if slice.len() <= 8 {
+            let (f0, ff0, _) = slice[0];
+            let last = slice.len() - 1;
+            let (fl, ffl, _) = slice[last];
+            let (shift_lo, shift_hi) = (ff0 - f0, ffl - fl);
+            for i in from..stop {
+                match &mut commands[i] {
+                    Command::Move(p) => {
+                        move_orig = Some(*p);
+                        p[1] = map_packed_small(slice, f0, shift_lo, fl, shift_hi, last, p[1]);
+                        move_fitted_y = p[1];
+                        last_orig_end = None;
+                    }
+                    Command::Line(p) => {
+                        last_orig_end = Some((i, *p));
+                        p[1] = map_packed_small(slice, f0, shift_lo, fl, shift_hi, last, p[1]);
+                    }
+                    Command::Quad(c, p) => {
+                        last_orig_end = Some((i, *p));
+                        c[1] = map_packed_small(slice, f0, shift_lo, fl, shift_hi, last, c[1]);
+                        p[1] = map_packed_small(slice, f0, shift_lo, fl, shift_hi, last, p[1]);
+                    }
+                    Command::Cubic(c0, c1, p) => {
+                        last_orig_end = Some((i, *p));
+                        c0[1] = map_packed_small(slice, f0, shift_lo, fl, shift_hi, last, c0[1]);
+                        c1[1] = map_packed_small(slice, f0, shift_lo, fl, shift_hi, last, c1[1]);
+                        p[1] = map_packed_small(slice, f0, shift_lo, fl, shift_hi, last, p[1]);
+                    }
+                    Command::Close => {
+                        if let (Some(mp), Some((li, lp))) = (move_orig.take(), last_orig_end.take())
+                            && mp == lp
+                        {
+                            match &mut commands[li] {
+                                Command::Line(p)
+                                | Command::Quad(_, p)
+                                | Command::Cubic(_, _, p) => {
+                                    p[1] = move_fitted_y;
+                                }
+                                _ => {}
                             }
-                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in from..stop {
+                match &mut commands[i] {
+                    Command::Move(p) => {
+                        move_orig = Some(*p);
+                        p[1] = map_packed_wide(slice, p[1]);
+                        move_fitted_y = p[1];
+                        last_orig_end = None;
+                    }
+                    Command::Line(p) => {
+                        last_orig_end = Some((i, *p));
+                        p[1] = map_packed_wide(slice, p[1]);
+                    }
+                    Command::Quad(c, p) => {
+                        last_orig_end = Some((i, *p));
+                        c[1] = map_packed_wide(slice, c[1]);
+                        p[1] = map_packed_wide(slice, p[1]);
+                    }
+                    Command::Cubic(c0, c1, p) => {
+                        last_orig_end = Some((i, *p));
+                        c0[1] = map_packed_wide(slice, c0[1]);
+                        c1[1] = map_packed_wide(slice, c1[1]);
+                        p[1] = map_packed_wide(slice, p[1]);
+                    }
+                    Command::Close => {
+                        if let (Some(mp), Some((li, lp))) = (move_orig.take(), last_orig_end.take())
+                            && mp == lp
+                        {
+                            match &mut commands[li] {
+                                Command::Line(p)
+                                | Command::Quad(_, p)
+                                | Command::Cubic(_, _, p) => {
+                                    p[1] = move_fitted_y;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -509,21 +872,99 @@ pub fn fit(
     true
 }
 
-/// Into `active`, the edges of the stems `mask` makes active, in order,
-/// as original and fitted positions, each fitted no lower than the one
-/// before and one per original position. O(h).
-fn select(edges: &[Edge], mask: &[u8; MAX_STEMS / 8], active: &mut Vec<(f32, f32)>) {
-    active.clear();
+/// Appends to `active` the edges of the stems `hm` makes active (stem `si` at
+/// bit `127 - si`), in order, packed as `(original, fitted, interval_slope)`,
+/// each fitted no lower than the one before and one per original position.
+/// Keeps the previous entry in registers to avoid repeated `last_mut()` checks.
+/// O(h).
+#[inline(always)]
+fn select_u128(edges: &[Edge], hm: u128, active: &mut Vec<(f32, f32, f32)>) {
+    let (hm_hi, hm_lo) = ((hm >> 64) as u64, hm as u64);
+    let mut has_prev = false;
+    let (mut prev_o, mut prev_f) = (0.0f32, 0.0f32);
     for edge in edges {
-        if mask[edge.stem / 8] & (0x80 >> (edge.stem % 8)) == 0 {
+        let on = if edge.stem < 64 {
+            hm_hi & (1u64 << (63 - edge.stem)) != 0
+        } else {
+            hm_lo & (1u64 << (127 - edge.stem)) != 0
+        };
+        if !on {
             continue;
         }
-        match active.last() {
-            Some(&(original, _)) if original == edge.original => {}
-            Some(&(_, fitted)) => active.push((edge.original, edge.fitted.max(fitted))),
-            None => active.push((edge.original, edge.fitted)),
+        if has_prev {
+            if prev_o == edge.original {
+                continue;
+            }
+            let f = edge.fitted.max(prev_f);
+            active.push((prev_o, prev_f, (f - prev_f) / (edge.original - prev_o)));
+            (prev_o, prev_f) = (edge.original, f);
+        } else {
+            has_prev = true;
+            (prev_o, prev_f) = (edge.original, edge.fitted);
         }
     }
+    if has_prev {
+        active.push((prev_o, prev_f, 0.0));
+    }
+}
+
+/// `y` through a non-empty packed piecewise-linear map of at most 8 entries
+/// with endpoint shifts hoisted by the caller. O(e).
+#[inline(always)]
+fn map_packed_small(
+    active: &[(f32, f32, f32)],
+    f0: f32,
+    shift_lo: f32,
+    fl: f32,
+    shift_hi: f32,
+    last: usize,
+    y: f32,
+) -> f32 {
+    if y <= f0 {
+        return y + shift_lo;
+    }
+    if y >= fl {
+        return y + shift_hi;
+    }
+    let mut idx = 0usize;
+    while idx + 1 < last && active[idx + 1].0 <= y {
+        idx += 1;
+    }
+    let (ax, ay, slope) = active[idx];
+    ay + (y - ax) * slope
+}
+
+/// Out-of-line binary search fallback of [`map_packed_small`] for
+/// `active.len() > 8`. O(log e).
+#[cold]
+#[inline(never)]
+fn map_packed_wide(mut active: &[(f32, f32, f32)], y: f32) -> f32 {
+    let Some(&(f0, ff0, _)) = active.first() else {
+        return y;
+    };
+    if y <= f0 {
+        return y + (ff0 - f0);
+    }
+    let last = active.len() - 1;
+    let (fl, ffl, _) = active[last];
+    if y >= fl {
+        return y + (ffl - fl);
+    }
+    while active.len() > 8 {
+        let mid = active.len() / 2;
+        if active[mid].0 > y {
+            active = &active[..=mid];
+        } else {
+            active = &active[mid..];
+        }
+    }
+    let last = active.len() - 1;
+    let mut idx = 0usize;
+    while idx + 1 < last && active[idx + 1].0 <= y {
+        idx += 1;
+    }
+    let (ax, ay, slope) = active[idx];
+    ay + (y - ax) * slope
 }
 
 /// `y` through the piecewise-linear map of `edges`, sorted original

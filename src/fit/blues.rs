@@ -150,9 +150,17 @@ impl Blues {
     /// pixel or more past the flat position keeps an overshoot of at least
     /// a pixel. `None` outside every zone. O(z).
     pub fn place(&self, edge: f32, top: bool, scale: f32) -> Option<f32> {
-        let zone = self.zones.iter().find(|zone| {
-            zone.top == top && zone.low - self.fuzz <= edge && edge <= zone.high + self.fuzz
-        })?;
+        let mut found = None;
+        for zone in &self.zones {
+            if zone.low - self.fuzz > edge {
+                break;
+            }
+            if zone.top == top && edge <= zone.high + self.fuzz {
+                found = Some(zone);
+                break;
+            }
+        }
+        let zone = found?;
         let flat = round(zone.flat() * scale);
         let past = if top {
             edge - zone.flat()

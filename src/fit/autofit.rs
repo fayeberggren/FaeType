@@ -142,9 +142,10 @@ pub fn fit(
     scratch: &mut Scratch,
     stems: &mut Vec<[f32; 2]>,
 ) -> bool {
-    let level = LEVEL_PIXELS / scale;
+    let inv_scale = 1.0 / scale;
+    let level = LEVEL_PIXELS * inv_scale;
     let standard = style.standard;
-    let threshold = (0.25 / scale).min(standard.map_or(f32::MAX, |s| s / scale / 4.0));
+    let threshold = (0.25 * inv_scale).min(standard.map_or(f32::MAX, |s| s * inv_scale * 0.25));
     let found = scratch
         .segments
         .find(points, level, threshold, |y| style.reaches(y));
@@ -167,7 +168,6 @@ pub fn fit(
         }
     }
     place(scratch, standard);
-    let inv_scale = 1.0 / scale;
     for edge in &mut scratch.edges {
         edge.fitted *= inv_scale;
     }
@@ -628,7 +628,13 @@ fn single(edge: &mut Edge, low: Option<(f32, f32)>, high: Option<(f32, f32)>) {
         (Some((near, fitted)), _) | (None, Some((near, fitted))) => original + fitted - near,
         (None, None) => original,
     };
-    let mut fitted = round(target);
+    let mut fitted = match (low, high) {
+        // Inside a sub-pixel gap (< 1 px) between two placed edges, preserve
+        // proportionality instead of slamming interior edges onto either bound
+        // and inverting thin nested contours.
+        (Some((_, l)), Some((_, h))) if h - l < 1.0 - 1e-4 => target,
+        _ => round(target),
+    };
     if (fitted - original).abs() > 1.0 {
         fitted += if fitted > original { -1.0 } else { 1.0 };
     }
@@ -670,8 +676,12 @@ fn align(points: &mut Points, scratch: &mut Scratch, inv_scale: f32) {
                 }
             }
         } else {
-            for part in segment.points(points) {
-                for point in points.all[part].iter_mut().filter(|point| !point.moved) {
+            let [p0, p1] = segment.points(points);
+            for point in points.all[p0].iter_mut().filter(|point| !point.moved) {
+                (point.fitted, point.moved) = (point.y + shift, true);
+            }
+            if !p1.is_empty() {
+                for point in points.all[p1].iter_mut().filter(|point| !point.moved) {
                     (point.fitted, point.moved) = (point.y + shift, true);
                 }
             }
@@ -716,22 +726,28 @@ fn align(points: &mut Points, scratch: &mut Scratch, inv_scale: f32) {
     }
     // Pass 3: exact Bernstein control compensation on curves with unclaimed
     // endpoints, strictly clamped to ±1 px (`±inv_scale`).
-    if !segments.curves.is_empty() {
+    if segments.has_partial_curve {
         for &cb in &segments.curves {
             let edge = &edges[segments.all[cb.seg as usize].edge as usize];
             if edge.tip || cb.claimed == (1u8 << cb.count) - 1 {
+                continue;
+            }
+            let target_d = edge.fitted - edge.pos;
+            let overridden = [0, usize::from(cb.count) - 1].into_iter().any(|k| {
+                if (cb.claimed & (1 << k)) == 0 {
+                    return false;
+                }
+                let p = points.all[cb.pts[k] as usize];
+                ((p.fitted - p.y) - target_d).abs() > 1e-2 * inv_scale
+            });
+            if overridden {
                 continue;
             }
             let (t, u) = (cb.t, 1.0 - cb.t);
             let w = if cb.count == 3 {
                 [u * u, 2.0 * u * t, t * t, 0.0]
             } else {
-                [
-                    u * u * u,
-                    3.0 * u * u * t,
-                    3.0 * u * t * t,
-                    t * t * t,
-                ]
+                [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t]
             };
             let (mut cw, mut od) = (0.0f32, 0.0f32);
             for k in 0..usize::from(cb.count) {
@@ -743,7 +759,7 @@ fn align(points: &mut Points, scratch: &mut Scratch, inv_scale: f32) {
                 }
             }
             if cw > 0.15 {
-                let dc = ((edge.fitted - edge.pos - od) / cw).clamp(-inv_scale, inv_scale);
+                let dc = ((target_d - od) / cw).clamp(-inv_scale, inv_scale);
                 for k in 1..usize::from(cb.count) - 1 {
                     if (cb.claimed & (1 << k)) != 0 {
                         let p = &mut points.all[cb.pts[k] as usize];
@@ -784,13 +800,21 @@ fn weak(points: &mut [Point], a: usize, b: usize, range: Range<usize>) {
     } else {
         (points[b], points[a])
     };
+    let denom = high.y - low.y;
+    let inv = if denom > 0.0 {
+        (high.fitted - low.fitted) / denom
+    } else {
+        0.0
+    };
+    let shift_lo = low.fitted - low.y;
+    let shift_hi = high.fitted - high.y;
     for point in &mut points[range] {
-        point.fitted = if point.y <= low.y || low.y == high.y {
-            point.y + low.fitted - low.y
+        point.fitted = if point.y <= low.y || denom == 0.0 {
+            point.y + shift_lo
         } else if point.y >= high.y {
-            point.y + high.fitted - high.y
+            point.y + shift_hi
         } else {
-            low.fitted + (point.y - low.y) * (high.fitted - low.fitted) / (high.y - low.y)
+            low.fitted + (point.y - low.y) * inv
         };
     }
 }

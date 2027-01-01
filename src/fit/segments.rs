@@ -82,6 +82,9 @@ pub struct Scratch {
     pub all: Vec<Segment>,
     /// Out-of-line curve bindings for curve-extremum segments.
     pub curves: Vec<CurveBind>,
+    /// Whether any curve-extremum segment in `curves` left an endpoint
+    /// unclaimed (so Pass 3 Bernstein compensation needs to run).
+    pub has_partial_curve: bool,
     extrema: Vec<Extremum>,
     /// The points that may be tips, with their contours' indices.
     tips: Vec<(u32, u32)>,
@@ -108,12 +111,14 @@ impl Scratch {
         let Scratch {
             all: segments,
             curves,
+            has_partial_curve,
             extrema,
             tips,
             member,
         } = self;
         segments.clear();
         curves.clear();
+        *has_partial_curve = false;
         extrema.clear();
         tips.clear();
         let mut area = 0.0;
@@ -149,7 +154,14 @@ impl Scratch {
         for extremum in &*extrema {
             if extremum.depth >= shallow || extreme(extremum.y) || zoned(extremum.y) {
                 bend(
-                    points, extremum, clockwise, threshold, member, segments, curves,
+                    points,
+                    extremum,
+                    clockwise,
+                    threshold,
+                    member,
+                    segments,
+                    curves,
+                    has_partial_curve,
                 );
             }
         }
@@ -286,6 +298,7 @@ impl Walk<'_> {
 /// pulling toward the extremum and endpoints within `threshold` of `y_ext`
 /// whose adjacent control is claimed, storing the local binding out-of-line
 /// in `curves`. O(1).
+#[allow(clippy::too_many_arguments)]
 #[cold]
 fn bend(
     points: &Points,
@@ -295,6 +308,7 @@ fn bend(
     member: &mut [u32],
     segments: &mut Vec<Segment>,
     curves: &mut Vec<CurveBind>,
+    has_partial_curve: &mut bool,
 ) {
     let cnt = usize::from(extremum.count);
     let top = extremum.right == clockwise;
@@ -318,7 +332,8 @@ fn bend(
             .unwrap();
         claimed |= 1 << best_k;
     }
-    if (claimed & 2) != 0 && (points.all[extremum.pts[0] as usize].y - extremum.y).abs() <= threshold
+    if (claimed & 2) != 0
+        && (points.all[extremum.pts[0] as usize].y - extremum.y).abs() <= threshold
     {
         claimed |= 1;
     }
@@ -343,21 +358,21 @@ fn bend(
         } else {
             run.pos - extremum.y
         };
-        if run.curve == NO_CURVE
-            && run.top == top
-            && past > BEYOND
-            && claimed == (1u8 << cnt) - 1
-        {
-            run.pos = extremum.y;
-            for k in 0..cnt {
-                let p = extremum.pts[k] as usize;
-                member[p] = index;
-                (run.min, run.max) = (
-                    run.min.min(points.all[p].x),
-                    run.max.max(points.all[p].x),
-                );
+        if run.curve == NO_CURVE && run.top == top && past > BEYOND {
+            if claimed == (1u8 << cnt) - 1 {
+                run.pos = extremum.y;
+                for &pt in &extremum.pts[..cnt] {
+                    let p = pt as usize;
+                    member[p] = index;
+                    (run.min, run.max) =
+                        (run.min.min(points.all[p].x), run.max.max(points.all[p].x));
+                }
+                return;
             }
-            return;
+            if by_control.is_some() {
+                run.pos = extremum.y;
+                return;
+            }
         }
         if by_control.is_some() {
             return;
@@ -371,14 +386,17 @@ fn bend(
     }
     let seg_i = segments.len() as u32;
     let (mut min, mut max) = (extremum.x, extremum.x);
-    for k in 0..cnt {
+    for (k, &pt) in extremum.pts[..cnt].iter().enumerate() {
         if (claimed & (1 << k)) != 0 {
-            let p = extremum.pts[k] as usize;
+            let p = pt as usize;
             if member[p] == NONE {
                 member[p] = seg_i;
             }
             (min, max) = (min.min(points.all[p].x), max.max(points.all[p].x));
         }
+    }
+    if claimed != (1u8 << cnt) - 1 {
+        *has_partial_curve = true;
     }
     curves.push(CurveBind {
         seg: seg_i,
