@@ -17,6 +17,17 @@ fn div255(x: u32) -> u16 {
     ((t + (t >> 8)) >> 8) as u16
 }
 
+/// Exact scalar equivalent of AVX2 `adds_epu16(mulhi(a, w0) + mulhi(b, w1), 1)`
+/// for `frac` in `1..32768`, guaranteeing `Scalar == AVX2 == NEON` bit-exactness. O(1).
+#[inline(always)]
+fn lerp_u16(a: u16, b: u16, frac: u16) -> u16 {
+    let w1 = u32::from(frac << 1);
+    let w0 = 65536 - w1;
+    let lo = ((u32::from(a) * w0) >> 16) as u16;
+    let hi = ((u32::from(b) * w1) >> 16) as u16;
+    lo.wrapping_add(hi).saturating_add(1)
+}
+
 /// Decodes one RGBA8 pixel to linear premultiplied `[u16; 4]`. When `PREMUL` is
 /// true, `pixels` is straight RGBA8; otherwise it is already in texture form.
 /// O(1).
@@ -62,7 +73,7 @@ fn encode_px(ch: [u16; 4]) -> [u8; 4] {
     }
     let ch_enc = |v: u16| -> u8 {
         let f = f32::from(v.min(a)) * (1.0 / 65535.0);
-        (encode(f) * 255.0 + 0.5) as u8
+        (encode(f) * 255.0).round_ties_even() as u8
     };
     [
         ch_enc(ch[0]),
@@ -406,12 +417,10 @@ fn fill_horiz_scalar(
             db[x] = a[2];
             da[x] = a[3];
         } else {
-            let w1 = u32::from(fx);
-            let w0 = 32768 - w1;
-            dr[x] = ((u32::from(a[0]) * w0 + u32::from(b[0]) * w1 + 16384) >> 15) as u16;
-            dg[x] = ((u32::from(a[1]) * w0 + u32::from(b[1]) * w1 + 16384) >> 15) as u16;
-            db[x] = ((u32::from(a[2]) * w0 + u32::from(b[2]) * w1 + 16384) >> 15) as u16;
-            da[x] = ((u32::from(a[3]) * w0 + u32::from(b[3]) * w1 + 16384) >> 15) as u16;
+            dr[x] = lerp_u16(a[0], b[0], fx);
+            dg[x] = lerp_u16(a[1], b[1], fx);
+            db[x] = lerp_u16(a[2], b[2], fx);
+            da[x] = lerp_u16(a[3], b[3], fx);
         }
     }
 }
@@ -473,8 +482,6 @@ fn sample_linear_scalar(
                 fill_horiz_scalar(&src[y1 * src_w..(y1 + 1) * src_w], &cols, r, g, b, a);
             }
         }
-        let w1 = u32::from(fy);
-        let w0 = 32768 - w1;
         let fy_zero = fy == 0;
         let (r0, rest0) = n0.split_at(dst_w);
         let (g0, rest0) = rest0.split_at(dst_w);
@@ -493,10 +500,10 @@ fn sample_linear_scalar(
                 [r0[x], g0[x], b0[x], ta]
             } else {
                 [
-                    ((u32::from(r0[x]) * w0 + u32::from(r1[x]) * w1 + 16384) >> 15) as u16,
-                    ((u32::from(g0[x]) * w0 + u32::from(g1[x]) * w1 + 16384) >> 15) as u16,
-                    ((u32::from(b0[x]) * w0 + u32::from(b1[x]) * w1 + 16384) >> 15) as u16,
-                    ((u32::from(ta) * w0 + u32::from(ba) * w1 + 16384) >> 15) as u16,
+                    lerp_u16(r0[x], r1[x], fy),
+                    lerp_u16(g0[x], g1[x], fy),
+                    lerp_u16(b0[x], b1[x], fy),
+                    lerp_u16(ta, ba, fy),
                 ]
             };
             match prev {
@@ -797,8 +804,6 @@ fn sample_linear_avx2(
         }
 
         // Tail of 0..15 pixels.
-        let w1 = u32::from(fy);
-        let w0 = 32768 - w1;
         for x in chunks_16 * 16..dst_w {
             let ta = a0[x];
             let ba = a1[x];
@@ -809,10 +814,10 @@ fn sample_linear_avx2(
                 [r0[x], g0[x], b0[x], ta]
             } else {
                 [
-                    ((u32::from(r0[x]) * w0 + u32::from(r1[x]) * w1 + 16384) >> 15) as u16,
-                    ((u32::from(g0[x]) * w0 + u32::from(g1[x]) * w1 + 16384) >> 15) as u16,
-                    ((u32::from(b0[x]) * w0 + u32::from(b1[x]) * w1 + 16384) >> 15) as u16,
-                    ((u32::from(ta) * w0 + u32::from(ba) * w1 + 16384) >> 15) as u16,
+                    lerp_u16(r0[x], r1[x], fy),
+                    lerp_u16(g0[x], g1[x], fy),
+                    lerp_u16(b0[x], b1[x], fy),
+                    lerp_u16(ta, ba, fy),
                 ]
             };
             let px = encode_px(ch);
@@ -993,7 +998,18 @@ mod tests {
             };
             *px = [next(), next(), next(), a];
         }
-        for target in [[1, 1], [16, 16], [32, 32], [64, 64], [128, 128], [512, 512]] {
+        for target in [
+            [1, 1],
+            [12, 12],
+            [16, 16],
+            [17, 17],
+            [19, 13],
+            [32, 32],
+            [40, 40],
+            [64, 64],
+            [128, 128],
+            [512, 512],
+        ] {
             let (kx, ky, w, h) = halving(src_w, src_h, target[0], target[1]);
             let lin_s = to_linear_pow2_scalar::<true>(&pixels, src_w, src_h, w, h, kx, ky);
             let (_, _, lin_d) =
@@ -1004,13 +1020,7 @@ mod tests {
             );
             let scalar = sample_linear_scalar(&lin_s, w, h, target[0], target[1]);
             let dispatched = sample_linear(&lin_d, w, h, target[0], target[1]);
-            assert_eq!(scalar.len(), dispatched.len());
-            for (i, (&a, &b)) in scalar.iter().zip(&dispatched).enumerate() {
-                assert!(
-                    a.abs_diff(b) <= 1,
-                    "SIMD/scalar diff for {target:?} byte {i}: {a} vs {b}"
-                );
-            }
+            assert_eq!(scalar, dispatched, "SIMD/scalar diff for {target:?}");
             if target[0] <= 128 {
                 let mut tex = pixels.clone();
                 crate::image::color::to_texture(&mut tex);
