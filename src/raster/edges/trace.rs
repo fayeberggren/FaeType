@@ -37,6 +37,10 @@ pub struct Eight(pub [[f32; 8]; 8]);
 /// The curves that wait to be turned into columns together.
 const WAITING: usize = 64;
 
+/// Elevation shares matching [`Eight::of`] for lines and quadratics.
+pub(super) const THIRD: f32 = 1.0 / 3.0;
+pub(super) const TWO_THIRDS: f32 = 2.0 / 3.0;
+
 /// The curves of a figure, contour after contour, in the units they came in.
 #[derive(Debug)]
 pub struct Trace {
@@ -379,6 +383,83 @@ impl Trace {
         self.count = 0;
         self.commands = 0;
         self.has_cubic = false;
+    }
+
+    /// Loads a planarised, overlap-free glyph outline without numbering or
+    /// rescanning its extent. O(c) for `c` output curves.
+    pub(crate) fn set_planar(&mut self, glyph: &super::planar::PlanarGlyph) {
+        self.eights.clear();
+        self.contours.clear();
+        self.parts.clear();
+        self.extent = None;
+        self.raw_max = glyph.raw_max;
+        self.has_cubic = !glyph.cubics.is_empty();
+        let total = glyph.curve_count();
+        self.count = total;
+        self.commands = total;
+        if total == 0 {
+            return;
+        }
+        let n_eights = total.div_ceil(8);
+        self.eights.reserve_exact(n_eights);
+        let pad = if let Some(&[ax, ay, ..]) = glyph.lines.first() {
+            [ax, ay]
+        } else if let Some(&[ax, ay, ..]) = glyph.quads.first() {
+            [ax, ay]
+        } else {
+            let [ax, ay, ..] = glyph.cubics[0];
+            [ax, ay]
+        };
+        let mut cur = [[0.0f32; 8]; 8];
+        let mut lane = 0usize;
+        let mut push_curve =
+            |ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, ex: f32, ey: f32| {
+                cur[0][lane] = ax;
+                cur[1][lane] = ay;
+                cur[2][lane] = bx;
+                cur[3][lane] = by;
+                cur[4][lane] = cx;
+                cur[5][lane] = cy;
+                cur[6][lane] = ex;
+                cur[7][lane] = ey;
+                lane += 1;
+                if lane == 8 {
+                    self.eights.push(Eight(cur));
+                    lane = 0;
+                }
+            };
+        for &[ax, ay, ex, ey] in &*glyph.lines {
+            let bx = ax + THIRD * (ex - ax);
+            let by = ay + THIRD * (ey - ay);
+            let cx = ex - THIRD * (ex - ax);
+            let cy = ey - THIRD * (ey - ay);
+            push_curve(ax, ay, bx, by, cx, cy, ex, ey);
+        }
+        for &[ax, ay, qx, qy, ex, ey] in &*glyph.quads {
+            let bx = ax + TWO_THIRDS * (qx - ax);
+            let by = ay + TWO_THIRDS * (qy - ay);
+            let cx = ex - TWO_THIRDS * (ex - qx);
+            let cy = ey - TWO_THIRDS * (ey - qy);
+            push_curve(ax, ay, bx, by, cx, cy, ex, ey);
+        }
+        for &[ax, ay, bx, by, cx, cy, ex, ey] in &*glyph.cubics {
+            push_curve(ax, ay, bx, by, cx, cy, ex, ey);
+        }
+        if lane > 0 {
+            while lane < 8 {
+                cur[0][lane] = pad[0];
+                cur[1][lane] = pad[1];
+                cur[2][lane] = pad[0];
+                cur[3][lane] = pad[1];
+                cur[4][lane] = pad[0];
+                cur[5][lane] = pad[1];
+                cur[6][lane] = pad[0];
+                cur[7][lane] = pad[1];
+                lane += 1;
+            }
+            self.eights.push(Eight(cur));
+        }
+        self.extent = Some(glyph.extent);
     }
 
     /// Adds a straight line; see [`Trace::cubic`]. O(1).

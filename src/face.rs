@@ -13,12 +13,13 @@
 //! outlines the atlas fills from.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::mem::take;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 use super::container::{self, Format};
 use super::fit::{self, Globals, Mode, Reference, blues::Blues};
@@ -27,6 +28,7 @@ use super::outline::{
     variation,
 };
 use super::paint::{Affine, multiply};
+use super::raster::edges::planar::{PlanarGlyph, PlanarScratch, planarise};
 use super::raster::{self, Drawer, Figure, FillRule, Raster};
 use super::shape::{Kept, script_tags};
 use super::tables::base::{self, BaseTable, Baseline, Baselines};
@@ -113,39 +115,118 @@ pub struct Face {
     /// Its colour bitmap strikes by size, ordered on the first colour
     /// bitmap drawn.
     strikes: OnceLock<Box<crate::bitmap::Strikes>>,
-    /// Per-glyph 1-bit certificate that the unfitted default-location outline
-    /// has no self-crossings or overlapping contours (allocated lazily).
-    clean: OnceLock<CleanBits>,
+    /// Per-glyph 2-bit outline state (`Unknown`, `Clean`, `Planar`, `Fallback`)
+    /// at the default location (allocated lazily).
+    states: OnceLock<GlyphStates>,
+    /// Bounded FIFO cache of planarised overlapping outlines at the default
+    /// location (allocated lazily on first overlapping glyph).
+    planar: OnceLock<RwLock<PlanarCache>>,
 }
 
-/// Lock-free 1-bit-per-glyph cache of verified clean-contour certificates
-/// (monotonic `0 -> 1` writes only). Never populated from untrusted font flags.
-struct CleanBits(Box<[AtomicU64]>);
+/// Lock-free 2-bit-per-glyph state table (32 glyphs per `AtomicU64` word):
+/// - `0` (`UNKNOWN`): not yet classified
+/// - `1` (`CLEAN`): verified overlap-free (`number = false` fast path)
+/// - `2` (`PLANAR`): planarised and eligible for `PlanarCache`
+/// - `3` (`FALLBACK`): planarisation declined; use numbered `trace`
+const STATE_UNKNOWN: u8 = 0;
+const STATE_CLEAN: u8 = 1;
+const STATE_PLANAR: u8 = 2;
+const STATE_FALLBACK: u8 = 3;
 
-impl CleanBits {
-    /// Allocates a cleared bitset for `glyph_count` glyphs. O(g) for g glyphs.
+/// Per-instance cap on cached planarised font-unit glyphs (8 MiB).
+const PLANAR_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+struct GlyphStates(Box<[AtomicU64]>);
+
+impl GlyphStates {
+    /// Allocates a cleared 2-bit state table for `glyph_count` glyphs. O(g).
     fn new(glyph_count: u16) -> Self {
-        let words = usize::from(glyph_count).div_ceil(64);
-        CleanBits((0..words).map(|_| AtomicU64::new(0)).collect())
+        let words = usize::from(glyph_count).div_ceil(32);
+        GlyphStates((0..words).map(|_| AtomicU64::new(0)).collect())
     }
 
-    /// Whether `glyph` is certified clean. O(1).
+    /// Reads `glyph`'s current 2-bit state. O(1).
     #[inline(always)]
-    fn get(&self, glyph: u16) -> bool {
-        let idx = usize::from(glyph) >> 6;
-        let bit = 1u64 << (glyph & 63);
-        self.0
-            .get(idx)
-            .is_some_and(|word| word.load(Ordering::Relaxed) & bit != 0)
+    fn get(&self, glyph: u16) -> u8 {
+        let idx = usize::from(glyph) >> 5;
+        let shift = u32::from(glyph & 31) * 2;
+        self.0.get(idx).map_or(STATE_UNKNOWN, |word| {
+            ((word.load(Ordering::Relaxed) >> shift) as u8) & 3
+        })
     }
 
-    /// Records `glyph` as certified clean. O(1).
+    /// Monotonically transitions `glyph` to `next` via CAS (`UNKNOWN -> any`,
+    /// `PLANAR -> FALLBACK` only). Never downgrades settled states. O(1).
     #[inline(always)]
-    fn set(&self, glyph: u16) {
-        let idx = usize::from(glyph) >> 6;
-        if let Some(word) = self.0.get(idx) {
-            word.fetch_or(1u64 << (glyph & 63), Ordering::Relaxed);
+    fn set(&self, glyph: u16, next: u8) {
+        let idx = usize::from(glyph) >> 5;
+        let Some(word) = self.0.get(idx) else {
+            return;
+        };
+        let shift = u32::from(glyph & 31) * 2;
+        let mask = 3u64 << shift;
+        let next_bits = u64::from(next & 3) << shift;
+        let mut cur = word.load(Ordering::Relaxed);
+        loop {
+            let cur_state = ((cur >> shift) as u8) & 3;
+            let allowed =
+                cur_state == STATE_UNKNOWN || (cur_state == STATE_PLANAR && next == STATE_FALLBACK);
+            if !allowed {
+                return;
+            }
+            let updated = (cur & !mask) | next_bits;
+            match word.compare_exchange_weak(cur, updated, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
         }
+    }
+}
+
+/// Bounded FIFO cache of planarised font-unit glyph outlines.
+struct PlanarCache {
+    map: HashMap<u16, Arc<PlanarGlyph>>,
+    order: VecDeque<(u16, usize)>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl PlanarCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// Looks up `glyph` in O(1) expected time.
+    fn get(&self, glyph: u16) -> Option<Arc<PlanarGlyph>> {
+        self.map.get(&glyph).cloned()
+    }
+
+    /// Inserts `glyph` if absent, evicting oldest entries in FIFO order to stay
+    /// within `max_bytes`. Amortised O(1).
+    fn insert(&mut self, glyph: u16, pg: Arc<PlanarGlyph>) {
+        if self.map.contains_key(&glyph) {
+            return;
+        }
+        let sz = pg.bytes();
+        if sz > self.max_bytes {
+            return;
+        }
+        while self.bytes + sz > self.max_bytes {
+            let Some((old_gid, old_sz)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.remove(&old_gid).is_some() {
+                self.bytes = self.bytes.saturating_sub(old_sz);
+            }
+        }
+        self.map.insert(glyph, pg);
+        self.order.push_back((glyph, sz));
+        self.bytes += sz;
     }
 }
 
@@ -574,7 +655,8 @@ impl Face {
             svg: Default::default(),
             formats: OnceLock::new(),
             strikes: OnceLock::new(),
-            clean: OnceLock::new(),
+            states: OnceLock::new(),
+            planar: OnceLock::new(),
             data,
         })
     }
@@ -653,7 +735,8 @@ impl Face {
             svg: Default::default(),
             formats: OnceLock::new(),
             strikes: OnceLock::new(),
-            clean: OnceLock::new(),
+            states: OnceLock::new(),
+            planar: OnceLock::new(),
             data,
         })
     }
@@ -1172,8 +1255,11 @@ struct Varied {
     vvar: Scalars,
     /// The deltas of the advances read, on the first one.
     deltas: OnceLock<Deltas>,
-    /// Per-glyph 1-bit clean-contour certificates at these coordinates.
-    clean: OnceLock<CleanBits>,
+    /// Per-glyph 2-bit outline states at these coordinates.
+    states: OnceLock<GlyphStates>,
+    /// Bounded FIFO cache of planarised overlapping outlines at these
+    /// coordinates.
+    planar: OnceLock<RwLock<PlanarCache>>,
 }
 
 type Scalars = OnceLock<Vec<f32>>;
@@ -1288,6 +1374,9 @@ pub struct Scratch {
     drawer: Drawer,
     arena: crate::raster::edges::trace::TraceArena,
     paint: crate::paint::PaintScratch,
+    planar: PlanarScratch,
+    /// Last planarised glyph drawn by this scratch, keyed by `(Instance::id, glyph)`.
+    last_planar: Option<(u64, u16, Arc<PlanarGlyph>)>,
 }
 
 impl Scratch {
@@ -1393,11 +1482,15 @@ impl Scratch {
         self.trim_drawer();
     }
 
-    /// Releases oversized buffers held by [`Scratch::drawer`] and
-    /// [`Scratch::paint`] after a large picture draw. O(1).
+    /// Releases oversized buffers held by [`Scratch::drawer`],
+    /// [`Scratch::paint`], and [`Scratch::planar`] after a large picture draw.
+    /// O(1).
     pub(crate) fn trim_drawer(&mut self) {
         self.drawer.trim(16 * 1024);
         self.paint.trim(8, 16 * 1024);
+        if self.planar.bytes_kept() > 256 * 1024 {
+            self.planar = PlanarScratch::default();
+        }
     }
 }
 
@@ -2242,16 +2335,84 @@ impl FaceInstance {
     }
 
     /// Traces `glyph`'s unfitted outline in the units of its glyph data, within
-    /// [`MAX_WORK`], reusing the instance's 1-bit clean-contour certificate
-    /// when present and recording it once verified clean. O(p) for p outline points.
+    /// [`MAX_WORK`]. Uses the lock-free `CLEAN` fast path when certified,
+    /// planarises overlapping outlines eagerly on first draw (`Draw #1 == Draw #N`),
+    /// and falls back to numbered `trace` when planarisation declines.
+    /// O(p) for clean glyphs; O(n² / 32 + m log m) on first overlapping draw.
     fn trace(&self, glyph: u16, scratch: &mut Scratch) -> Result<()> {
         let face = &self.0.face;
         scratch.work = 0;
         if glyph >= face.glyph_count {
             return Err(Error::Malformed("glyph past maxp's count"));
         }
-        let bits = self.clean_bits();
-        let certified = bits.get(glyph);
+        let states = self.glyph_states();
+        match states.get(glyph) {
+            STATE_CLEAN => self.trace_raw(glyph, scratch, false),
+            STATE_FALLBACK => self.trace_raw(glyph, scratch, true),
+            STATE_PLANAR => {
+                if let Some((inst_id, cached_gid, pg)) = &scratch.last_planar
+                    && *inst_id == self.0.id
+                    && *cached_gid == glyph
+                {
+                    let pg = Arc::clone(pg);
+                    scratch.work = pg.work;
+                    scratch.outline.hints.clone_from(&pg.hints);
+                    scratch.figure.set_planar(&pg);
+                    return Ok(());
+                }
+                let cache = self.planar_cache();
+                if let Some(pg) = cache
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(glyph)
+                {
+                    scratch.work = pg.work;
+                    scratch.outline.hints.clone_from(&pg.hints);
+                    scratch.figure.set_planar(&pg);
+                    scratch.last_planar = Some((self.0.id, glyph, pg));
+                    return Ok(());
+                }
+                // Evicted miss: deterministically re-planarise so Draw #N == Draw #1.
+                if let Some(pg) = self.planarise_glyph(glyph, scratch, None) {
+                    cache
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(glyph, Arc::clone(&pg));
+                    scratch.work = pg.work;
+                    scratch.figure.set_planar(&pg);
+                    scratch.last_planar = Some((self.0.id, glyph, pg));
+                    return Ok(());
+                }
+                states.set(glyph, STATE_FALLBACK);
+                self.trace_raw(glyph, scratch, true)
+            }
+            _ => {
+                self.trace_raw(glyph, scratch, true)?;
+                if !scratch.figure.trace_numbered() {
+                    states.set(glyph, STATE_CLEAN);
+                    return Ok(());
+                }
+                let orig_work = scratch.work;
+                if let Some(pg) = self.planarise_glyph(glyph, scratch, Some(orig_work)) {
+                    self.planar_cache()
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(glyph, Arc::clone(&pg));
+                    states.set(glyph, STATE_PLANAR);
+                    scratch.figure.set_planar(&pg);
+                    scratch.last_planar = Some((self.0.id, glyph, pg));
+                } else {
+                    states.set(glyph, STATE_FALLBACK);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Streams `glyph`'s unfitted font-unit outline into `scratch.figure.trace()`.
+    /// O(p) for `p` outline points.
+    fn trace_raw(&self, glyph: u16, scratch: &mut Scratch, number: bool) -> Result<()> {
+        let face = &self.0.face;
         let trace = scratch.figure.trace();
         let mut work = Work::new(MAX_WORK);
         let drawn = if let Some(cff) = &face.bare_cff {
@@ -2271,7 +2432,7 @@ impl FaceInstance {
                 &mut work,
             )
             .map(|()| {
-                if !certified {
+                if number {
                     pen.pen.finish();
                 } else {
                     pen.pen.finish_unnumbered();
@@ -2287,28 +2448,102 @@ impl FaceInstance {
                 &mut scratch.outline,
                 &mut work,
                 trace,
-                !certified,
+                number,
             )
         };
         scratch.work = work.spent;
-        if drawn.is_ok() && !certified && !trace.numbered() {
-            bits.set(glyph);
-        }
         drawn
     }
 
-    /// The 1-bit clean-contour certificate set for this instance's
-    /// coordinates. O(1) after first allocation.
+    /// Extracts raw font-unit commands (without `face.place`) into a scratch
+    /// buffer and planarises them without touching `scratch.figure.trace()`.
+    /// When `fallback_work` is `Some`, restores that work value if command
+    /// extraction fails. O(n² / 32 + m log m) for `n` curves and `m` split arcs.
+    fn planarise_glyph(
+        &self,
+        glyph: u16,
+        scratch: &mut Scratch,
+        fallback_work: Option<u64>,
+    ) -> Option<Arc<PlanarGlyph>> {
+        let face = &self.0.face;
+        let mut commands = take(&mut scratch.commands);
+        commands.clear();
+        let mut work = Work::new(MAX_WORK);
+        let loaded = if let Some(cff) = &face.bare_cff {
+            let source = crate::outline::cff::Source {
+                data: &face.data,
+                cff,
+                store: None,
+                scalars: &[],
+            };
+            let mut pen = crate::outline::Pen::new(&mut commands, IDENTITY, face.head.units_per_em);
+            crate::outline::cff::outline_into(
+                &source,
+                glyph,
+                &mut scratch.outline.hints,
+                &mut scratch.cff,
+                &mut pen,
+                &mut work,
+            )
+        } else {
+            face.outlines.commands(
+                &face.data,
+                self.at(),
+                |d| face.vmtx_in(d),
+                |d| face.gvar_in(d),
+                glyph,
+                IDENTITY,
+                &mut scratch.outline,
+                &mut work,
+                &mut commands,
+            )
+        };
+        scratch.work = work.spent;
+        let result = if loaded.is_ok() {
+            planarise(
+                &commands,
+                FillRule::NonZero,
+                scratch.work,
+                scratch.outline.hints.clone(),
+                &mut scratch.planar,
+            )
+            .map(Arc::new)
+        } else {
+            if let Some(orig) = fallback_work {
+                scratch.work = orig;
+            }
+            None
+        };
+        if commands.capacity() > 4096 {
+            commands = Vec::new();
+        }
+        scratch.commands = commands;
+        result
+    }
+
+    /// The 2-bit outline state table for this instance's coordinates.
+    /// O(1) after first allocation.
     #[inline(always)]
-    fn clean_bits(&self) -> &CleanBits {
+    fn glyph_states(&self) -> &GlyphStates {
         let slot = match &self.0.varied {
-            Some(varied) => &varied.clean,
-            None => &self.0.face.clean,
+            Some(varied) => &varied.states,
+            None => &self.0.face.states,
         };
         match slot.get() {
-            Some(bits) => bits,
-            None => slot.get_or_init(|| CleanBits::new(self.0.face.glyph_count)),
+            Some(states) => states,
+            None => slot.get_or_init(|| GlyphStates::new(self.0.face.glyph_count)),
         }
+    }
+
+    /// The bounded FIFO cache of planarised outlines for this instance's
+    /// coordinates. O(1) after first allocation.
+    #[inline(always)]
+    fn planar_cache(&self) -> &RwLock<PlanarCache> {
+        let slot = match &self.0.varied {
+            Some(varied) => &varied.planar,
+            None => &self.0.face.planar,
+        };
+        slot.get_or_init(|| RwLock::new(PlanarCache::new(PLANAR_CACHE_BYTES)))
     }
 
     /// Whether this face carries custom per-subfont CFF matrices (bare CFF
@@ -3372,7 +3607,18 @@ pub mod tests {
                     }
                     traced.fill(&mut direct, width as usize);
                     figure.draw(&mut drawer, &mut buffered, width as usize);
-                    assert!(direct == buffered, "{}", of());
+                    if inst.glyph_states().get(glyph) == STATE_PLANAR {
+                        assert!(!traced.figure().trace_numbered(), "{}", of());
+                        let max_diff = direct
+                            .iter()
+                            .zip(&buffered)
+                            .map(|(&a, &b)| a.abs_diff(b))
+                            .max()
+                            .unwrap_or(0);
+                        assert!(max_diff <= 16, "{}: max_diff {max_diff}", of());
+                    } else {
+                        assert!(direct == buffered, "{}", of());
+                    }
                 }
             }
         };
@@ -3427,6 +3673,133 @@ pub mod tests {
                     [scale16, scale16 * 0.2, -scale16 * 0.2, -scale16, 0.5, 0.75],
                     [scale512, 0.0, 0.0, -scale512, 0.0, 0.0],
                 ],
+            );
+        }
+        // Focused accuracy check on OpenSans-Regular.ttf gid 135 (skewed overlapping ring+apex):
+        // confirm the planarised `direct` output tracks exact f64 winding within <= 8/255.
+        let opensans_path = data_root.join("harfbuzz/test/api/fonts/OpenSans-Regular.ttf");
+        if let Ok(bytes) = std::fs::read(&opensans_path) {
+            let face = Arc::new(Face::parse(Cow::Owned(bytes), 0).unwrap());
+            let inst = FaceInstance::new(face.clone(), &[]);
+            let to = [0.0078125f32, 0.0015625, -0.0015625, -0.0078125, 0.5, 0.75];
+            let mut traced = Scratch::default();
+            let drawn = inst
+                .set_figure(135, 512.0, to, Mode::None, &mut traced)
+                .unwrap()
+                .unwrap();
+            assert_eq!(inst.glyph_states().get(135), STATE_PLANAR);
+            let mut direct = vec![0u8; (drawn.width * drawn.height) as usize];
+            traced.fill(&mut direct, drawn.width as usize);
+            let mut cmds = Vec::new();
+            inst.outline(135, to, &mut Scratch::default(), &mut cmds)
+                .unwrap();
+            let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+            let (mut start, mut pen, mut open) = ([0.0f64; 2], [0.0f64; 2], false);
+            for &cmd in &cmds {
+                match cmd {
+                    Command::Move([x, y]) => {
+                        if open && pen != start {
+                            segs.push((pen, start));
+                        }
+                        start = [f64::from(x), f64::from(y)];
+                        pen = start;
+                        open = true;
+                    }
+                    Command::Line([x, y]) => {
+                        let p = [f64::from(x), f64::from(y)];
+                        if p != pen {
+                            segs.push((pen, p));
+                            pen = p;
+                        }
+                    }
+                    Command::Quad([bx, by], [ex, ey]) => {
+                        let (a, b, e) = (
+                            pen,
+                            [f64::from(bx), f64::from(by)],
+                            [f64::from(ex), f64::from(ey)],
+                        );
+                        let mut prev = a;
+                        for k in 1..=16 {
+                            let t = k as f64 / 16.0;
+                            let mt = 1.0 - t;
+                            let p = [
+                                mt * mt * a[0] + 2.0 * mt * t * b[0] + t * t * e[0],
+                                mt * mt * a[1] + 2.0 * mt * t * b[1] + t * t * e[1],
+                            ];
+                            segs.push((prev, p));
+                            prev = p;
+                        }
+                        pen = e;
+                    }
+                    Command::Cubic([bx, by], [cx, cy], [ex, ey]) => {
+                        let (a, b, c, e) = (
+                            pen,
+                            [f64::from(bx), f64::from(by)],
+                            [f64::from(cx), f64::from(cy)],
+                            [f64::from(ex), f64::from(ey)],
+                        );
+                        let mut prev = a;
+                        for k in 1..=16 {
+                            let t = k as f64 / 16.0;
+                            let mt = 1.0 - t;
+                            let p = [
+                                mt * mt * mt * a[0]
+                                    + 3.0 * mt * mt * t * b[0]
+                                    + 3.0 * mt * t * t * c[0]
+                                    + t * t * t * e[0],
+                                mt * mt * mt * a[1]
+                                    + 3.0 * mt * mt * t * b[1]
+                                    + 3.0 * mt * t * t * c[1]
+                                    + t * t * t * e[1],
+                            ];
+                            segs.push((prev, p));
+                            prev = p;
+                        }
+                        pen = e;
+                    }
+                    Command::Close => {
+                        if open && pen != start {
+                            segs.push((pen, start));
+                        }
+                        pen = start;
+                        open = false;
+                    }
+                }
+            }
+            if open && pen != start {
+                segs.push((pen, start));
+            }
+            let mut max_vs_exact = 0.0f64;
+            for py in 0..drawn.height as usize {
+                for px in 0..drawn.width as usize {
+                    let mut inside = 0usize;
+                    for sy in 0..16 {
+                        let y = f64::from(drawn.y) + py as f64 + (sy as f64 + 0.5) / 16.0;
+                        for sx in 0..16 {
+                            let x = f64::from(drawn.x) + px as f64 + (sx as f64 + 0.5) / 16.0;
+                            let mut w = 0i32;
+                            for &(p0, p1) in &segs {
+                                if (p0[1] <= y && p1[1] > y) || (p1[1] <= y && p0[1] > y) {
+                                    let ix =
+                                        p0[0] + (y - p0[1]) * (p1[0] - p0[0]) / (p1[1] - p0[1]);
+                                    if ix > x {
+                                        w += if p1[1] > p0[1] { 1 } else { -1 };
+                                    }
+                                }
+                            }
+                            if w != 0 {
+                                inside += 1;
+                            }
+                        }
+                    }
+                    let exact = (inside as f64 / 256.0) * 255.0;
+                    let diff = (f64::from(direct[py * drawn.width as usize + px]) - exact).abs();
+                    max_vs_exact = max_vs_exact.max(diff);
+                }
+            }
+            assert!(
+                max_vs_exact <= 8.0,
+                "OpenSans gid 135 planar vs exact f64: {max_vs_exact}"
             );
         }
     }
@@ -3577,5 +3950,173 @@ pub mod tests {
         inst.raster(1, 16.0, [0.0, 0.0], Mode::None, &mut s_raster)
             .unwrap();
         assert_eq!(s_raster.hints(), s_outline.hints());
+    }
+
+    #[test]
+    fn planar_draw_is_bit_exact_across_first_repeat_and_eviction() {
+        let data_root = std::path::Path::new("target/data");
+        for (rel, coords, max_g) in [
+            (
+                "harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf",
+                &[][..],
+                200,
+            ),
+            (
+                "source-han-sans/Variable/OTF/Subset/SourceHanSansJP-VF.otf",
+                &[(Tag::new(b"wght"), 500.0)][..],
+                1200,
+            ),
+        ] {
+            let path = data_root.join(rel);
+            let Ok(bytes) = std::fs::read(&path) else {
+                crate::test_data::not_run("planar determinism", rel);
+                continue;
+            };
+            let face = Arc::new(Face::parse(Cow::Owned(bytes), 0).unwrap());
+            let inst = FaceInstance::new(face.clone(), coords);
+            let mut tested = 0usize;
+            for gid in 0..face.glyph_count.min(max_g) {
+                let mut s1 = Scratch::default();
+                let Some(r1) = inst.raster(gid, 32.0, [0.25, 0.0], Mode::None, &mut s1) else {
+                    continue;
+                };
+                if inst.glyph_states().get(gid) != STATE_PLANAR {
+                    continue;
+                }
+                let mut p1 = vec![0u8; (r1.width * r1.height) as usize];
+                s1.fill(&mut p1, r1.width as usize);
+
+                // Draw #2: warm `last_planar` hit.
+                let r2 = inst
+                    .raster(gid, 32.0, [0.25, 0.0], Mode::None, &mut s1)
+                    .unwrap();
+                assert_eq!(r1, r2);
+                let mut p2 = vec![0u8; (r2.width * r2.height) as usize];
+                s1.fill(&mut p2, r2.width as usize);
+                assert_eq!(p1, p2, "{rel} gid {gid}: Draw #1 != Draw #2");
+
+                // Draw #3: shared cache hit with fresh Scratch.
+                let mut s3 = Scratch::default();
+                let r3 = inst
+                    .raster(gid, 32.0, [0.25, 0.0], Mode::None, &mut s3)
+                    .unwrap();
+                assert_eq!(r1, r3);
+                let mut p3 = vec![0u8; (r3.width * r3.height) as usize];
+                s3.fill(&mut p3, r3.width as usize);
+                assert_eq!(p1, p3, "{rel} gid {gid}: Draw #1 != Draw #3 (cache hit)");
+
+                // Draw #4: force eviction and confirm deterministic re-planarisation.
+                {
+                    let mut cache = inst
+                        .planar_cache()
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    cache.map.remove(&gid);
+                }
+                let mut s4 = Scratch::default();
+                let r4 = inst
+                    .raster(gid, 32.0, [0.25, 0.0], Mode::None, &mut s4)
+                    .unwrap();
+                assert_eq!(r1, r4);
+                let mut p4 = vec![0u8; (r4.width * r4.height) as usize];
+                s4.fill(&mut p4, r4.width as usize);
+                assert_eq!(p1, p4, "{rel} gid {gid}: Draw #1 != Draw #4 (evicted)");
+
+                tested += 1;
+                if tested >= 16 {
+                    break;
+                }
+            }
+            assert!(tested > 0, "{rel}: expected at least one planarised glyph");
+        }
+    }
+
+    #[test]
+    fn planar_cache_evicts_fifo_within_byte_budget() {
+        let cmds = [
+            Command::Move([0.0, 0.0]),
+            Command::Line([100.0, 0.0]),
+            Command::Line([100.0, 100.0]),
+            Command::Line([0.0, 100.0]),
+            Command::Close,
+        ];
+        let mut sc = PlanarScratch::default();
+        let g1 =
+            Arc::new(planarise(&cmds, FillRule::NonZero, 1, Hints::default(), &mut sc).unwrap());
+        let g2 =
+            Arc::new(planarise(&cmds, FillRule::NonZero, 2, Hints::default(), &mut sc).unwrap());
+        let g3 =
+            Arc::new(planarise(&cmds, FillRule::NonZero, 3, Hints::default(), &mut sc).unwrap());
+        let entry_bytes = g1.bytes();
+        let mut cache = PlanarCache::new(entry_bytes * 2);
+        cache.insert(1, g1);
+        cache.insert(2, g2);
+        assert!(cache.get(1).is_some() && cache.get(2).is_some());
+        cache.insert(3, g3);
+        assert!(cache.get(1).is_none(), "FIFO should evict glyph 1");
+        assert!(cache.get(2).is_some() && cache.get(3).is_some());
+        assert!(cache.bytes <= cache.max_bytes);
+    }
+
+    #[test]
+    fn mode_light_is_unaffected_by_planar_cache() {
+        let rel = "harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf";
+        let Ok(bytes) = std::fs::read(std::path::Path::new("target/data").join(rel)) else {
+            crate::test_data::not_run("mode light unaffected", rel);
+            return;
+        };
+        let face = Arc::new(Face::parse(Cow::Owned(bytes), 0).unwrap());
+        let inst = FaceInstance::new(face.clone(), &[]);
+        let mode = Mode::Light(Reference::LATIN);
+        for gid in 0..face.glyph_count.min(200) {
+            let mut s_before = Scratch::default();
+            let Some(rb) = inst.raster(gid, 20.0, [0.0, 0.0], mode, &mut s_before) else {
+                continue;
+            };
+            let mut pb = vec![0u8; (rb.width * rb.height) as usize];
+            s_before.fill(&mut pb, rb.width as usize);
+
+            let mut s_none = Scratch::default();
+            let _ = inst.raster(gid, 20.0, [0.0, 0.0], Mode::None, &mut s_none);
+            if inst.glyph_states().get(gid) != STATE_PLANAR {
+                continue;
+            }
+            let mut s_after = Scratch::default();
+            let ra = inst
+                .raster(gid, 20.0, [0.0, 0.0], mode, &mut s_after)
+                .unwrap();
+            let mut pa = vec![0u8; (ra.width * ra.height) as usize];
+            s_after.fill(&mut pa, ra.width as usize);
+            assert_eq!((rb, pb), (ra, pa), "Mode::Light changed for gid {gid}");
+            return;
+        }
+        panic!("expected at least one planarised glyph in {rel}");
+    }
+
+    #[test]
+    fn over_cap_overlapping_glyph_falls_back_and_still_draws() {
+        // Two overlapping rectangles whose top edges are subdivided into > 512 segments.
+        let n = |v: i32| (v + 139) as u8;
+        let mut cs = Vec::new();
+        for (x0, y0) in [(0, 0), (50, -50)] {
+            cs.extend_from_slice(&[n(x0), n(y0), 21]); // rmoveto
+            for _ in 0..260 {
+                cs.extend_from_slice(&[n(1), n(0), 5]); // rlineto dx=1
+            }
+            cs.extend_from_slice(&[n(0), n(100), 5]);
+            cs.extend_from_slice(&[n(-100), n(0), 5]);
+            cs.extend_from_slice(&[n(-100), n(0), 5]);
+            cs.extend_from_slice(&[n(-60), n(0), 5]);
+        }
+        cs.push(14); // endchar
+        let inst = instance(cff_font(&[vec![14], cs]));
+        let mut s = Scratch::default();
+        let r = inst
+            .raster(1, 64.0, [0.0, 0.0], Mode::None, &mut s)
+            .expect("fallback glyph should still rasterise");
+        assert_eq!(inst.glyph_states().get(1), STATE_FALLBACK);
+        let mut px = vec![0u8; (r.width * r.height) as usize];
+        s.fill(&mut px, r.width as usize);
+        assert!(px.iter().any(|&v| v > 0));
     }
 }

@@ -12,6 +12,7 @@ pub mod lanes;
 mod mixed;
 mod parts;
 mod pieces;
+pub(crate) mod planar;
 #[cfg(target_arch = "x86_64")]
 mod small;
 mod step;
@@ -93,6 +94,18 @@ impl Figure {
         self.raster = Raster::default();
         self.shape.form.give(&mut self.trace);
         &mut self.trace
+    }
+
+    /// Whether the held trace carries part numbers, without clearing it. O(1).
+    #[inline(always)]
+    pub(crate) fn trace_numbered(&self) -> bool {
+        self.trace.numbered()
+    }
+
+    /// Replaces the held trace with a planarised, unnumbered outline. O(c).
+    #[inline(always)]
+    pub(crate) fn set_planar(&mut self, glyph: &planar::PlanarGlyph) {
+        self.trace().set_planar(glyph);
     }
 
     /// Makes it what its trace fills under `rule`, taken to pixels by `to`, and gives the
