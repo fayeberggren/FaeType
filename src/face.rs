@@ -2350,13 +2350,16 @@ impl FaceInstance {
             STATE_CLEAN => self.trace_raw(glyph, scratch, false),
             STATE_FALLBACK => self.trace_raw(glyph, scratch, true),
             STATE_PLANAR => {
+                let is_cff = self.is_cff();
                 if let Some((inst_id, cached_gid, pg)) = &scratch.last_planar
                     && *inst_id == self.0.id
                     && *cached_gid == glyph
                 {
                     let pg = Arc::clone(pg);
                     scratch.work = pg.work;
-                    scratch.outline.hints.clone_from(&pg.hints);
+                    if is_cff {
+                        scratch.outline.hints.clone_from(&pg.hints);
+                    }
                     scratch.figure.set_planar(&pg);
                     return Ok(());
                 }
@@ -2367,7 +2370,9 @@ impl FaceInstance {
                     .get(glyph)
                 {
                     scratch.work = pg.work;
-                    scratch.outline.hints.clone_from(&pg.hints);
+                    if is_cff {
+                        scratch.outline.hints.clone_from(&pg.hints);
+                    }
                     scratch.figure.set_planar(&pg);
                     scratch.last_planar = Some((self.0.id, glyph, pg));
                     return Ok(());
@@ -2499,12 +2504,18 @@ impl FaceInstance {
             )
         };
         scratch.work = work.spent;
+        let is_cff = self.is_cff();
         let result = if loaded.is_ok() {
+            let hints = if is_cff {
+                scratch.outline.hints.clone()
+            } else {
+                Hints::default()
+            };
             planarise(
                 &commands,
                 FillRule::NonZero,
                 scratch.work,
-                scratch.outline.hints.clone(),
+                hints,
                 &mut scratch.planar,
             )
             .map(Arc::new)
@@ -2517,8 +2528,19 @@ impl FaceInstance {
         if commands.capacity() > 4096 {
             commands = Vec::new();
         }
+        if scratch.planar.bytes_kept() > 256 * 1024 {
+            scratch.planar = PlanarScratch::default();
+        }
         scratch.commands = commands;
         result
+    }
+
+    /// Whether this face stores CFF/CFF2/bare-CFF outlines that collect stem
+    /// hints (as opposed to `glyf` outlines, which leave `scratch.outline.hints`
+    /// untouched). O(1).
+    #[inline(always)]
+    fn is_cff(&self) -> bool {
+        self.0.face.bare_cff.is_some() || !self.0.face.outlines.is_glyf()
     }
 
     /// The 2-bit outline state table for this instance's coordinates.
@@ -4118,5 +4140,64 @@ pub mod tests {
         let mut px = vec![0u8; (r.width * r.height) as usize];
         s.fill(&mut px, r.width as usize);
         assert!(px.iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn glyf_planar_cache_does_not_capture_stale_cff_hints() {
+        let rel = "harfbuzz/test/shape/data/text-rendering-tests/fonts/Selawik-variable.ttf";
+        let Ok(bytes) = std::fs::read(std::path::Path::new("target/data").join(rel)) else {
+            crate::test_data::not_run("glyf planar hints isolation", rel);
+            return;
+        };
+        let n = |v: i32| (v + 139) as u8;
+        let cff_glyph = vec![
+            n(0),
+            n(50),
+            1, // hstem
+            n(0),
+            n(0),
+            21, // rmoveto
+            n(100),
+            n(0),
+            5, // rlineto
+            n(0),
+            n(100),
+            5, // rlineto
+            n(-100),
+            n(0),
+            5,  // rlineto
+            14, // endchar
+        ];
+        let cff_inst = instance(cff_font(&[vec![14], cff_glyph]));
+        let glyf_face = Arc::new(Face::parse(Cow::Owned(bytes), 0).unwrap());
+        let glyf_inst = FaceInstance::new(glyf_face.clone(), &[]);
+
+        // Pollute `scratch.outline.hints` with a CFF draw first.
+        let mut polluted = Scratch::default();
+        cff_inst
+            .raster(1, 16.0, [0.0, 0.0], Mode::None, &mut polluted)
+            .unwrap();
+        assert!(!polluted.hints().stems.is_empty());
+
+        // Now draw an overlapping `glyf` glyph on the same polluted `Scratch`.
+        for gid in 0..glyf_face.glyph_count.min(200) {
+            let Some(_) = glyf_inst.raster(gid, 20.0, [0.0, 0.0], Mode::None, &mut polluted) else {
+                continue;
+            };
+            if glyf_inst.glyph_states().get(gid) != STATE_PLANAR {
+                continue;
+            }
+            // Drawing that cached `glyf` glyph on a fresh `Scratch` must leave hints empty.
+            let mut fresh = Scratch::default();
+            glyf_inst
+                .raster(gid, 20.0, [0.0, 0.0], Mode::None, &mut fresh)
+                .unwrap();
+            assert!(
+                fresh.hints().stems.is_empty() && fresh.hints().masks.is_empty(),
+                "glyf PlanarGlyph captured stale CFF hints for gid {gid}"
+            );
+            return;
+        }
+        panic!("expected at least one planarised glyph in {rel}");
     }
 }

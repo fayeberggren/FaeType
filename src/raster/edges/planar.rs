@@ -67,7 +67,8 @@ impl PlanarGlyph {
 struct ArcPiece {
     curve: Curve,
     orig_idx: usize,
-    t_mid_orig: f64,
+    t0_orig: f64,
+    t1_orig: f64,
     contour: usize,
     split_start: bool,
     split_end: bool,
@@ -164,44 +165,51 @@ impl std::fmt::Debug for PlanarScratch {
 impl PlanarScratch {
     /// Total heap bytes currently retained by all reusable vectors. O(1).
     pub fn bytes_kept(&self) -> usize {
-        self.curves.capacity() * std::mem::size_of::<Curve>()
-            + self.contour_of.capacity() * std::mem::size_of::<usize>()
-            + self.bboxes.capacity() * std::mem::size_of::<[f64; 4]>()
-            + self.grid_l.capacity()
-            + self.grid_t.capacity()
-            + self.grid_ir.capacity()
-            + self.grid_ib.capacity()
-            + self.pairs.capacity() * std::mem::size_of::<(usize, usize)>()
-            + self.split_events.capacity() * std::mem::size_of::<(usize, f64)>()
-            + self.isect_pts.capacity() * std::mem::size_of::<P2>()
-            + self.arcs.capacity() * std::mem::size_of::<ArcPiece>()
-            + self.arc_mids.capacity() * std::mem::size_of::<P2>()
-            + self.mid_order.capacity() * std::mem::size_of::<usize>()
-            + self.arc_group.capacity() * std::mem::size_of::<usize>()
-            + self.groups.capacity() * std::mem::size_of::<Group>()
-            + self.group_members.capacity() * std::mem::size_of::<usize>()
-            + self.contour_spans.capacity() * std::mem::size_of::<(usize, usize)>()
-            + self.hit_pts.capacity() * std::mem::size_of::<P2>()
-            + self.group_visited.capacity() * std::mem::size_of::<bool>()
-            + self.chain_groups.capacity() * std::mem::size_of::<usize>()
-            + self.chain_arcs.capacity() * std::mem::size_of::<usize>()
-            + self.chains.capacity() * std::mem::size_of::<ChainInfo>()
-            + self.half_edges.capacity() * std::mem::size_of::<HalfEdge>()
-            + self.he_order.capacity() * std::mem::size_of::<usize>()
-            + self.vert_counts.capacity() * std::mem::size_of::<u32>()
-            + self.vert_offsets.capacity() * std::mem::size_of::<u32>()
-            + self.vert_cursor.capacity() * std::mem::size_of::<u32>()
-            + self.vert_he.capacity() * std::mem::size_of::<usize>()
-            + self.vert_ok.capacity() * std::mem::size_of::<bool>()
-            + self.vert_done.capacity() * std::mem::size_of::<bool>()
-            + self.bfs_queue.capacity() * std::mem::size_of::<usize>()
-            + self.kept.capacity() * std::mem::size_of::<Curve>()
-            + self.snap_pts.capacity() * std::mem::size_of::<P2>()
-            + self.snap_order.capacity() * std::mem::size_of::<usize>()
-            + self.snap_rep.capacity() * std::mem::size_of::<u32>()
-            + self.out_lines.capacity() * std::mem::size_of::<[f32; 4]>()
-            + self.out_quads.capacity() * std::mem::size_of::<[f32; 6]>()
-            + self.out_cubics.capacity() * std::mem::size_of::<[f32; 8]>()
+        macro_rules! cap_bytes {
+            ($($field:ident : $ty:ty),+ $(,)?) => {
+                0 $(+ self.$field.capacity() * std::mem::size_of::<$ty>())+
+            };
+        }
+        cap_bytes!(
+            curves: Curve,
+            contour_of: usize,
+            bboxes: [f64; 4],
+            grid_l: u8,
+            grid_t: u8,
+            grid_ir: u8,
+            grid_ib: u8,
+            pairs: (usize, usize),
+            split_events: (usize, f64),
+            isect_pts: P2,
+            arcs: ArcPiece,
+            arc_mids: P2,
+            mid_order: usize,
+            arc_group: usize,
+            groups: Group,
+            group_members: usize,
+            contour_spans: (usize, usize),
+            hit_pts: P2,
+            group_visited: bool,
+            chain_groups: usize,
+            chain_arcs: usize,
+            chains: ChainInfo,
+            half_edges: HalfEdge,
+            he_order: usize,
+            vert_counts: u32,
+            vert_offsets: u32,
+            vert_cursor: u32,
+            vert_he: usize,
+            vert_ok: bool,
+            vert_done: bool,
+            bfs_queue: usize,
+            kept: Curve,
+            snap_pts: P2,
+            snap_order: usize,
+            snap_rep: u32,
+            out_lines: [f32; 4],
+            out_quads: [f32; 6],
+            out_cubics: [f32; 8],
+        )
     }
 }
 
@@ -564,6 +572,74 @@ fn bernstein_sign_changes(c: &[f64], eps: f64) -> (usize, f64, f64) {
     (changes, lo, hi)
 }
 
+/// Safeguarded Newton–bisection refinement of a bracketed unique root of
+/// Bernstein polynomial `c` on `[0, 1]`. O(`iters` · d²) for degree `d`.
+#[inline(always)]
+fn refine_bernstein_root(c: &[f64], f_eps: f64, span_eps: f64, iters: usize) -> f64 {
+    let n = c.len() - 1;
+    let fa = c[0];
+    let fb = c[n];
+    if fa == 0.0 {
+        return 0.0;
+    }
+    if fb == 0.0 {
+        return 1.0;
+    }
+    let (mut a, mut b) = (0.0f64, 1.0f64);
+    let mut u = (-fa / (fb - fa)).clamp(0.05, 0.95);
+    for _ in 0..iters {
+        let (fu, dfu) = bernstein_eval_deriv(c, u);
+        if fu.abs() <= f_eps || (b - a) < span_eps {
+            break;
+        }
+        if (fa < 0.0) == (fu < 0.0) {
+            a = u;
+        } else {
+            b = u;
+        }
+        let next = if dfu.abs() > 1e-30 {
+            u - fu / dfu
+        } else {
+            0.5 * (a + b)
+        };
+        u = if next > a && next < b {
+            next
+        } else {
+            0.5 * (a + b)
+        };
+    }
+    u
+}
+
+/// Clusters 2D points within `eps` via x-sorted greedy sweep, writing each
+/// point's canonical cluster representative index into `reps`.
+/// O(p log p) for `p` points.
+fn cluster_points_x(pts: &[P2], order: &mut Vec<usize>, reps: &mut Vec<u32>, eps: f64) {
+    let n = pts.len();
+    order.clear();
+    order.extend(0..n);
+    order.sort_unstable_by(|&a, &b| pts[a][0].total_cmp(&pts[b][0]));
+    reps.clear();
+    reps.resize(n, u32::MAX);
+    let eps2 = eps * eps;
+    for pos in 0..n {
+        let i = order[pos];
+        if reps[i] != u32::MAX {
+            continue;
+        }
+        let pi = pts[i];
+        reps[i] = i as u32;
+        for &j in &order[(pos + 1)..] {
+            if pts[j][0] - pi[0] > eps {
+                break;
+            }
+            if reps[j] == u32::MAX && dist2(pi, pts[j]) <= eps2 {
+                reps[j] = i as u32;
+            }
+        }
+    }
+}
+
 /// Stack-allocated root isolator for Bernstein polynomial `c` (degree <= 9).
 /// Returns `None` if root storage overflows or subdivision exceeds the node budget.
 /// O(d² · R · log(1/eps)) for degree `d` and `R` roots.
@@ -607,31 +683,7 @@ fn isolate_bernstein_roots_stack(c: &[f64], scale_g: f64, roots: &mut [f64; 12])
         return Some(n_roots);
     }
     if ch0 == 1 && c[0].abs() > eps_zero && c[n].abs() > eps_zero && (c[0] * c[n] < 0.0) {
-        let (mut a, mut b) = (0.0f64, 1.0f64);
-        let mut fa = c[0];
-        let mut u = (-c[0] / (c[n] - c[0])).clamp(0.05, 0.95);
-        for _ in 0..12 {
-            let (fu, dfu) = bernstein_eval_deriv(c, u);
-            if fu.abs() <= 1e-13 * scale_g.max(1e-30) || (b - a) < 1e-12 {
-                break;
-            }
-            if (fa <= 0.0 && fu <= 0.0) || (fa >= 0.0 && fu >= 0.0) {
-                a = u;
-                fa = fu;
-            } else {
-                b = u;
-            }
-            let next = if dfu.abs() > 1e-30 {
-                u - fu / dfu
-            } else {
-                0.5 * (a + b)
-            };
-            u = if next > a && next < b {
-                next
-            } else {
-                0.5 * (a + b)
-            };
-        }
+        let u = refine_bernstein_root(c, 1e-13 * scale_g.max(1e-30), 1e-12, 12);
         return push_root(u).then_some(n_roots);
     }
 
@@ -681,31 +733,7 @@ fn isolate_bernstein_roots_stack(c: &[f64], scale_g: f64, roots: &mut [f64; 12])
             continue;
         }
         if changes == 1 && p[0].abs() > eps_zero && p[n].abs() > eps_zero && (p[0] * p[n] < 0.0) {
-            let (mut a, mut b) = (0.0f64, 1.0f64);
-            let mut fa = p[0];
-            let mut u = (-p[0] / (p[n] - p[0])).clamp(0.05, 0.95);
-            for _ in 0..12 {
-                let (fu, dfu) = bernstein_eval_deriv(p, u);
-                if fu.abs() <= 1e-13 * scale_g.max(1e-30) || (b - a) < 1e-12 {
-                    break;
-                }
-                if (fa <= 0.0 && fu <= 0.0) || (fa >= 0.0 && fu >= 0.0) {
-                    a = u;
-                    fa = fu;
-                } else {
-                    b = u;
-                }
-                let next = if dfu.abs() > 1e-30 {
-                    u - fu / dfu
-                } else {
-                    0.5 * (a + b)
-                };
-                u = if next > a && next < b {
-                    next
-                } else {
-                    0.5 * (a + b)
-                };
-            }
+            let u = refine_bernstein_root(p, 1e-13 * scale_g.max(1e-30), 1e-12, 12);
             if !push_root(t0 + u * (t1 - t0)) {
                 return None;
             }
@@ -765,16 +793,6 @@ fn bern_mul_6x3(a: [f64; 7], b: [f64; 4]) -> [f64; 10] {
 }
 
 #[inline(always)]
-fn bern_elev_3_to_9(a: [f64; 4]) -> [f64; 10] {
-    bern_mul_6x3([1.0; 7], a)
-}
-
-#[inline(always)]
-fn bern_elev_6_to_9(a: [f64; 7]) -> [f64; 10] {
-    bern_mul_6x3(a, [1.0; 4])
-}
-
-#[inline(always)]
 fn bern_sq_2(u: [f64; 3]) -> [f64; 5] {
     [
         u[0] * u[0],
@@ -794,11 +812,6 @@ fn bern_elev_2_to_4(v: [f64; 3]) -> [f64; 5] {
         0.5 * (v[1] + v[2]),
         v[2],
     ]
-}
-
-#[inline(always)]
-fn bern_elev_3_to_6(v: [f64; 4]) -> [f64; 7] {
-    bern_mul_3x3(v, [1.0; 4])
 }
 
 /// Closed-form crunode (self-intersection) solver for a polynomial cubic. O(1).
@@ -869,6 +882,14 @@ impl HitBuf {
         }
         self.data[self.len] = (s, t);
         self.len += 1;
+    }
+    #[inline(always)]
+    fn push_swapped(&mut self, s: f64, t: f64, swap: bool) {
+        if swap {
+            self.push(t, s);
+        } else {
+            self.push(s, t);
+        }
     }
     #[inline(always)]
     fn as_slice(&self) -> &[(f64, f64)] {
@@ -977,7 +998,23 @@ fn invert_collinear_quad(pts: [P2; 3], p: P2) -> f64 {
     }
 }
 
-/// Line vs curve intersection via signed-distance root isolation. Returns `false` on overflow.
+/// Solves `c2·t² + c1·t + c0 = 0` via the Citardauq form when `disc > 0`. O(1).
+#[inline(always)]
+fn quad_two_roots(c0: f64, c1: f64, c2: f64, disc: f64) -> (f64, f64) {
+    let r = disc.sqrt();
+    let q = -0.5 * (c1 + r.copysign(c1));
+    let t1 = if q.abs() > 1e-30 {
+        q / c2
+    } else {
+        -c1 / (2.0 * c2)
+    };
+    let t2 = if q.abs() > 1e-30 { c0 / q } else { t1 };
+    (t1, t2)
+}
+
+/// Line vs quadratic/cubic intersection via signed-distance root isolation.
+/// Returns `false` on overflow.
+/// O(1) for quadratics; O(d² · R · log(1/eps)) for cubics (`d = 3`).
 fn intersect_line_curve(a: [P2; 2], b: &Curve, tol: f64, swap: bool, hits: &mut HitBuf) -> bool {
     let da = sub(a[1], a[0]);
     let la2 = dot(da, da);
@@ -996,30 +1033,13 @@ fn intersect_line_curve(a: [P2; 2], b: &Curve, tol: f64, swap: bool, hits: &mut 
             let sc = s.clamp(0.0, 1.0);
             let pa = lerp(a[0], a[1], sc);
             if dist2(pa, p) <= tol * tol * 16.0 {
-                if swap {
-                    hits.push(t, sc);
-                } else {
-                    hits.push(sc, t);
-                }
+                hits.push_swapped(sc, t, swap);
             }
         }
     };
 
     match *b {
-        Curve::Line(bl) => {
-            if swap {
-                let mut tmp = HitBuf::new();
-                intersect_line_line(bl, a, tol, &mut tmp);
-                if tmp.overflow {
-                    return false;
-                }
-                for &(t, s) in tmp.as_slice() {
-                    hits.push(t, s);
-                }
-            } else {
-                intersect_line_line(a, bl, tol, hits);
-            }
-        }
+        Curve::Line(_) => unreachable!("line-line handled by intersect_pair_mubasis"),
         Curve::Quad([q0, q1, q2]) => {
             let h = [signed_dist(q0), signed_dist(q1), signed_dist(q2)];
             let lo = h[0].min(h[1]).min(h[2]);
@@ -1033,11 +1053,7 @@ fn intersect_line_curve(a: [P2; 2], b: &Curve, tol: f64, swap: bool, hits: &mut 
                 for (s, pa) in [(0.0, a[0]), (1.0, a[1])] {
                     let t = invert_collinear_quad([q0, q1, q2], pa);
                     if dist2(b.eval(t), pa) <= tol * tol * 16.0 {
-                        if swap {
-                            hits.push(t, s);
-                        } else {
-                            hits.push(s, t);
-                        }
+                        hits.push_swapped(s, t, swap);
                     }
                 }
                 return !hits.overflow;
@@ -1055,14 +1071,7 @@ fn intersect_line_curve(a: [P2; 2], b: &Curve, tol: f64, swap: bool, hits: &mut 
             } else {
                 let disc = c1 * c1 - 4.0 * c2 * c0;
                 if disc >= 0.0 {
-                    let r = disc.sqrt();
-                    let q = -0.5 * (c1 + r.copysign(c1));
-                    let t1 = if q.abs() > 1e-30 {
-                        q / c2
-                    } else {
-                        -c1 / (2.0 * c2)
-                    };
-                    let t2 = if q.abs() > 1e-30 { c0 / q } else { t1 };
+                    let (t1, t2) = quad_two_roots(c0, c1, c2, disc);
                     if (-1e-7..=1.0 + 1e-7).contains(&t1) {
                         add_t(t1.clamp(0.0, 1.0));
                     }
@@ -1111,6 +1120,7 @@ fn intersect_line_curve(a: [P2; 2], b: &Curve, tol: f64, swap: bool, hits: &mut 
 
 /// Quadratic vs quadratic/cubic intersection via μ-basis implicitisation.
 /// Returns `false` on root-isolator or hit-buffer overflow.
+/// O(d² · R · log(1/eps)) for resultant degree `d <= 6` and `R <= 6` roots.
 fn intersect_quad_curve_mubasis(
     a_pts: [P2; 3],
     b: &Curve,
@@ -1133,11 +1143,7 @@ fn intersect_quad_curve_mubasis(
             let pt = b.eval(t);
             let s = invert_collinear_quad(a_pts, pt);
             if dist2(a_curve.eval(s), pt) <= tol * tol * 16.0 {
-                if swap {
-                    hits.push(t, s);
-                } else {
-                    hits.push(s, t);
-                }
+                hits.push_swapped(s, t, swap);
             }
         }
         return !hits.overflow;
@@ -1148,7 +1154,7 @@ fn intersect_quad_curve_mubasis(
 
     let mut roots = [0.0f64; 12];
     let nr = match *b {
-        Curve::Line(bl) => return intersect_line_curve(bl, &a_curve, tol, !swap, hits),
+        Curve::Line(_) => unreachable!("line-quad handled by intersect_pair_mubasis"),
         Curve::Quad([q0, q1, q2]) => {
             let u = [l0(q0), l0(q1), l0(q2)];
             let v = [l1(q0), l1(q1), l1(q2)];
@@ -1176,11 +1182,7 @@ fn intersect_quad_curve_mubasis(
                     if (-1e-6..=1.0 + 1e-6).contains(&s)
                         && dist2(a_curve.eval(s.clamp(0.0, 1.0)), q) <= tol * tol * 16.0
                     {
-                        if swap {
-                            hits.push(t, s);
-                        } else {
-                            hits.push(s, t);
-                        }
+                        hits.push_swapped(s, t, swap);
                     }
                 }
                 let b1 = scale(sub(q1, q0), 2.0);
@@ -1192,11 +1194,7 @@ fn intersect_quad_curve_mubasis(
                         if (-1e-6..=1.0 + 1e-6).contains(&t)
                             && dist2(b.eval(t.clamp(0.0, 1.0)), pa) <= tol * tol * 16.0
                         {
-                            if swap {
-                                hits.push(t, s);
-                            } else {
-                                hits.push(s, t);
-                            }
+                            hits.push_swapped(s, t, swap);
                         }
                     }
                 }
@@ -1214,7 +1212,7 @@ fn intersect_quad_curve_mubasis(
             let u = [l0(q0), l0(q1), l0(q2), l0(q3)];
             let v = [l1(q0), l1(q1), l1(q2), l1(q3)];
             let u2 = bern_mul_3x3(u, u);
-            let ve = bern_elev_3_to_6(v);
+            let ve = bern_mul_3x3(v, [1.0; 4]);
             let mut g = [0.0f64; 7];
             let mut mx = 0.0f64;
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -1243,11 +1241,7 @@ fn intersect_quad_curve_mubasis(
         if (-1e-5..=1.0 + 1e-5).contains(&s) {
             let (ps, pt_p, err2) = polish_2d(&a_curve, b, s.clamp(0.0, 1.0), t);
             if err2 <= tol2 {
-                if swap {
-                    hits.push(pt_p, ps);
-                } else {
-                    hits.push(ps, pt_p);
-                }
+                hits.push_swapped(ps, pt_p, swap);
             }
         }
     }
@@ -1256,6 +1250,7 @@ fn intersect_quad_curve_mubasis(
 
 /// Cubic vs cubic intersection via Cayley–Bézout implicitisation.
 /// Returns `false` for degenerate vanishing resultants or root/hit overflow.
+/// O(d² · R · log(1/eps)) for resultant degree `d = 9` and `R <= 9` roots.
 fn intersect_cubic_cubic_mubasis(
     a_pts: [P2; 4],
     b_pts: [P2; 4],
@@ -1311,8 +1306,8 @@ fn intersect_cubic_cubic_mubasis(
     for k in 0..7 {
         d6[k] = -b21 * l3_sq[k] + 2.0 * b31 * l2_l3[k] - b32 * l2_sq[k] + b32 * l1_l3[k];
     }
-    let d6_9 = bern_elev_6_to_9(d6);
-    let d3_9 = bern_elev_3_to_9(l1);
+    let d6_9 = bern_mul_6x3(d6, [1.0; 4]);
+    let d3_9 = bern_mul_6x3([1.0; 7], l1);
     let c_l1 = b32 * b21 - b31 * b31;
 
     let mut g = [0.0f64; 10];
@@ -1329,7 +1324,7 @@ fn intersect_cubic_cubic_mubasis(
     let a_curve = Curve::Cubic(a_pts);
     let b_curve = Curve::Cubic(b_pts);
     if mx <= 1e-13 {
-        // Exact identical or reversed cubic pair: emit matching endpoints without Fat-Line.
+        // Vanishing resultant: emit matching endpoints for identical or reversed cubic pairs.
         let tol2 = tol * tol * 16.0;
         let same = (0..4).all(|k| dist2(a_pts[k], b_pts[k]) <= tol2);
         let rev = (0..4).all(|k| dist2(a_pts[k], b_pts[3 - k]) <= tol2);
@@ -1391,6 +1386,8 @@ fn intersect_cubic_cubic_mubasis(
     !hits.overflow
 }
 
+/// Exact pairwise curve intersection using μ-basis / Cayley–Bézout implicitisation.
+/// O(d² · R · log(1/eps)) for implicitised degree `d <= 9` and `R <= 9` roots.
 fn intersect_pair_mubasis(a: &Curve, b: &Curve, tol: f64, hits: &mut HitBuf) -> bool {
     match (*a, *b) {
         (Curve::Line(al), Curve::Line(bl)) => {
@@ -1518,6 +1515,7 @@ unsafe fn broadphase_avx2(bboxes: &[[f64; 4]], global: [f64; 4], pad: f64, sc: &
 }
 
 /// Counts signed +X ray crossings of curve `c` from `[px, py]`. Returns `None` on root overflow.
+/// O(1) for lines/quadratics and monotone cubics; O(d² · R · log(1/eps)) for non-monotone cubics (`d = 3`).
 #[inline(always)]
 fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f64>) -> Option<i32> {
     if py < bbox[1] || py > bbox[3] || px > bbox[2] {
@@ -1550,6 +1548,7 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
             let c0 = y0;
             let mut ts = [0.0f64; 2];
             let mut nt = 0usize;
+            let mut is_double = false;
             if c2.abs() <= 1e-13 * (c0.abs() + c1.abs()).max(1e-30) {
                 if c1.abs() > 1e-15 {
                     let t = -c0 / c1;
@@ -1560,20 +1559,22 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
                 }
             } else {
                 let disc = c1 * c1 - 4.0 * c2 * c0;
-                if disc >= 0.0 {
-                    let r = disc.sqrt();
-                    let q = -0.5 * (c1 + r.copysign(c1));
-                    let t1 = if q.abs() > 1e-30 {
-                        q / c2
-                    } else {
-                        -c1 / (2.0 * c2)
-                    };
-                    let t2 = if q.abs() > 1e-30 { c0 / q } else { t1 };
+                if disc == 0.0 {
+                    // Tangency: keep only endpoint hits; interior double roots contribute 0.
+                    let t = -c1 / (2.0 * c2);
+                    if (0.0..=1.0).contains(&t) {
+                        ts[nt] = t;
+                        nt += 1;
+                        is_double = true;
+                    }
+                } else if disc > 0.0 {
+                    // Keep both roots without deduplication so near-tangent interior pairs cancel.
+                    let (t1, t2) = quad_two_roots(c0, c1, c2, disc);
                     if (0.0..=1.0).contains(&t1) {
                         ts[nt] = t1;
                         nt += 1;
                     }
-                    if (0.0..=1.0).contains(&t2) && (nt == 0 || (t2 - ts[0]).abs() > 1e-11) {
+                    if (0.0..=1.0).contains(&t2) {
                         ts[nt] = t2;
                         nt += 1;
                     }
@@ -1588,18 +1589,18 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
                 }
                 let dy = 2.0 * ((1.0 - t) * (y1 - y0) + t * (y2 - y1));
                 let step = if t <= 1e-12 {
-                    if dy > 0.0 || (dy == 0.0 && y2 > y0) {
+                    if y0 <= 0.0 && (dy > 0.0 || (dy == 0.0 && y2 > y0)) {
                         1
                     } else {
                         continue;
                     }
                 } else if t >= 1.0 - 1e-12 {
-                    if dy < 0.0 || (dy == 0.0 && y0 > y2) {
+                    if y2 <= 0.0 && (dy < 0.0 || (dy == 0.0 && y0 > y2)) {
                         -1
                     } else {
                         continue;
                     }
-                } else if dy == 0.0 {
+                } else if is_double || dy == 0.0 {
                     continue;
                 } else if dy > 0.0 {
                     1
@@ -1631,29 +1632,7 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
                 if exclude_t.is_some() {
                     return Some(0);
                 }
-                let (mut a, mut b) = (0.0f64, 1.0f64);
-                let mut u = (-y0 / (y3 - y0)).clamp(0.05, 0.95);
-                for _ in 0..8 {
-                    let (fu, dfu) = bernstein_eval_deriv(&h, u);
-                    if fu.abs() <= 1e-12 * sc || (b - a) < 1e-11 {
-                        break;
-                    }
-                    if (y0 <= 0.0 && fu <= 0.0) || (y0 > 0.0 && fu >= 0.0) {
-                        a = u;
-                    } else {
-                        b = u;
-                    }
-                    let next = if dfu.abs() > 1e-30 {
-                        u - fu / dfu
-                    } else {
-                        0.5 * (a + b)
-                    };
-                    u = if next > a && next < b {
-                        next
-                    } else {
-                        0.5 * (a + b)
-                    };
-                }
+                let u = refine_bernstein_root(&h, 1e-12 * sc, 1e-11, 8);
                 return Some(if c.eval(u)[0] > px {
                     if mono_inc { 1 } else { -1 }
                 } else {
@@ -1674,7 +1653,8 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
                 if dy.abs() <= 1e-12 * sc {
                     // Tangency, horizontal endpoint, or inflection: classify
                     // analytically from higher derivatives so odd-multiplicity
-                    // crossings and half-open endpoints are never dropped.
+                    // crossings and half-open endpoints are never dropped, while
+                    // interior horizontal tangencies contribute 0.
                     let mt = 1.0 - t;
                     let d2y =
                         6.0 * ((h[2] - 2.0 * h[1] + h[0]) * mt + (h[3] - 2.0 * h[2] + h[1]) * t);
@@ -1685,14 +1665,14 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
                         dy = if d2y.abs() > 1e-12 * sc { -d2y } else { d3y };
                     } else if d2y.abs() <= 1e-12 * sc && d3y.abs() > 1e-12 * sc {
                         dy = d3y;
-                    } else if dy.abs() <= 1e-14 * sc {
+                    } else {
                         continue;
                     }
                 }
-                if t <= 1e-12 && dy <= 0.0 {
+                if t <= 1e-12 && (h[0] > 0.0 || dy <= 0.0) {
                     continue;
                 }
-                if t >= 1.0 - 1e-12 && dy >= 0.0 {
+                if t >= 1.0 - 1e-12 && (h[3] > 0.0 || dy >= 0.0) {
                     continue;
                 }
                 if c.eval(t)[0] > px {
@@ -1705,6 +1685,7 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
 }
 
 /// Counts signed +Y ray crossings of curve `c` from `[px, py]`. Returns `None` on root overflow.
+/// O(as for [`ray_x_crossings`]).
 #[inline(always)]
 fn ray_y_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f64>) -> Option<i32> {
     if px < bbox[0] || px > bbox[2] || py > bbox[3] {
@@ -1788,10 +1769,12 @@ fn push_simplified_curve(
 }
 
 /// Ingests `commands` into `sc.curves` / `sc.contour_of`, rejecting non-finite
-/// coordinates or outlines exceeding [`MAX_IN_CURVES`]. O(c) for `c` commands.
+/// coordinates, magnitudes beyond [`MAX_RAW`], or outlines exceeding
+/// [`MAX_IN_CURVES`]. O(c) for `c` commands.
 fn ingest_commands(commands: &[Command], sc: &mut PlanarScratch) -> Option<f64> {
     sc.curves.clear();
     sc.contour_of.clear();
+    let max_raw = f64::from(MAX_RAW);
     let mut cid = 0usize;
     let mut start = [0.0f64; 2];
     let mut pen = [0.0f64; 2];
@@ -1803,7 +1786,7 @@ fn ingest_commands(commands: &[Command], sc: &mut PlanarScratch) -> Option<f64> 
         f64::NEG_INFINITY,
     );
     let mut upd = |p: P2| -> bool {
-        if !p[0].is_finite() || !p[1].is_finite() {
+        if !p[0].is_finite() || !p[1].is_finite() || p[0].abs() > max_raw || p[1].abs() > max_raw {
             return false;
         }
         min_x = min_x.min(p[0]);
@@ -1812,21 +1795,33 @@ fn ingest_commands(commands: &[Command], sc: &mut PlanarScratch) -> Option<f64> 
         max_y = max_y.max(p[1]);
         true
     };
+    let close_contour = |open: &mut bool,
+                         pen: &mut P2,
+                         start: P2,
+                         cid: &mut usize,
+                         curves: &mut Vec<Curve>,
+                         contour_of: &mut Vec<usize>| {
+        if *open {
+            if dist2(*pen, start) > 1e-18 {
+                push_simplified_curve(Curve::Line([*pen, start]), *cid, curves, contour_of);
+            }
+            *pen = start;
+            *cid += 1;
+            *open = false;
+        }
+    };
 
     for &cmd in commands {
         match cmd {
             Command::Move([x, y]) => {
-                if open && dist2(pen, start) > 1e-18 {
-                    push_simplified_curve(
-                        Curve::Line([pen, start]),
-                        cid,
-                        &mut sc.curves,
-                        &mut sc.contour_of,
-                    );
-                }
-                if open {
-                    cid += 1;
-                }
+                close_contour(
+                    &mut open,
+                    &mut pen,
+                    start,
+                    &mut cid,
+                    &mut sc.curves,
+                    &mut sc.contour_of,
+                );
                 start = [f64::from(x), f64::from(y)];
                 pen = start;
                 if !upd(pen) {
@@ -1885,35 +1880,30 @@ fn ingest_commands(commands: &[Command], sc: &mut PlanarScratch) -> Option<f64> 
                 open = true;
             }
             Command::Close => {
-                if open && dist2(pen, start) > 1e-18 {
-                    push_simplified_curve(
-                        Curve::Line([pen, start]),
-                        cid,
-                        &mut sc.curves,
-                        &mut sc.contour_of,
-                    );
-                }
-                pen = start;
-                if open {
-                    cid += 1;
-                }
-                open = false;
+                close_contour(
+                    &mut open,
+                    &mut pen,
+                    start,
+                    &mut cid,
+                    &mut sc.curves,
+                    &mut sc.contour_of,
+                );
             }
         }
         if sc.curves.len() > MAX_IN_CURVES {
             return None;
         }
     }
-    if open && dist2(pen, start) > 1e-18 {
-        push_simplified_curve(
-            Curve::Line([pen, start]),
-            cid,
-            &mut sc.curves,
-            &mut sc.contour_of,
-        );
-        if sc.curves.len() > MAX_IN_CURVES {
-            return None;
-        }
+    close_contour(
+        &mut open,
+        &mut pen,
+        start,
+        &mut cid,
+        &mut sc.curves,
+        &mut sc.contour_of,
+    );
+    if sc.curves.len() > MAX_IN_CURVES {
+        return None;
     }
     if min_x.is_finite() {
         let diag = (max_x - min_x).hypot(max_y - min_y).max(1.0);
@@ -2004,29 +1994,7 @@ fn pack_output(
         sc.snap_pts.push(c.end());
     }
     let np = sc.snap_pts.len();
-    sc.snap_order.clear();
-    sc.snap_order.extend(0..np);
-    sc.snap_order
-        .sort_unstable_by(|&a, &b| sc.snap_pts[a][0].total_cmp(&sc.snap_pts[b][0]));
-    sc.snap_rep.clear();
-    sc.snap_rep.resize(np, u32::MAX);
-    let snap_eps2 = snap_eps * snap_eps;
-    for pos in 0..np {
-        let i = sc.snap_order[pos];
-        if sc.snap_rep[i] != u32::MAX {
-            continue;
-        }
-        let pi = sc.snap_pts[i];
-        sc.snap_rep[i] = i as u32;
-        for &j in &sc.snap_order[(pos + 1)..] {
-            if sc.snap_pts[j][0] - pi[0] > snap_eps {
-                break;
-            }
-            if sc.snap_rep[j] == u32::MAX && dist2(pi, sc.snap_pts[j]) <= snap_eps2 {
-                sc.snap_rep[j] = i as u32;
-            }
-        }
-    }
+    cluster_points_x(&sc.snap_pts, &mut sc.snap_order, &mut sc.snap_rep, snap_eps);
 
     let [mut e_min_x, mut e_min_y, mut e_max_x, mut e_max_y] = [
         f32::INFINITY,
@@ -2178,8 +2146,8 @@ fn pack_output(
 /// degenerate resultant or root-isolator overflow occurs, or any output
 /// coordinate is non-finite or exceeds `MAX_RAW`.
 ///
-/// O(n² / 32 + m log m + E log E) for `n` input curves, `m` split arcs, and
-/// `E` maximal chains.
+/// O(n² / 32 + m log m + E log E + C · n) for `n` input curves, `m` split arcs,
+/// `E` maximal chains, and `C` ray-cast seed components.
 pub fn planarise(
     commands: &[Command],
     rule: FillRule,
@@ -2311,33 +2279,17 @@ pub fn planarise(
         sc.snap_pts.push(c.end());
     }
     let n_ep = sc.snap_pts.len();
-    sc.snap_order.clear();
-    sc.snap_order.extend(0..n_ep);
-    sc.snap_order
-        .sort_unstable_by(|&a, &b| sc.snap_pts[a][0].total_cmp(&sc.snap_pts[b][0]));
-    sc.snap_rep.clear();
-    sc.snap_rep.resize(n_ep, 0);
+    cluster_points_x(&sc.snap_pts, &mut sc.snap_order, &mut sc.snap_rep, coin_eps);
+    sc.vert_counts.clear();
+    sc.vert_counts.resize(n_ep, 0);
+    for &rep in &sc.snap_rep {
+        sc.vert_counts[rep as usize] += 1;
+    }
     let mut has_pinch = false;
-    for pos in 0..n_ep {
-        let i = sc.snap_order[pos];
-        if sc.snap_rep[i] != 0 {
-            continue;
-        }
-        let pi = sc.snap_pts[i];
-        sc.snap_rep[i] = 1;
-        let mut degree = 1usize;
-        for &j in &sc.snap_order[(pos + 1)..] {
-            if sc.snap_pts[j][0] - pi[0] > coin_eps {
-                break;
-            }
-            if sc.snap_rep[j] == 0 && dist2(pi, sc.snap_pts[j]) <= coin_eps2 {
-                sc.snap_rep[j] = 1;
-                degree += 1;
-            }
-        }
-        if degree > 2 {
+    for (i, &deg) in sc.vert_counts.iter().enumerate() {
+        if deg > 2 {
             has_pinch = true;
-            sc.isect_pts.push(pi);
+            sc.isect_pts.push(sc.snap_pts[i]);
         }
     }
 
@@ -2367,7 +2319,8 @@ pub fn planarise(
             sc.arcs.push(ArcPiece {
                 curve: sc.curves[i],
                 orig_idx: i,
-                t_mid_orig: 0.5,
+                t0_orig: 0.0,
+                t1_orig: 1.0,
                 contour: sc.contour_of[i],
                 split_start: false,
                 split_end: false,
@@ -2384,7 +2337,8 @@ pub fn planarise(
                     sc.arcs.push(ArcPiece {
                         curve: sub,
                         orig_idx: i,
-                        t_mid_orig: 0.5 * (prev + t),
+                        t0_orig: prev,
+                        t1_orig: t,
                         contour: sc.contour_of[i],
                         split_start: prev > 0.0,
                         split_end: true,
@@ -2399,7 +2353,8 @@ pub fn planarise(
                 sc.arcs.push(ArcPiece {
                     curve: sub,
                     orig_idx: i,
-                    t_mid_orig: 0.5 * (prev + 1.0),
+                    t0_orig: prev,
+                    t1_orig: 1.0,
                     contour: sc.contour_of[i],
                     split_start: prev > 0.0,
                     split_end: false,
@@ -2667,36 +2622,21 @@ pub fn planarise(
     }
 
     let n_he = sc.half_edges.len();
-    sc.he_order.clear();
-    sc.he_order.extend(0..n_he);
-    sc.he_order
-        .sort_unstable_by(|&a, &b| sc.half_edges[a].pt[0].total_cmp(&sc.half_edges[b].pt[0]));
-
     let vert_eps = coin_eps * 2.0;
-    let vert_eps2 = vert_eps * vert_eps;
+    sc.snap_pts.clear();
+    sc.snap_pts.extend(sc.half_edges.iter().map(|he| he.pt));
+    cluster_points_x(&sc.snap_pts, &mut sc.he_order, &mut sc.snap_rep, vert_eps);
     sc.vert_counts.clear();
-    for pos in 0..n_he {
-        let i = sc.he_order[pos];
-        if sc.half_edges[i].vert != u32::MAX {
-            continue;
+    for i in 0..n_he {
+        let rep = sc.snap_rep[i] as usize;
+        if sc.half_edges[rep].vert == u32::MAX {
+            let vid = sc.vert_counts.len() as u32;
+            sc.half_edges[rep].vert = vid;
+            sc.vert_counts.push(0);
         }
-        let vid = sc.vert_counts.len() as u32;
-        let pi = sc.half_edges[i].pt;
+        let vid = sc.half_edges[rep].vert;
         sc.half_edges[i].vert = vid;
-        let mut cnt = 1u32;
-        for &j in &sc.he_order[(pos + 1)..] {
-            if sc.half_edges[j].pt[0] - pi[0] > vert_eps {
-                break;
-            }
-            if sc.half_edges[j].vert != u32::MAX {
-                continue;
-            }
-            if dist2(pi, sc.half_edges[j].pt) <= vert_eps2 {
-                sc.half_edges[j].vert = vid;
-                cnt += 1;
-            }
-        }
-        sc.vert_counts.push(cnt);
+        sc.vert_counts[vid as usize] += 1;
     }
 
     for he in &sc.half_edges {
@@ -2781,8 +2721,15 @@ pub fn planarise(
         }
         let bg = sc.groups[sc.chains[ci].best_group];
         let rep_arc = sc.arcs[bg.rep];
-        let m_pt = rep_arc.curve.eval(0.5);
-        let tang = rep_arc.curve.deriv(0.5);
+        let mut sample = None;
+        for u in [0.5, 0.37, 0.63] {
+            let tg = rep_arc.curve.deriv(u);
+            if dot(tg, tg) > 1e-24 {
+                sample = Some((u, rep_arc.curve.eval(u), tg));
+                break;
+            }
+        }
+        let (u_sample, m_pt, tang) = sample?;
         let use_x_ray = tang[1].abs() >= 0.25 * tang[0].abs();
         let mem_slice =
             &sc.group_members[bg.mem_start as usize..(bg.mem_start + bg.mem_len) as usize];
@@ -2791,8 +2738,9 @@ pub fn planarise(
         for oi in 0..n {
             let mut excl_t: Option<f64> = None;
             for &mi in mem_slice {
-                if sc.arcs[mi].orig_idx == oi {
-                    excl_t = Some(sc.arcs[mi].t_mid_orig);
+                let arc = &sc.arcs[mi];
+                if arc.orig_idx == oi {
+                    excl_t = Some(arc.t0_orig + u_sample * (arc.t1_orig - arc.t0_orig));
                     break;
                 }
             }

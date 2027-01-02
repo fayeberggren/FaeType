@@ -874,6 +874,9 @@ fn check_fill(
                         number(size)
                     ));
                 }
+                let (dw, dh) = (d.width as usize, d.height as usize);
+                let mut got = vec![0u8; dw * dh];
+                scratch.fill(&mut got, dw);
                 for row in 0..h {
                     let y = raster.y + row as i32;
                     for col in 0..w {
@@ -882,13 +885,27 @@ fn check_fill(
                             && x < d.x + d.width as i32
                             && y >= d.y
                             && y < d.y + d.height as i32;
-                        if !in_d && expected[row * w + col] > 1 {
-                            return Err(format!(
-                                "{}: dropped ink {} at ({x}, {y}) outside {d:?} (shape {raster:?}) at {} px",
-                                what(),
-                                expected[row * w + col],
-                                number(size)
-                            ));
+                        if !in_d {
+                            if expected[row * w + col] > 1 {
+                                return Err(format!(
+                                    "{}: dropped ink {} at ({x}, {y}) outside {d:?} (shape {raster:?}) at {} px",
+                                    what(),
+                                    expected[row * w + col],
+                                    number(size)
+                                ));
+                            }
+                        } else {
+                            let gx = (x - d.x) as usize;
+                            let gy = (y - d.y) as usize;
+                            let exp = expected[row * w + col];
+                            let act = got[gy * dw + gx];
+                            if exp.abs_diff(act) > 16 {
+                                return Err(format!(
+                                    "{}: interior mismatch at ({x}, {y}) expected {exp} got {act} (drawn {d:?}, shape {raster:?}) at {} px",
+                                    what(),
+                                    number(size)
+                                ));
+                            }
                         }
                     }
                 }

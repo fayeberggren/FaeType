@@ -401,7 +401,7 @@ impl Trace {
             return;
         }
         let n_eights = total.div_ceil(8);
-        self.eights.reserve_exact(n_eights);
+        room_for(&mut self.eights, n_eights);
         let pad = if let Some(&[ax, ay, ..]) = glyph.lines.first() {
             [ax, ay]
         } else if let Some(&[ax, ay, ..]) = glyph.quads.first() {
