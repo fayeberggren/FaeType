@@ -9,7 +9,10 @@ use super::form::{Extent, MAX_RAW};
 use super::trace::{THIRD, TWO_THIRDS};
 use crate::outline::{Command, Hints, MAX_STEMS, Stem};
 use crate::raster::FillRule;
-use crate::simd::{Kernel, Level};
+#[cfg(any(target_arch = "x86_64", test))]
+use crate::simd::Kernel;
+#[cfg(target_arch = "x86_64")]
+use crate::simd::Level;
 
 /// Hostile / DoS limits guarding planarisation time and memory.
 pub(crate) const MAX_IN_CURVES: usize = 512;

@@ -9,8 +9,10 @@ use faetype::fit::Mode;
 use faetype::outline::cff::{CFF_STACK, CFF2_STACK, MAX_OPS, MAX_SUBR_DEPTH};
 use faetype::outline::glyf::{MAX_DEPTH, MAX_POINTS, MAX_VISITS};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
+use faetype::raster::edges::Drawer;
 use faetype::raster::edges::trace::Trace;
 use faetype::raster::{self, FillRule, Shape};
+use faetype::simd::Kernel;
 use faetype::tables::Error;
 
 use crate::built::{self, Table};
@@ -134,6 +136,21 @@ fn draws(
     // `.notdef`, which is empty, stands for a glyph past a limit.
     let drawn = instance.raster(glyph, size, [0.0; 2], Mode::None, scratch);
     if fits != drawn.is_some() {
+        // Planarisation may trim pure zero-area spikes/contours that still leave
+        // a non-empty `shape` box; accept `fits && drawn.is_none()` only when
+        // every pixel of `shape` is at most 1/255 (1/1024 rounding noise).
+        if fits && drawn.is_none() {
+            let (w, h) = (raster.width as usize, raster.height as usize);
+            let mut expected = vec![0u8; w * h];
+            Drawer::default().fill(Kernel::chosen(), &shape, &raster, &mut expected, w);
+            let max_px = expected.iter().copied().max().unwrap_or(0);
+            if max_px <= 1 {
+                return Ok(());
+            }
+            return Err(format!(
+                "{drawn:?} at {size} px, where its fill keeps its limits: {fits} (max ink {max_px}/255)"
+            ));
+        }
         return Err(format!(
             "{drawn:?} at {size} px, where its fill keeps its limits: {fits}"
         ));
