@@ -59,6 +59,7 @@ mod op {
     pub const S_DIV: u16 = 135;
     pub const U_MOD: u16 = 137;
     pub const S_REM: u16 = 138;
+    pub const U_MUL_EXTENDED: u16 = 151;
     pub const LOGICAL_OR: u16 = 166;
     pub const LOGICAL_AND: u16 = 167;
     pub const LOGICAL_NOT: u16 = 168;
@@ -111,6 +112,7 @@ enum Val {
     Int(u32),
     Bool(bool),
     UVec3([u32; 3]),
+    U32Pair([u32; 2]),
     Ptr(Ptr),
 }
 
@@ -164,12 +166,13 @@ enum Bin {
 }
 
 /// `GLSL.std.450`'s integer functions of the subset: `SAbs` (5), `SMin`
-/// (39), `SMax` (42).
+/// (39), `SMax` (42), `FindUMsb` (75).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ext {
     Abs,
     Min,
     Max,
+    FindUMsb,
 }
 
 /// One decoded instruction of a function's block; IDs index an
@@ -209,6 +212,11 @@ enum Inst {
     Binary {
         result: u32,
         op: Bin,
+        a: u32,
+        b: u32,
+    },
+    UMulExtended {
+        result: u32,
         a: u32,
         b: u32,
     },
@@ -775,6 +783,7 @@ impl Module {
                                 5 => (Ext::Abs, 1),
                                 39 => (Ext::Min, 2),
                                 42 => (Ext::Max, 2),
+                                75 => (Ext::FindUMsb, 1),
                                 other => return Err(format!("GLSL.std.450 instruction {other}")),
                             };
                             operands(2 + arity)?;
@@ -804,6 +813,14 @@ impl Module {
                                 result,
                                 pointer: rest[0],
                                 value: rest[3],
+                            }
+                        }
+                        op::U_MUL_EXTENDED => {
+                            operands(2)?;
+                            Inst::UMulExtended {
+                                result,
+                                a: rest[0],
+                                b: rest[1],
                             }
                         }
                         op::I_ADD => binary(Bin::IAdd)?,
@@ -1384,6 +1401,7 @@ impl Machine<'_, '_> {
                 Val::UVec3(components) if *index < 3 => {
                     (*result, Val::Int(components[*index as usize]))
                 }
+                Val::U32Pair(parts) if *index < 2 => (*result, Val::Int(parts[*index as usize])),
                 other => return Err(format!("an extract from {other:?}")),
             },
             Inst::Bitcast { result, operand } => {
@@ -1400,6 +1418,14 @@ impl Machine<'_, '_> {
                 *result,
                 binary(*op, get(invocation, *a)?, get(invocation, *b)?)?,
             ),
+            Inst::UMulExtended { result, a, b } => {
+                let (a, b) = (int(get(invocation, *a)?)?, int(get(invocation, *b)?)?);
+                let product = u64::from(a) * u64::from(b);
+                (
+                    *result,
+                    Val::U32Pair([product as u32, (product >> 32) as u32]),
+                )
+            }
             Inst::Select {
                 result,
                 condition,
@@ -1421,14 +1447,22 @@ impl Machine<'_, '_> {
             } => {
                 let args = args
                     .iter()
-                    .map(|&arg| get(invocation, arg).and_then(int).map(|bits| bits as i32))
-                    .collect::<Result<Vec<i32>, String>>()?;
+                    .map(|&arg| get(invocation, arg).and_then(int))
+                    .collect::<Result<Vec<u32>, String>>()?;
                 let value = match function {
-                    Ext::Abs => args[0].wrapping_abs(),
-                    Ext::Min => args[0].min(args[1]),
-                    Ext::Max => args[0].max(args[1]),
+                    Ext::Abs => (args[0] as i32).wrapping_abs() as u32,
+                    Ext::Min => (args[0] as i32).min(args[1] as i32) as u32,
+                    Ext::Max => (args[0] as i32).max(args[1] as i32) as u32,
+                    Ext::FindUMsb => {
+                        let u = args[0];
+                        if u == 0 {
+                            u32::MAX
+                        } else {
+                            31 - u.leading_zeros()
+                        }
+                    }
                 };
-                (*result, Val::Int(value as u32))
+                (*result, Val::Int(value))
             }
             Inst::Atomic {
                 adds,

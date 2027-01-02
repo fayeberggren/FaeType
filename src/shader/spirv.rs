@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::ir::{
     Access, Atomic, AtomicTarget, Binary, Compare, Expr, Function, Place, Scalar, Shader, Stmt,
-    Value,
+    Value, ValueType,
 };
 
 const MAGIC: u32 = 0x0723_0203;
@@ -49,6 +49,7 @@ mod op {
     pub const S_DIV: u16 = 135;
     pub const U_MOD: u16 = 137;
     pub const S_REM: u16 = 138;
+    pub const U_MUL_EXTENDED: u16 = 151;
     pub const LOGICAL_OR: u16 = 166;
     pub const LOGICAL_AND: u16 = 167;
     pub const LOGICAL_NOT: u16 = 168;
@@ -114,6 +115,7 @@ mod glsl {
     pub const S_ABS: u32 = 5;
     pub const S_MIN: u32 = 39;
     pub const S_MAX: u32 = 42;
+    pub const FIND_U_MSB: u32 = 75;
 }
 
 /// Appends an instruction: its word count and opcode, then `operands`.
@@ -142,6 +144,8 @@ enum TypeKey {
     Void,
     Function,
     Scalar(Scalar),
+    /// Undecorated two-`u32` struct returned by `OpUMulExtended`.
+    U32Pair,
     /// The `uvec3` of `GlobalInvocationId`.
     UVec3,
     /// The push constants: a `Block` struct of this many `u32` words.
@@ -259,6 +263,12 @@ impl<'a> Emitter<'a> {
                 }
                 id
             }
+            TypeKey::U32Pair => {
+                let u32_ty = self.type_id(TypeKey::Scalar(Scalar::U32));
+                let id = self.id();
+                instruction(&mut self.globals, op::TYPE_STRUCT, &[id, u32_ty, u32_ty]);
+                id
+            }
             TypeKey::UVec3 => {
                 let component = self.type_id(TypeKey::Scalar(Scalar::U32));
                 let id = self.id();
@@ -310,6 +320,13 @@ impl<'a> Emitter<'a> {
         self.type_id(TypeKey::Scalar(scalar))
     }
 
+    fn value_type(&mut self, ty: ValueType) -> u32 {
+        match ty {
+            ValueType::Scalar(scalar) => self.scalar_type(scalar),
+            ValueType::U32Pair => self.type_id(TypeKey::U32Pair),
+        }
+    }
+
     fn pointer_type(&mut self, class: u32, scalar: Scalar) -> u32 {
         let pointee = self.scalar_type(scalar);
         self.type_id(TypeKey::Pointer(class, pointee))
@@ -341,7 +358,10 @@ impl<'a> Emitter<'a> {
     fn operand(&mut self, value: Value) -> u32 {
         let info = &self.shader.values[value.index()];
         if let Expr::Const(bits) = info.expr {
-            return self.constant(info.scalar, bits);
+            let ValueType::Scalar(scalar) = info.ty else {
+                unreachable!("constants are always scalar");
+            };
+            return self.constant(scalar, bits);
         }
         let id = self.values[value.index()];
         debug_assert_ne!(id, 0, "values are computed before use");
@@ -460,8 +480,9 @@ impl<'a> Emitter<'a> {
     fn value(&mut self, value: Value) {
         let shader = self.shader;
         let info = &shader.values[value.index()];
-        let ty = self.scalar_type(info.scalar);
-        let signed = |operand: &Value| shader.values[operand.index()].scalar == Scalar::I32;
+        let ty = self.value_type(info.ty);
+        let signed =
+            |operand: &Value| shader.values[operand.index()].ty == ValueType::Scalar(Scalar::I32);
         let (opcode, operands): (u16, Vec<u32>) = match &info.expr {
             Expr::Const(_) => unreachable!("constants are not computed in code"),
             Expr::InvocationX | Expr::LocalX | Expr::WorkgroupX => {
@@ -519,6 +540,7 @@ impl<'a> Emitter<'a> {
                     Function::Abs => glsl::S_ABS,
                     Function::Min => glsl::S_MIN,
                     Function::Max => glsl::S_MAX,
+                    Function::FindUMsb => glsl::FIND_U_MSB,
                 };
                 let mut words = vec![self.glsl, number];
                 words.extend(arguments.iter().map(|&argument| self.operand(argument)));
@@ -526,6 +548,13 @@ impl<'a> Emitter<'a> {
             }
             Expr::Bitcast(operand) => (op::BITCAST, vec![self.operand(*operand)]),
             Expr::BitCount(operand) => (op::BIT_COUNT, vec![self.operand(*operand)]),
+            Expr::UMulExtended(a, b) => {
+                (op::U_MUL_EXTENDED, vec![self.operand(*a), self.operand(*b)])
+            }
+            Expr::Extract(composite, index) => (
+                op::COMPOSITE_EXTRACT,
+                vec![self.operand(*composite), *index],
+            ),
             Expr::Load(place) => (op::LOAD, vec![self.pointer(*place)]),
             Expr::Atomic {
                 operation,

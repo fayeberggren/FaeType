@@ -570,3 +570,177 @@ fn emits_and_interprets_workgroup_shared_memory_and_barriers() {
     let err = interpret(&divergent, 4, &mut [], &mut out, 1).unwrap_err();
     assert!(err.contains("divergent"), "{err}");
 }
+
+#[test]
+fn emits_and_interprets_umul_extended_and_find_umsb() {
+    let shader = build("wide_and_msb", 8, |b| {
+        let [count] = b.push_constants();
+        let input = b.storage::<u32>(0, 0, Access::Read);
+        let output = b.storage::<u32>(0, 1, Access::ReadWrite);
+        let id = b.invocation_x();
+        b.if_then(id.lt(count), |_| {
+            let a = input.load(id * 2u32);
+            let b_val = input.load(id * 2u32 + 1u32);
+            let (lo, hi) = a.mul_wide(b_val);
+            let hi_only = a.mul_hi(b_val);
+            let msb_a = a.find_umsb();
+            let lz_a = a.leading_zeros();
+            let msb_b = b_val.find_umsb();
+            let lz_b = b_val.leading_zeros();
+            let base = id * 7u32;
+            output.store(base, lo);
+            output.store(base + 1u32, hi);
+            output.store(base + 2u32, hi_only);
+            output.store(base + 3u32, msb_a);
+            output.store(base + 4u32, lz_a);
+            output.store(base + 5u32, msb_b);
+            output.store(base + 6u32, lz_b);
+        });
+    })
+    .unwrap();
+    let words = shader.spirv();
+    validates("wide_and_msb", &words);
+
+    let insts = instructions(&words);
+    // Only the Shader capability (1) is emitted; no Int64 (11).
+    let caps: Vec<u32> = insts
+        .iter()
+        .filter(|&&(op, _)| op == 17)
+        .map(|&(_, ops)| ops[0])
+        .collect();
+    assert_eq!(caps, [1]);
+    // OpUMulExtended (151) produces an undecorated two-u32 OpTypeStruct.
+    let umul_ops: Vec<&[u32]> = insts
+        .iter()
+        .filter(|&&(op, _)| op == 151)
+        .map(|&(_, ops)| ops)
+        .collect();
+    assert_eq!(umul_ops.len(), 2);
+    let pair_ty = umul_ops[0][0];
+    assert_eq!(umul_ops[1][0], pair_ty);
+    let pair_decl = insts
+        .iter()
+        .find(|&&(op, ops)| op == 30 && ops[0] == pair_ty)
+        .expect("OpTypeStruct for U32Pair");
+    assert_eq!(pair_decl.1.len(), 3);
+    assert_eq!(pair_decl.1[1], pair_decl.1[2]);
+    let u32_decl = insts
+        .iter()
+        .find(|&&(op, ops)| op == 21 && ops[0] == pair_decl.1[1])
+        .expect("OpTypeInt for pair member");
+    assert_eq!(&u32_decl.1[1..], &[32, 0]);
+    // No Block (2) decoration on U32Pair and no Offset (35) member decoration on it.
+    assert!(
+        !insts
+            .iter()
+            .any(|&(op, ops)| op == 71 && ops[0] == pair_ty && ops[1] == 2)
+    );
+    assert!(
+        !insts
+            .iter()
+            .any(|&(op, ops)| op == 72 && ops[0] == pair_ty && ops[2] == 35)
+    );
+    // First UMulExtended (mul_wide) extracts 0 and 1; second (mul_hi) extracts 1 only.
+    let extracts_for = |id: u32| -> Vec<u32> {
+        insts
+            .iter()
+            .filter(|&&(op, ops)| op == 81 && ops[2] == id)
+            .map(|&(_, ops)| ops[3])
+            .collect()
+    };
+    assert_eq!(extracts_for(umul_ops[0][1]), [0, 1]);
+    assert_eq!(extracts_for(umul_ops[1][1]), [1]);
+    // GLSL.std.450 FindUMsb (75) is emitted for both operands.
+    let glsl_id = insts
+        .iter()
+        .find(|&&(op, _)| op == 11)
+        .expect("GLSL.std.450 import")
+        .1[0];
+    let find_umsb_count = insts
+        .iter()
+        .filter(|&&(op, ops)| op == 12 && ops[2] == glsl_id && ops[3] == 75)
+        .count();
+    assert_eq!(find_umsb_count, 4);
+
+    let scalars: [u32; 12] = [
+        0,
+        1,
+        2,
+        3,
+        65_536,
+        131_070,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xAAAA_AAAB,
+        u32::MAX - 1,
+        u32::MAX,
+        0x1234_5678,
+    ];
+    let mut pairs: Vec<(u32, u32)> = vec![
+        (0, 0),
+        (0, u32::MAX),
+        (1, u32::MAX),
+        (2, 0x7FFF_FFFF),
+        (2, 0x8000_0000),
+        (0x7FFF_FFFF, 0x7FFF_FFFF),
+        (0x8000_0000, 0x8000_0000),
+        (u32::MAX, u32::MAX),
+        (65_536, 65_536),
+        (131_070, 65_536),
+        (131_070, 131_070),
+    ];
+    for k in scalars {
+        pairs.push((0xAAAA_AAAB, k));
+        pairs.push((k, 0xAAAA_AAAB));
+    }
+    for bit in 0..32u32 {
+        let pow = 1u32 << bit;
+        pairs.push((pow, pow));
+        pairs.push((pow.wrapping_sub(1), pow));
+    }
+    let mut input: Vec<u32> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let mut output = vec![0u32; pairs.len() * 7];
+    interpret(&shader, pairs.len() as u32, &mut input, &mut output, 13).unwrap();
+    for (idx, &(a, b)) in pairs.iter().enumerate() {
+        let prod = u64::from(a) * u64::from(b);
+        let lo = prod as u32;
+        let hi = (prod >> 32) as u32;
+        let expected_msb = |x: u32| {
+            if x == 0 {
+                u32::MAX
+            } else {
+                31 - x.leading_zeros()
+            }
+        };
+        let expected = [
+            lo,
+            hi,
+            hi,
+            expected_msb(a),
+            a.leading_zeros(),
+            expected_msb(b),
+            b.leading_zeros(),
+        ];
+        assert_eq!(
+            &output[idx * 7..idx * 7 + 7],
+            &expected,
+            "pair ({a:#x}, {b:#x})"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "Extract index")]
+fn rejects_out_of_range_pair_extract() {
+    use super::value::Handle;
+    let _ = build("bad_extract", 1, |b| {
+        let x = b.invocation_x();
+        let pair = ir::with(|state| {
+            state.define_typed(
+                ir::ValueType::U32Pair,
+                ir::Expr::UMulExtended(x.value(), x.value()),
+            )
+        });
+        let _ = ir::with(|state| state.define(ir::Scalar::U32, ir::Expr::Extract(pair, 2)));
+    });
+}

@@ -13,7 +13,7 @@
 
 use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Not, Rem, Shl, Shr, Sub};
 
-use super::ir::{self, Binary, Compare, Expr, Function, Scalar, Value};
+use super::ir::{self, Binary, Compare, Expr, Function, Scalar, Value, ValueType};
 
 /// A typed kernel value.
 pub trait Handle: Copy {
@@ -165,6 +165,40 @@ impl U32 {
     /// The same bits as an `I32`.
     pub fn to_i32_bits(self) -> I32 {
         define(Expr::Bitcast(self.0))
+    }
+
+    /// Full 32 × 32 → 64-bit unsigned product, returning `(low, high)`.
+    /// Emits one `OpUMulExtended` and two `OpCompositeExtract`s.
+    pub fn mul_wide(self, rhs: impl Into<U32>) -> (U32, U32) {
+        let rhs = rhs.into();
+        let pair = ir::with(|state| {
+            state.define_typed(ValueType::U32Pair, Expr::UMulExtended(self.0, rhs.0))
+        });
+        (
+            define(Expr::Extract(pair, 0)),
+            define(Expr::Extract(pair, 1)),
+        )
+    }
+
+    /// Upper 32 bits of the full 32 × 32 → 64-bit unsigned product.
+    pub fn mul_hi(self, rhs: impl Into<U32>) -> U32 {
+        let rhs = rhs.into();
+        let pair = ir::with(|state| {
+            state.define_typed(ValueType::U32Pair, Expr::UMulExtended(self.0, rhs.0))
+        });
+        define(Expr::Extract(pair, 1))
+    }
+
+    /// Bit index of the most significant set bit (`GLSL.std.450` `FindUMsb`).
+    /// Returns `0xFFFF_FFFF` when `self == 0`; for `self >= 1`,
+    /// `leading_zeros == 31 - self.find_umsb()`.
+    pub fn find_umsb(self) -> U32 {
+        define(Expr::Call(Function::FindUMsb, vec![self.0]))
+    }
+
+    /// Number of leading zero bits (`0..=32`).
+    pub fn leading_zeros(self) -> U32 {
+        select(self.eq(0u32), U32::lit(32), U32::lit(31) - self.find_umsb())
     }
 }
 

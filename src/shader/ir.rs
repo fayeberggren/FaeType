@@ -20,6 +20,16 @@ pub enum Scalar {
     Bool,
 }
 
+/// The type of an IR value. `U32Pair` is internal and does not implement
+/// `Handle`, keeping variables, buffers, shared arrays, `select`, and binary
+/// operations strictly 32-bit scalar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ValueType {
+    Scalar(Scalar),
+    /// The `(low, high)` 32-bit word pair produced by `OpUMulExtended`.
+    U32Pair,
+}
+
 /// A value the kernel computes, by its index among the kernel's values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Value(u32);
@@ -101,6 +111,7 @@ pub(crate) enum Function {
     Abs,
     Min,
     Max,
+    FindUMsb,
 }
 
 /// Where a load reads or a store writes.
@@ -136,6 +147,10 @@ pub(crate) enum Expr {
     Bitcast(Value),
     /// How many bits are set.
     BitCount(Value),
+    /// Unsigned 32 × 32 → 64-bit product as a `(low, high)` [`ValueType::U32Pair`].
+    UMulExtended(Value, Value),
+    /// Extracts word `0` (low) or `1` (high) from a [`ValueType::U32Pair`].
+    Extract(Value, u32),
     Load(Place),
     /// An atomic operation with `value` on an integer element of a storage
     /// buffer or workgroup-shared array, whose old value it is.
@@ -153,8 +168,11 @@ impl Expr {
         match self {
             Expr::Const(_) | Expr::InvocationX | Expr::LocalX | Expr::WorkgroupX => {}
             Expr::Call(_, values) => values.iter().copied().for_each(f),
-            Expr::Not(value) | Expr::Bitcast(value) | Expr::BitCount(value) => f(*value),
-            Expr::Binary(_, a, b) | Expr::Compare(_, a, b) => {
+            Expr::Not(value)
+            | Expr::Bitcast(value)
+            | Expr::BitCount(value)
+            | Expr::Extract(value, _) => f(*value),
+            Expr::Binary(_, a, b) | Expr::Compare(_, a, b) | Expr::UMulExtended(a, b) => {
                 f(*a);
                 f(*b);
             }
@@ -195,7 +213,7 @@ pub(crate) enum Stmt {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ValueInfo {
-    pub scalar: Scalar,
+    pub ty: ValueType,
     pub expr: Expr,
     /// The block that computes it; [`GLOBAL`] for constants.
     pub scope: u32,
@@ -394,9 +412,56 @@ impl State {
         top.stmts.push(stmt);
     }
 
-    /// A new value of type `scalar` computed by `expr` in the current
+    /// Checks operand and result types for pair and unsigned-MSB expressions.
+    /// O(1).
+    fn check_expr_types(&self, ty: ValueType, expr: &Expr) {
+        match expr {
+            Expr::UMulExtended(a, b) => {
+                assert_eq!(ty, ValueType::U32Pair, "UMulExtended returns U32Pair");
+                assert_eq!(
+                    self.values[a.index()].ty,
+                    ValueType::Scalar(Scalar::U32),
+                    "UMulExtended lhs must be U32"
+                );
+                assert_eq!(
+                    self.values[b.index()].ty,
+                    ValueType::Scalar(Scalar::U32),
+                    "UMulExtended rhs must be U32"
+                );
+            }
+            Expr::Extract(composite, index) => {
+                assert_eq!(
+                    ty,
+                    ValueType::Scalar(Scalar::U32),
+                    "Extract from U32Pair returns U32"
+                );
+                assert_eq!(
+                    self.values[composite.index()].ty,
+                    ValueType::U32Pair,
+                    "Extract composite must be U32Pair"
+                );
+                assert!(
+                    *index < 2,
+                    "Extract index {index} out of bounds for U32Pair"
+                );
+            }
+            Expr::Call(Function::FindUMsb, values) => {
+                assert_eq!(ty, ValueType::Scalar(Scalar::U32), "FindUMsb returns U32");
+                assert_eq!(values.len(), 1, "FindUMsb expects 1 operand");
+                assert_eq!(
+                    self.values[values[0].index()].ty,
+                    ValueType::Scalar(Scalar::U32),
+                    "FindUMsb operand must be U32"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// A new value of type `ty` computed by `expr` in the current
     /// block. O(o × d) for o operands and nesting depth d.
-    pub(crate) fn define(&mut self, scalar: Scalar, expr: Expr) -> Value {
+    pub(crate) fn define_typed(&mut self, ty: ValueType, expr: Expr) -> Value {
+        self.check_expr_types(ty, &expr);
         let mut operands = Vec::new();
         expr.for_each_operand(|operand| operands.push(operand));
         for operand in operands {
@@ -410,20 +475,22 @@ impl State {
         }
         let value = Value(self.values.len() as u32);
         let scope = self.open.last().expect("the root block stays open").scope;
-        self.values.push(ValueInfo {
-            scalar,
-            expr,
-            scope,
-        });
+        self.values.push(ValueInfo { ty, expr, scope });
         self.push_stmt(Stmt::Let(value));
         value
+    }
+
+    /// A new scalar value of type `scalar` computed by `expr` in the current
+    /// block. O(o × d) for o operands and nesting depth d.
+    pub(crate) fn define(&mut self, scalar: Scalar, expr: Expr) -> Value {
+        self.define_typed(ValueType::Scalar(scalar), expr)
     }
 
     /// A constant of type `scalar` with `bits`, visible everywhere.
     pub(crate) fn constant(&mut self, scalar: Scalar, bits: u32) -> Value {
         let value = Value(self.values.len() as u32);
         self.values.push(ValueInfo {
-            scalar,
+            ty: ValueType::Scalar(scalar),
             expr: Expr::Const(bits),
             scope: GLOBAL,
         });
