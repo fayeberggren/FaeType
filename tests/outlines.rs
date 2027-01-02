@@ -69,8 +69,14 @@ use faetype::face::{Face, FaceInstance, MAX_REFERENCE_WORK, Scratch};
 use faetype::fit::{self, Mode, Reference};
 use faetype::outline::{Command, IDENTITY, MAX_WORK};
 use faetype::paint;
-use faetype::raster::edges::{self, trace::Trace};
+use faetype::raster::edges::{self, Drawer, trace::Trace};
 use faetype::raster::{self, FillRule};
+use faetype::simd::Kernel;
+
+/// Counts glyphs whose planarised raster box shrank or emptied while proving
+/// zero visible ink was dropped.
+static ZERO_INK_SHRUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZERO_INK_NONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 use faetype::stroke::{Cap, Join, Room, StrokeStyle, stroke};
 use faetype::tables::Tag;
 
@@ -848,11 +854,57 @@ fn check_fill(
     }
     let drawn = instance.raster(glyph, size, [0.0, 0.0], Mode::None, scratch);
     if drawn != Some(raster) {
-        return Err(format!(
-            "{}: rastered as {drawn:?} at {} px",
-            what(),
-            number(size)
-        ));
+        // Planarisation may trim pure zero-area spikes/contours, shrinking the
+        // raster box. Prove no visible ink (>= 2/255) was dropped and `.notdef`
+        // was not substituted; 1/255 is allowed because 1/1024 fixed-point
+        // rounding on exact opposing spike segments can leave 1/255 in `shape`.
+        let (w, h) = (raster.width as usize, raster.height as usize);
+        let mut expected = vec![0u8; w * h];
+        Drawer::default().fill(Kernel::chosen(), &shape, &raster, &mut expected, w);
+        match drawn {
+            Some(d) => {
+                let inside = d.x >= raster.x
+                    && d.y >= raster.y
+                    && d.x + d.width as i32 <= raster.x + raster.width as i32
+                    && d.y + d.height as i32 <= raster.y + raster.height as i32;
+                if !inside {
+                    return Err(format!(
+                        "{}: rastered as {d:?} outside {raster:?} at {} px",
+                        what(),
+                        number(size)
+                    ));
+                }
+                for row in 0..h {
+                    let y = raster.y + row as i32;
+                    for col in 0..w {
+                        let x = raster.x + col as i32;
+                        let in_d = x >= d.x
+                            && x < d.x + d.width as i32
+                            && y >= d.y
+                            && y < d.y + d.height as i32;
+                        if !in_d && expected[row * w + col] > 1 {
+                            return Err(format!(
+                                "{}: dropped ink {} at ({x}, {y}) outside {d:?} (shape {raster:?}) at {} px",
+                                what(),
+                                expected[row * w + col],
+                                number(size)
+                            ));
+                        }
+                    }
+                }
+                ZERO_INK_SHRUNK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            None => {
+                if expected.iter().any(|&v| v > 1) {
+                    return Err(format!(
+                        "{}: rastered as None with non-zero ink at {} px",
+                        what(),
+                        number(size)
+                    ));
+                }
+                ZERO_INK_NONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
     let slack = 1 + size as u32 / 64;
     match instance.raster(
@@ -987,10 +1039,12 @@ fn main() -> ExitCode {
         number(not_run.len()),
     );
     println!(
-        "outlines: limits: {} passed, {} failed, {} not run",
+        "outlines: limits: {} passed, {} failed, {} not run ({} shrunk zero-ink, {} emptied zero-ink)",
         number(bounded.passed),
         number(bounded.failed.len()),
         number(limits_not_run.len()),
+        number(ZERO_INK_SHRUNK.load(std::sync::atomic::Ordering::Relaxed)),
+        number(ZERO_INK_NONE.load(std::sync::atomic::Ordering::Relaxed)),
     );
     println!(
         "outlines: limits: the heaviest load spends {} ({}); the heaviest script's reference \

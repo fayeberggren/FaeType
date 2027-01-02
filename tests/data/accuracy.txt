@@ -16,8 +16,8 @@ ComicNeue-Regular.ttf fitted 24 0.371 1.885 3.523
 ComicNeue-Regular.ttf fitted 48 0.429 2.333 4.030
 ComicNeue-Regular.ttf fitted 96 0.466 2.618 3.907
 ComicNeue-Regular.ttf fitted 288 0.397 2.603 4.491
-KaTeX_Main-Regular.ttf unfitted 8 0.395 1.631 2.943
-KaTeX_Main-Regular.ttf unfitted 12 0.409 1.715 3.263
+KaTeX_Main-Regular.ttf unfitted 8 0.393 1.631 2.943
+KaTeX_Main-Regular.ttf unfitted 12 0.409 1.704 3.263
 KaTeX_Main-Regular.ttf unfitted 16 0.419 2.007 3.006
 KaTeX_Main-Regular.ttf unfitted 24 0.442 2.395 3.746
 KaTeX_Main-Regular.ttf unfitted 48 0.434 2.682 4.246
@@ -30,13 +30,13 @@ KaTeX_Main-Regular.ttf fitted 24 0.444 2.348 3.811
 KaTeX_Main-Regular.ttf fitted 48 0.433 2.667 3.713
 KaTeX_Main-Regular.ttf fitted 96 0.417 2.433 4.120
 KaTeX_Main-Regular.ttf fitted 288 0.481 2.777 4.405
-KaTeX_Math-Italic.ttf unfitted 8 0.438 1.761 3.265
+KaTeX_Math-Italic.ttf unfitted 8 0.437 1.729 3.265
 KaTeX_Math-Italic.ttf unfitted 12 0.447 1.944 3.449
-KaTeX_Math-Italic.ttf unfitted 16 0.446 2.179 3.730
-KaTeX_Math-Italic.ttf unfitted 24 0.428 2.282 5.387
-KaTeX_Math-Italic.ttf unfitted 48 0.441 2.469 4.030
+KaTeX_Math-Italic.ttf unfitted 16 0.445 2.179 3.730
+KaTeX_Math-Italic.ttf unfitted 24 0.427 2.270 3.698
+KaTeX_Math-Italic.ttf unfitted 48 0.442 2.473 4.030
 KaTeX_Math-Italic.ttf unfitted 96 0.449 2.500 4.071
-KaTeX_Math-Italic.ttf unfitted 288 0.540 2.884 4.415
+KaTeX_Math-Italic.ttf unfitted 288 0.539 2.882 4.415
 KaTeX_Math-Italic.ttf fitted 8 0.456 1.965 3.856
 KaTeX_Math-Italic.ttf fitted 12 0.462 1.968 3.502
 KaTeX_Math-Italic.ttf fitted 16 0.462 2.243 3.199
@@ -58,11 +58,11 @@ KaTeX_Fraktur-Regular.ttf fitted 24 0.444 2.279 3.725
 KaTeX_Fraktur-Regular.ttf fitted 48 0.473 2.697 3.988
 KaTeX_Fraktur-Regular.ttf fitted 96 0.495 2.899 4.249
 KaTeX_Fraktur-Regular.ttf fitted 288 0.518 2.984 4.617
-latinmodern-math.otf unfitted 8 0.420 1.835 2.823
-latinmodern-math.otf unfitted 12 0.411 2.064 3.114
-latinmodern-math.otf unfitted 16 0.407 2.035 4.055
+latinmodern-math.otf unfitted 8 0.417 1.835 2.823
+latinmodern-math.otf unfitted 12 0.410 2.064 3.114
+latinmodern-math.otf unfitted 16 0.406 2.035 4.055
 latinmodern-math.otf unfitted 24 0.420 2.139 3.868
-latinmodern-math.otf unfitted 48 0.442 2.628 3.937
+latinmodern-math.otf unfitted 48 0.441 2.628 3.937
 latinmodern-math.otf unfitted 96 0.441 2.530 4.138
 latinmodern-math.otf unfitted 288 0.447 2.772 4.717
 latinmodern-math.otf fitted 8 0.426 1.988 2.644
@@ -86,13 +86,13 @@ STIXTwoMath-Regular.otf fitted 24 0.421 2.170 3.811
 STIXTwoMath-Regular.otf fitted 48 0.428 2.490 4.055
 STIXTwoMath-Regular.otf fitted 96 0.456 2.761 4.319
 STIXTwoMath-Regular.otf fitted 288 0.430 2.695 4.293
-SourceSans3VF-Upright.ttf greatest unfitted 8 0.376 1.720 2.937
-SourceSans3VF-Upright.ttf greatest unfitted 12 0.385 1.690 2.633
-SourceSans3VF-Upright.ttf greatest unfitted 16 0.395 1.886 5.239
-SourceSans3VF-Upright.ttf greatest unfitted 24 0.422 2.296 4.066
-SourceSans3VF-Upright.ttf greatest unfitted 48 0.394 2.451 3.995
-SourceSans3VF-Upright.ttf greatest unfitted 96 0.386 2.432 6.120
-SourceSans3VF-Upright.ttf greatest unfitted 288 0.437 2.644 5.642
+SourceSans3VF-Upright.ttf greatest unfitted 8 0.362 1.619 2.937
+SourceSans3VF-Upright.ttf greatest unfitted 12 0.376 1.631 2.633
+SourceSans3VF-Upright.ttf greatest unfitted 16 0.387 1.850 3.558
+SourceSans3VF-Upright.ttf greatest unfitted 24 0.417 2.267 3.339
+SourceSans3VF-Upright.ttf greatest unfitted 48 0.393 2.437 3.995
+SourceSans3VF-Upright.ttf greatest unfitted 96 0.385 2.424 4.242
+SourceSans3VF-Upright.ttf greatest unfitted 288 0.436 2.649 4.437
 SourceSans3VF-Upright.ttf greatest fitted 8 0.376 1.624 3.930
 SourceSans3VF-Upright.ttf greatest fitted 12 0.371 1.635 2.347
 SourceSans3VF-Upright.ttf greatest fitted 16 0.391 1.881 3.342
@@ -100,13 +100,13 @@ SourceSans3VF-Upright.ttf greatest fitted 24 0.419 2.277 3.627
 SourceSans3VF-Upright.ttf greatest fitted 48 0.387 2.552 3.831
 SourceSans3VF-Upright.ttf greatest fitted 96 0.390 2.434 4.254
 SourceSans3VF-Upright.ttf greatest fitted 288 0.431 2.627 5.619
-SourceSans3VF-Upright.ttf unfitted 8 0.350 1.597 2.338
-SourceSans3VF-Upright.ttf unfitted 12 0.357 1.801 5.800
-SourceSans3VF-Upright.ttf unfitted 16 0.382 1.951 4.631
-SourceSans3VF-Upright.ttf unfitted 24 0.397 1.964 3.608
-SourceSans3VF-Upright.ttf unfitted 48 0.423 2.788 4.047
-SourceSans3VF-Upright.ttf unfitted 96 0.401 2.551 4.206
-SourceSans3VF-Upright.ttf unfitted 288 0.418 2.577 4.503
+SourceSans3VF-Upright.ttf unfitted 8 0.332 1.478 2.338
+SourceSans3VF-Upright.ttf unfitted 12 0.342 1.749 2.548
+SourceSans3VF-Upright.ttf unfitted 16 0.369 1.638 3.801
+SourceSans3VF-Upright.ttf unfitted 24 0.388 1.935 3.608
+SourceSans3VF-Upright.ttf unfitted 48 0.421 2.770 4.047
+SourceSans3VF-Upright.ttf unfitted 96 0.402 2.581 4.206
+SourceSans3VF-Upright.ttf unfitted 288 0.417 2.577 4.503
 SourceSans3VF-Upright.ttf fitted 8 0.345 1.608 2.551
 SourceSans3VF-Upright.ttf fitted 12 0.353 1.887 3.187
 SourceSans3VF-Upright.ttf fitted 16 0.374 1.772 3.038
@@ -114,13 +114,13 @@ SourceSans3VF-Upright.ttf fitted 24 0.396 2.063 4.350
 SourceSans3VF-Upright.ttf fitted 48 0.418 2.751 4.117
 SourceSans3VF-Upright.ttf fitted 96 0.407 2.582 4.355
 SourceSans3VF-Upright.ttf fitted 288 0.411 2.554 4.824
-SourceSans3VF-Upright.otf greatest unfitted 8 0.417 1.925 3.050
-SourceSans3VF-Upright.otf greatest unfitted 12 0.423 2.082 4.874
-SourceSans3VF-Upright.otf greatest unfitted 16 0.409 2.086 6.251
-SourceSans3VF-Upright.otf greatest unfitted 24 0.409 2.250 3.856
-SourceSans3VF-Upright.otf greatest unfitted 48 0.419 2.342 3.873
-SourceSans3VF-Upright.otf greatest unfitted 96 0.440 2.574 6.120
-SourceSans3VF-Upright.otf greatest unfitted 288 0.425 2.640 5.200
+SourceSans3VF-Upright.otf greatest unfitted 8 0.400 1.805 3.050
+SourceSans3VF-Upright.otf greatest unfitted 12 0.412 2.022 3.272
+SourceSans3VF-Upright.otf greatest unfitted 16 0.404 2.020 3.470
+SourceSans3VF-Upright.otf greatest unfitted 24 0.406 2.245 3.856
+SourceSans3VF-Upright.otf greatest unfitted 48 0.418 2.343 3.873
+SourceSans3VF-Upright.otf greatest unfitted 96 0.438 2.557 4.493
+SourceSans3VF-Upright.otf greatest unfitted 288 0.424 2.631 4.360
 SourceSans3VF-Upright.otf greatest fitted 8 0.437 2.208 2.957
 SourceSans3VF-Upright.otf greatest fitted 12 0.417 2.069 3.058
 SourceSans3VF-Upright.otf greatest fitted 16 0.400 2.038 6.434
@@ -128,13 +128,13 @@ SourceSans3VF-Upright.otf greatest fitted 24 0.411 2.241 3.552
 SourceSans3VF-Upright.otf greatest fitted 48 0.409 2.360 4.161
 SourceSans3VF-Upright.otf greatest fitted 96 0.442 2.572 4.749
 SourceSans3VF-Upright.otf greatest fitted 288 0.421 2.632 5.983
-SourceSans3VF-Upright.otf unfitted 8 0.382 1.850 2.605
-SourceSans3VF-Upright.otf unfitted 12 0.409 2.349 5.052
-SourceSans3VF-Upright.otf unfitted 16 0.405 2.049 4.599
-SourceSans3VF-Upright.otf unfitted 24 0.411 2.329 3.995
-SourceSans3VF-Upright.otf unfitted 48 0.412 2.520 4.111
-SourceSans3VF-Upright.otf unfitted 96 0.443 2.694 4.331
-SourceSans3VF-Upright.otf unfitted 288 0.459 2.944 4.431
+SourceSans3VF-Upright.otf unfitted 8 0.367 1.766 2.605
+SourceSans3VF-Upright.otf unfitted 12 0.399 2.218 3.788
+SourceSans3VF-Upright.otf unfitted 16 0.397 2.096 4.599
+SourceSans3VF-Upright.otf unfitted 24 0.402 2.263 3.995
+SourceSans3VF-Upright.otf unfitted 48 0.409 2.488 4.111
+SourceSans3VF-Upright.otf unfitted 96 0.442 2.702 4.331
+SourceSans3VF-Upright.otf unfitted 288 0.457 2.941 4.431
 SourceSans3VF-Upright.otf fitted 8 0.378 1.922 3.774
 SourceSans3VF-Upright.otf fitted 12 0.392 2.301 3.140
 SourceSans3VF-Upright.otf fitted 16 0.397 2.093 4.715
@@ -170,13 +170,13 @@ NotoSerif-Regular.ttf fitted 24 0.374 2.148 3.821
 NotoSerif-Regular.ttf fitted 48 0.402 2.270 3.882
 NotoSerif-Regular.ttf fitted 96 0.448 2.680 4.227
 NotoSerif-Regular.ttf fitted 288 0.451 2.932 4.467
-NotoNaskhArabic-Regular.ttf unfitted 8 0.406 2.029 3.813
-NotoNaskhArabic-Regular.ttf unfitted 12 0.411 2.023 12.862
-NotoNaskhArabic-Regular.ttf unfitted 16 0.397 2.018 6.080
-NotoNaskhArabic-Regular.ttf unfitted 24 0.406 2.096 4.194
-NotoNaskhArabic-Regular.ttf unfitted 48 0.436 2.504 5.443
-NotoNaskhArabic-Regular.ttf unfitted 96 0.464 2.622 7.572
-NotoNaskhArabic-Regular.ttf unfitted 288 0.518 2.966 8.771
+NotoNaskhArabic-Regular.ttf unfitted 8 0.369 1.558 3.418
+NotoNaskhArabic-Regular.ttf unfitted 12 0.370 1.677 2.787
+NotoNaskhArabic-Regular.ttf unfitted 16 0.374 1.697 3.050
+NotoNaskhArabic-Regular.ttf unfitted 24 0.390 1.902 4.033
+NotoNaskhArabic-Regular.ttf unfitted 48 0.426 2.421 3.987
+NotoNaskhArabic-Regular.ttf unfitted 96 0.454 2.529 4.216
+NotoNaskhArabic-Regular.ttf unfitted 288 0.511 2.934 4.627
 NotoNaskhArabic-Regular.ttf fitted 8 0.411 1.741 3.264
 NotoNaskhArabic-Regular.ttf fitted 12 0.418 2.084 10.228
 NotoNaskhArabic-Regular.ttf fitted 16 0.402 2.007 5.334
@@ -184,13 +184,13 @@ NotoNaskhArabic-Regular.ttf fitted 24 0.407 2.158 6.718
 NotoNaskhArabic-Regular.ttf fitted 48 0.444 2.599 7.306
 NotoNaskhArabic-Regular.ttf fitted 96 0.460 2.590 7.207
 NotoNaskhArabic-Regular.ttf fitted 288 0.514 2.960 8.090
-NotoSansDevanagari-Regular.ttf unfitted 8 0.405 1.649 2.638
-NotoSansDevanagari-Regular.ttf unfitted 12 0.408 2.044 3.341
-NotoSansDevanagari-Regular.ttf unfitted 16 0.397 2.049 5.148
-NotoSansDevanagari-Regular.ttf unfitted 24 0.394 2.178 3.914
+NotoSansDevanagari-Regular.ttf unfitted 8 0.402 1.585 2.509
+NotoSansDevanagari-Regular.ttf unfitted 12 0.405 1.998 3.341
+NotoSansDevanagari-Regular.ttf unfitted 16 0.394 2.048 3.369
+NotoSansDevanagari-Regular.ttf unfitted 24 0.394 2.147 3.914
 NotoSansDevanagari-Regular.ttf unfitted 48 0.397 2.163 4.010
-NotoSansDevanagari-Regular.ttf unfitted 96 0.433 2.574 4.040
-NotoSansDevanagari-Regular.ttf unfitted 288 0.467 2.943 4.566
+NotoSansDevanagari-Regular.ttf unfitted 96 0.432 2.560 4.040
+NotoSansDevanagari-Regular.ttf unfitted 288 0.466 2.942 4.566
 NotoSansDevanagari-Regular.ttf fitted 8 0.423 1.769 4.240
 NotoSansDevanagari-Regular.ttf fitted 12 0.397 2.090 3.293
 NotoSansDevanagari-Regular.ttf fitted 16 0.394 2.115 3.184
@@ -212,9 +212,9 @@ NotoSerifTibetan-Regular.ttf fitted 24 0.353 2.118 3.666
 NotoSerifTibetan-Regular.ttf fitted 48 0.373 2.186 4.122
 NotoSerifTibetan-Regular.ttf fitted 96 0.406 2.330 4.512
 NotoSerifTibetan-Regular.ttf fitted 288 0.456 2.852 4.591
-NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 8 0.307 1.104 1.829
-NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 12 0.299 1.163 2.156
-NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 16 0.340 1.258 2.776
+NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 8 0.306 1.093 1.779
+NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 12 0.299 1.161 2.156
+NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 16 0.339 1.252 2.776
 NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 24 0.344 1.566 3.431
 NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 48 0.348 1.945 4.862
 NotoSansEgyptianHieroglyphs-Regular.ttf unfitted 96 0.351 2.057 4.240
@@ -240,13 +240,13 @@ NotoSansKR-Regular.otf fitted 24 0.364 2.311 4.357
 NotoSansKR-Regular.otf fitted 48 0.354 2.332 4.404
 NotoSansKR-Regular.otf fitted 96 0.359 2.249 4.505
 NotoSansKR-Regular.otf fitted 288 0.359 2.447 4.624
-Noto-COLRv1.ttf unfitted 8 0.312 1.377 3.653
-Noto-COLRv1.ttf unfitted 12 0.296 1.030 1.525
-Noto-COLRv1.ttf unfitted 16 0.316 1.167 1.978
-Noto-COLRv1.ttf unfitted 24 0.331 1.712 2.884
-Noto-COLRv1.ttf unfitted 48 0.351 1.779 3.153
-Noto-COLRv1.ttf unfitted 96 0.373 2.011 3.984
-Noto-COLRv1.ttf unfitted 288 0.395 2.460 4.229
+Noto-COLRv1.ttf unfitted 8 0.304 0.931 1.665
+Noto-COLRv1.ttf unfitted 12 0.291 0.934 1.253
+Noto-COLRv1.ttf unfitted 16 0.312 1.097 1.973
+Noto-COLRv1.ttf unfitted 24 0.326 1.701 2.884
+Noto-COLRv1.ttf unfitted 48 0.348 1.693 3.153
+Noto-COLRv1.ttf unfitted 96 0.372 2.015 3.984
+Noto-COLRv1.ttf unfitted 288 0.394 2.440 4.532
 Noto-COLRv1.ttf fitted 8 0.326 1.483 3.653
 Noto-COLRv1.ttf fitted 12 0.294 0.926 1.970
 Noto-COLRv1.ttf fitted 16 0.314 1.186 2.085
@@ -254,13 +254,13 @@ Noto-COLRv1.ttf fitted 24 0.333 1.530 2.804
 Noto-COLRv1.ttf fitted 48 0.356 1.791 3.437
 Noto-COLRv1.ttf fitted 96 0.376 2.045 4.015
 Noto-COLRv1.ttf fitted 288 0.401 2.407 4.595
-twemoji-cff2_colr_1.otf unfitted 8 0.451 2.054 4.461
+twemoji-cff2_colr_1.otf unfitted 8 0.449 1.855 4.461
 twemoji-cff2_colr_1.otf unfitted 12 0.441 2.118 3.483
-twemoji-cff2_colr_1.otf unfitted 16 0.438 2.139 3.509
-twemoji-cff2_colr_1.otf unfitted 24 0.415 2.322 3.345
-twemoji-cff2_colr_1.otf unfitted 48 0.466 2.650 4.995
-twemoji-cff2_colr_1.otf unfitted 96 0.477 2.930 4.460
-twemoji-cff2_colr_1.otf unfitted 288 0.475 2.794 4.719
+twemoji-cff2_colr_1.otf unfitted 16 0.434 2.104 3.509
+twemoji-cff2_colr_1.otf unfitted 24 0.414 2.295 3.345
+twemoji-cff2_colr_1.otf unfitted 48 0.462 2.601 3.755
+twemoji-cff2_colr_1.otf unfitted 96 0.476 2.930 4.460
+twemoji-cff2_colr_1.otf unfitted 288 0.473 2.794 4.719
 twemoji-cff2_colr_1.otf fitted 8 0.470 2.294 3.957
 twemoji-cff2_colr_1.otf fitted 12 0.447 2.295 4.706
 twemoji-cff2_colr_1.otf fitted 16 0.466 2.420 3.889
