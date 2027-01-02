@@ -42,8 +42,8 @@ atlas-hit x86-64-v3 93
 atlas-kept x86-64-v3 36
 shared-cache-hit x86-64-v3 426
 raster-latin x86-64-v3 28470
-raster-flagged x86-64-v3 44732
-raster-cjk x86-64-v3 180871
+raster-flagged x86-64-v3 15778
+raster-cjk x86-64-v3 35133
 stroke-icon x86-64-v3 59398
 strips x86-64-v3 111775
 gpu-cpu-side x86-64-v3 6196 over
@@ -72,8 +72,8 @@ atlas-hit x86-64-v2 93
 atlas-kept x86-64-v2 34
 shared-cache-hit x86-64-v2 429
 raster-latin x86-64-v2 53523
-raster-flagged x86-64-v2 74721
-raster-cjk x86-64-v2 263558
+raster-flagged x86-64-v2 33566
+raster-cjk x86-64-v2 71310
 stroke-icon x86-64-v2 95016
 strips x86-64-v2 156902
 gpu-cpu-side x86-64-v2 12028 over

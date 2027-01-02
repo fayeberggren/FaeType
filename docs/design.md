@@ -623,7 +623,7 @@ that says nothing about outlines is copied byte for byte.
 
 | Subject | To CFF | To TrueType |
 |---|---|---|
-| Curves | A quadratic curve is a cubic one exactly. Up to 16 that join smoothly become one cubic curve where it keeps within 0,0005 em of them, by default, at each region's peak, and halfway there, as it does if they were cut from one | As few quadratic curves as FæType finds that keep within 0,0005 em of the cubic, or half a font unit where that is more: 0,1 px at 200 px per em |
+| Curves | A quadratic curve is a cubic one exactly. Up to 16 that join smoothly become one cubic curve where it keeps within 0,0005 em of them, by default, at each region's peak, and halfway there, as it does if they were cut from one | As few quadratic curves as FæType finds that keep within 0,0005 em of the cubic, or half a font unit where that is more: 0,1 px at 200 px per em. Exact O(1) minimax Chebyshev–Bernstein certificates accept one or two quadratics directly; larger counts seed from the linear minimax Chebyshev–Bernstein C1 spline and refine via 2×2 tangent Gauss–Newton (`n = 2`) or banded least squares (`n >= 3`) |
 | Points | On the font's grid, or on halves or finer parts of it until an em has 1.000 of them | On the font's grid. A point on the curve that the two beside it imply is left out, but not at an extreme |
 | What repeats | A composite is drawn into its glyph. What the charstrings have in common, from whole contours to a few numbers, is stored once, as subroutines. A charstring of more than 65.535 bytes is cut into some too | A glyph whose contours are those of whole other glyphs is a composite of these, as an accented letter is of the letter and its accent |
 | Glyph names | From `post` into the charset. A font without names is keyed by CIDs that are its glyphs' numbers | From the charset into `post`. A font keyed by CIDs has none |
@@ -2686,8 +2686,18 @@ two contours overlap inside one pixel, the part they both cover counts twice,
 and the edges there come out too dark. Accumulation is exact when the winding
 over the outline takes only the values 0 and s, for one s of +1 or −1.
 
-Rather than flattening and computing a geometric union, the rasteriser numbers
-contours' curves into *parts* (`raster::edges::parts`):
+For unfitted glyph outlines (`FaceInstance::trace`), overlapping glyphs are
+planarised eagerly on first draw via exact degree-preserved μ-basis /
+Cayley–Bézout implicitisation (`raster::edges::planar`, guarded by
+`MAX_IN_CURVES = 512`, `MAX_INTERSECTIONS = 1.024`, and
+`MAX_OUTPUT_ARCS = 2.048`) and cached in a per-instance bounded 8 MiB FIFO
+`PlanarCache`. Every draw (first, repeated, and re-planarised after eviction)
+feeds the unnumbered rasterisation path identically without part numbering or
+cell settling.
+
+When planarisation declines, and for `Mode::Light`, strokes, pictures, and
+direct `Shape` callers, the rasteriser numbers contours' curves into *parts*
+(`raster::edges::parts`):
 
 - Two curves whose part numbers differ by at most 1 (or whose part number is 0)
   are known not to overlap in a pixel, so the fast prefix-sum accumulation is
@@ -3996,7 +4006,7 @@ multiple of its ceiling at that CPU level:
 | Line drawn again under its lease (`GlyphCache::renew`) | 60 per line | — | within (0,60 ×) | within (0,57 ×) | not measured | not measured |
 | Shared-cache hit, lookup and copy out of the mapping, 16 px glyph | 900 | — | within (0,47 ×) | within (0,48 ×) | within (0,46 ×) | within (0,46 ×) |
 | CPU rasterisation, 16 px Latin glyph, greyscale | 48.000 | 55.000 | within (0,59 ×) | within (0,97 ×) | not measured | not measured |
-| CPU rasterisation, 16 px glyph of contours that may overlap, greyscale | 110.000 | 140.000 | within (0,41 ×) | within (0,53 ×) | not measured | not measured |
+| CPU rasterisation, 16 px glyph of contours that may overlap, greyscale | 110.000 | 140.000 | within (0,14 ×) | within (0,24 ×) | not measured | not measured |
 | CPU rasterisation, 16 px glyph of a variable CJK font, greyscale | Its budget file only | — | No ceiling | No ceiling | Not measured | Not measured |
 | Stroke and rasterise a 24 px centre-line icon | 190.000 | 200.000 | within (0,31 ×) | within (0,48 ×) | not measured | not measured |
 | Sparse strips of a 512 px glyph: tiling and batching | 200.000 | — | within (0,56 ×) | within (0,78 ×) | not measured | not measured |
