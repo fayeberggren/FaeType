@@ -613,7 +613,7 @@ fn refine_bernstein_root(c: &[f64], f_eps: f64, span_eps: f64, iters: usize) -> 
 
 /// Clusters 2D points within `eps` via x-sorted greedy sweep, writing each
 /// point's canonical cluster representative index into `reps`.
-/// O(p log p) for `p` points.
+/// O(p log p + p · k) for `p` points and `k` points per `eps`-wide x-slab.
 fn cluster_points_x(pts: &[P2], order: &mut Vec<usize>, reps: &mut Vec<u32>, eps: f64) {
     let n = pts.len();
     order.clear();
@@ -998,7 +998,7 @@ fn invert_collinear_quad(pts: [P2; 3], p: P2) -> f64 {
     }
 }
 
-/// Solves `c2·t² + c1·t + c0 = 0` via the Citardauq form when `disc > 0`. O(1).
+/// Solves `c2·t² + c1·t + c0 = 0` via the Citardauq form when `disc >= 0.0`. O(1).
 #[inline(always)]
 fn quad_two_roots(c0: f64, c1: f64, c2: f64, disc: f64) -> (f64, f64) {
     let r = disc.sqrt();
@@ -1589,17 +1589,17 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
                 }
                 let dy = 2.0 * ((1.0 - t) * (y1 - y0) + t * (y2 - y1));
                 let step = if t <= 1e-12 {
-                    if y0 <= 0.0 && (dy > 0.0 || (dy == 0.0 && y2 > y0)) {
-                        1
-                    } else {
+                    let eff = if dy != 0.0 { dy } else { y2 - y0 };
+                    if eff == 0.0 || (y0 > 0.0) == (eff > 0.0) {
                         continue;
                     }
+                    if eff > 0.0 { 1 } else { -1 }
                 } else if t >= 1.0 - 1e-12 {
-                    if y2 <= 0.0 && (dy < 0.0 || (dy == 0.0 && y0 > y2)) {
-                        -1
-                    } else {
+                    let eff = if dy != 0.0 { dy } else { y2 - y0 };
+                    if eff == 0.0 || (y2 > 0.0) == (eff < 0.0) {
                         continue;
                     }
+                    if eff > 0.0 { 1 } else { -1 }
                 } else if is_double || dy == 0.0 {
                     continue;
                 } else if dy > 0.0 {
@@ -1669,10 +1669,10 @@ fn ray_x_crossings(c: &Curve, bbox: [f64; 4], [px, py]: P2, exclude_t: Option<f6
                         continue;
                     }
                 }
-                if t <= 1e-12 && (h[0] > 0.0 || dy <= 0.0) {
+                if t <= 1e-12 && (dy == 0.0 || (h[0] > 0.0) == (dy > 0.0)) {
                     continue;
                 }
-                if t >= 1.0 - 1e-12 && (h[3] > 0.0 || dy >= 0.0) {
+                if t >= 1.0 - 1e-12 && (dy == 0.0 || (h[3] > 0.0) == (dy < 0.0)) {
                     continue;
                 }
                 if c.eval(t)[0] > px {
@@ -2740,7 +2740,14 @@ pub fn planarise(
             for &mi in mem_slice {
                 let arc = &sc.arcs[mi];
                 if arc.orig_idx == oi {
-                    excl_t = Some(arc.t0_orig + u_sample * (arc.t1_orig - arc.t0_orig));
+                    let u = if dist2(arc.curve.start(), rep_arc.curve.start())
+                        <= dist2(arc.curve.start(), rep_arc.curve.end())
+                    {
+                        u_sample
+                    } else {
+                        1.0 - u_sample
+                    };
+                    excl_t = Some(arc.t0_orig + u * (arc.t1_orig - arc.t0_orig));
                     break;
                 }
             }
@@ -3058,6 +3065,81 @@ mod tests {
             assert!(
                 diff_orig <= 16,
                 "{name}: max diff vs numbered = {diff_orig}"
+            );
+        }
+    }
+
+    #[test]
+    fn ray_x_crossings_endpoint_side_flip() {
+        let bbox = |pts: &[P2]| -> [f64; 4] {
+            let mut b = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for &[x, y] in pts {
+                b[0] = b[0].min(x);
+                b[1] = b[1].min(y);
+                b[2] = b[2].max(x);
+                b[3] = b[3].max(y);
+            }
+            b
+        };
+        let cases: &[(Curve, i32, &str)] = &[
+            // Crossing cases with y_end > 0
+            (
+                Curve::Cubic([[10.0, 1e-10], [0.0, -50.0], [10.0, -100.0], [10.0, -50.0]]),
+                -1,
+                "cubic t~=0 crossing down from +1e-10",
+            ),
+            (
+                Curve::Cubic([[10.0, -50.0], [10.0, -100.0], [0.0, -50.0], [10.0, 1e-10]]),
+                1,
+                "cubic t~=1 crossing up to +1e-10",
+            ),
+            (
+                Curve::Quad([[10.0, 1e-14], [-1.0, -0.5], [10.0, -1.0]]),
+                -1,
+                "quad t~=0 crossing down from +1e-14",
+            ),
+            (
+                Curve::Quad([[10.0, -1.0], [-1.0, -0.5], [10.0, 1e-14]]),
+                1,
+                "quad t~=1 crossing up to +1e-14",
+            ),
+            // Non-crossing counterparts staying above py = 0.0
+            (
+                Curve::Cubic([[10.0, 1e-10], [0.0, 50.0], [10.0, 100.0], [10.0, 50.0]]),
+                0,
+                "cubic t~=0 staying above 0",
+            ),
+            (
+                Curve::Cubic([[10.0, 50.0], [10.0, 100.0], [0.0, 50.0], [10.0, 1e-10]]),
+                0,
+                "cubic t~=1 staying above 0",
+            ),
+            (
+                Curve::Quad([[10.0, 1e-14], [-1.0, 0.5], [10.0, 1.0]]),
+                0,
+                "quad t~=0 staying above 0",
+            ),
+            (
+                Curve::Quad([[10.0, 1.0], [-1.0, 0.5], [10.0, 1e-14]]),
+                0,
+                "quad t~=1 staying above 0",
+            ),
+        ];
+        for &(c, want, label) in cases {
+            let b = match c {
+                Curve::Line(p) => bbox(&p),
+                Curve::Quad(p) => bbox(&p),
+                Curve::Cubic(p) => bbox(&p),
+            };
+            assert_eq!(
+                ray_x_crossings(&c, b, [0.0, 0.0], None),
+                Some(want),
+                "{label}"
             );
         }
     }
